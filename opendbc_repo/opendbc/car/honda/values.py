@@ -117,6 +117,7 @@ class HondaSafetyFlags(IntFlag):
   BOSCH_CANFD = 16
   BOSCH_CANFD_MVL = 64
   ACCORD_ANGLE = 4096
+  INTEGRA_MANUAL = 16384  # no ENGINE_DATA or gearbox message
   CLASSIC_LONG_AOL = 2048  # Exact marked DEBUG classic Bosch alpha owner.
   ALT_RADAR_AOL = 1024  # Exact marked DEBUG alpha owner; physical EPS/gear token.
   NIDEC_PEDAL_AOL = 512  # Model1 only; distinct from model20 STOCK_TJA.

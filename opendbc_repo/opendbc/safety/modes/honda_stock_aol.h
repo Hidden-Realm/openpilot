@@ -39,6 +39,7 @@ static void honda_stock_aol_set_flag(uint16_t bit, bool value) {
 static uint32_t honda_stock_aol_grant_ts = 0U;
 static uint8_t honda_stock_aol_eps = 0U;
 static uint32_t honda_stock_aol_main_ts = 0U;
+static bool honda_stock_aol_manual = false;  // no gearbox message; reverse light on SCM_FEEDBACK instead
 static uint8_t honda_stock_aol_eps_index = 8U;
 static RxCheck honda_rx_workspace[8];
 
@@ -92,9 +93,10 @@ static bool honda_stock_aol_sources_current(void) {
   bool current = false;
   if ((honda_stock_aol_eps_check() != NULL) && (honda_stock_aol_gear_check() != NULL)) {
     const uint32_t now = microsecond_timer_get();
-    current = rx_status[honda_stock_aol_eps_index].msg_seen && rx_status[honda_stock_aol_eps_index + 1U].msg_seen &&
+    const bool gear_current = honda_stock_aol_manual || (rx_status[honda_stock_aol_eps_index + 1U].msg_seen &&
+      (safety_get_ts_elapsed(now, rx_status[honda_stock_aol_eps_index + 1U].last_timestamp) <= 300000U));
+    current = rx_status[honda_stock_aol_eps_index].msg_seen && gear_current &&
       (safety_get_ts_elapsed(now, rx_status[honda_stock_aol_eps_index].last_timestamp) <= 300000U) &&
-      (safety_get_ts_elapsed(now, rx_status[honda_stock_aol_eps_index + 1U].last_timestamp) <= 300000U) &&
       (safety_get_ts_elapsed(now, honda_stock_aol_main_ts) <= 300000U) &&
       (!honda_interceptor || (honda_interceptor_sensor_seen && honda_interceptor_sensor_valid &&
        (safety_get_ts_elapsed(now, honda_interceptor_sensor_us) <= 200000U)));
@@ -178,6 +180,9 @@ static void honda_stock_aol_rx(const CANPacket_t *msg, unsigned int pt_bus, bool
     if (msg_matches(msg, main_addr, pt_bus, 8U)) {
       const bool main_on = GET_BIT(msg, honda_stock_aol_flag(HONDA_STOCK_ALT_MAIN) ? 47U : 28U);
       honda_stock_aol_main_ts = microsecond_timer_get();
+      if (honda_stock_aol_manual) {
+        honda_stock_aol_set_flag(HONDA_STOCK_DRIVE, !GET_BIT(msg, 18U));  // REVERSE_LIGHT
+      }
       if (!main_on) {
         honda_stock_aol_clear();
         honda_stock_aol_set_flag(HONDA_STOCK_MAIN_NEUTRAL, true);
@@ -296,7 +301,8 @@ static safety_config honda_stock_aol_configure(uint16_t param, bool nidec, bool 
       honda_rx_workspace[count + 1U].msg[2] = (CanMsgCheck){0};
     }
     honda_stock_aol_eps_index = (uint8_t)count;
-    ret.rx_checks_len = count + 2U;
+    // the gear entry is last, so a manual simply leaves it out of the required checks
+    ret.rx_checks_len = count + (honda_stock_aol_manual ? 1U : 2U);
     static const AolSafetyPolicy policy = {
       .reset = honda_stock_aol_reset,
       .host_request = honda_stock_aol_host_request,

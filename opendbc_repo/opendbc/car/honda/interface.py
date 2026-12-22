@@ -258,6 +258,8 @@ class CarInterface(CarInterfaceBase):
         ret.safetyConfigs[-1].safetyParam |= HondaSafetyFlags.RDX_HIGH_GAS.value
     if ret.flags & HondaFlags.BOSCH_RADARLESS:
       ret.safetyConfigs[-1].safetyParam |= HondaSafetyFlags.RADARLESS.value
+      if candidate == CAR.ACURA_INTEGRA and ret.transmissionType == TransmissionType.manual:
+        ret.safetyConfigs[-1].safetyParam |= HondaSafetyFlags.INTEGRA_MANUAL.value
     if ret.flags & HondaFlags.BOSCH_CANFD:
       ret.safetyConfigs[-1].safetyParam |= HondaSafetyFlags.BOSCH_CANFD.value
       if candidate == CAR.HONDA_ACCORD_11G:

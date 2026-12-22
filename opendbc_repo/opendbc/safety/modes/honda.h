@@ -37,6 +37,9 @@ static bool honda_bosch_radarless = false;
 static bool honda_bosch_canfd = false;
 static bool honda_accord_angle = false;
 #define HONDA_PARAM_ACCORD_ANGLE 4096U
+// Manual Acura Integra (radarless): sends neither ENGINE_DATA (0x158) nor a gearbox message
+static bool honda_integra_manual = false;
+#define HONDA_PARAM_INTEGRA_MANUAL 16384U
 static bool honda_mvl_stock = false;
 static uint8_t honda_mvl_buttons_fresh = 0U;
 static bool honda_rdx_high_gas = false;
@@ -129,6 +132,12 @@ static void honda_rx_hook(const CANPacket_t *msg) {
   // sample speed
   if (msg->addr == 0x158U) {
     vehicle_moving = msg->data[0] | msg->data[1];
+  }
+
+  // no ENGINE_DATA: any non-zero WHEEL_SPEEDS field means moving (low nibble of byte 7 is the checksum)
+  if (honda_integra_manual && msg_matches(msg, 0x1D0U, pt_bus, 8U)) {
+    vehicle_moving = msg->data[0] | msg->data[1] | msg->data[2] | msg->data[3] |
+                     msg->data[4] | msg->data[5] | msg->data[6] | (msg->data[7] & 0xF0U);
   }
 
   // speed for the angle setpoint check (Accord angle-loop EPS)
@@ -420,6 +429,8 @@ static bool honda_tx_hook(const CANPacket_t *msg) {
 static safety_config honda_nidec_init(uint16_t param) {
   honda_mvl_stock = false;
   honda_mvl_buttons_fresh = 0U;
+  honda_integra_manual = false;
+  honda_stock_aol_manual = false;
   // 0x1FA is dynamically forwarded based on stock AEB
   // 0xE4 is steering on all cars except CRV and RDX, 0x194 for CRV and RDX,
   // 0x1FA is brake control, 0x30C is acc hud, 0x33D is lkas hud
@@ -496,7 +507,7 @@ static safety_config honda_nidec_init(uint16_t param) {
 
 static safety_config honda_bosch_init(uint16_t requested_param) {
   // Apply the Accord flag only to the classic Bosch base configurations the host can select.
-  const uint16_t param = (uint16_t)(requested_param & ~HONDA_PARAM_ACCORD_ANGLE);
+  const uint16_t param = (uint16_t)(requested_param & ~(HONDA_PARAM_ACCORD_ANGLE | HONDA_PARAM_INTEGRA_MANUAL));
   bool accord_base = (param == 0U) || (param == 1U);
 #ifdef ALLOW_DEBUG
   accord_base = accord_base || (param == 2U) || (param == 3U) || (param == 2082U) || (param == 2083U);
@@ -585,6 +596,14 @@ static safety_config honda_bosch_init(uint16_t requested_param) {
     HONDA_ALT_BRAKE_ADDR_CHECK(0)
   };
 
+  static const RxCheck honda_bosch_integra_manual_rx_checks[] = {
+    {.msg = {{0x1A6, 0, 8, 25U, .max_counter = 3U, .ignore_quality_flag = true},
+             {0x296, 0, 4, 25U, .max_counter = 3U, .ignore_quality_flag = true}, { 0 }}},
+    {.msg = {{0x1D0, 0, 8, 50U, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},  // WHEEL_SPEEDS
+    {.msg = {{0x17C, 0, 8, 100U, .max_counter = 3U, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{0x326, 0, 8, 10U, .max_counter = 3U, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+  };
+
   // Bosch has powertrain on bus 1, verified 0x1A6 does not exist
   static const RxCheck honda_bosch_pt1_rx_checks[] = {
     HONDA_COMMON_RX_CHECKS(1)
@@ -621,8 +640,13 @@ static safety_config honda_bosch_init(uint16_t requested_param) {
     aol_policy = &aol_honda_policy;
   }
 
+  honda_integra_manual = honda_bosch_radarless && !honda_alt_brake_msg &&
+                         GET_FLAG(requested_param, HONDA_PARAM_INTEGRA_MANUAL);
+
   safety_config ret = {0};
-  if (honda_bosch_radarless || honda_bosch_canfd) {
+  if (honda_integra_manual) {
+    ret = honda_copy_rx(honda_bosch_integra_manual_rx_checks, sizeof(honda_bosch_integra_manual_rx_checks) / sizeof(honda_bosch_integra_manual_rx_checks[0]), ret);
+  } else if (honda_bosch_radarless || honda_bosch_canfd) {
     if (honda_alt_brake_msg) {
       _Static_assert((sizeof(honda_bosch_pt0_alt_brake_rx_checks) / sizeof(honda_bosch_pt0_alt_brake_rx_checks[0])) <= 5U, "Honda baseline RX capacity");
     ret = honda_copy_rx(honda_bosch_pt0_alt_brake_rx_checks, sizeof(honda_bosch_pt0_alt_brake_rx_checks) / sizeof(honda_bosch_pt0_alt_brake_rx_checks[0]), ret);
@@ -671,6 +695,7 @@ static safety_config honda_bosch_init(uint16_t requested_param) {
     ret.tx_msgs = NULL;
     ret.tx_msgs_len = 0;
   }
+  honda_stock_aol_manual = honda_integra_manual;
   ret = honda_stock_aol_configure(param, false, false, honda_get_pt_bus(), ret);
   return ret;
 }

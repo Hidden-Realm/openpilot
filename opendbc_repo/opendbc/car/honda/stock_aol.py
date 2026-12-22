@@ -31,7 +31,9 @@ CANFD_STOCK = frozenset((CAR.HONDA_CRV_6G, CAR.HONDA_PILOT_4G,
   CAR.HONDA_PASSPORT_4G, CAR.ACURA_MDX_4G_MMR, CAR.ACURA_TLX_2G_MMR))
 ALT_RADAR_STOCK = frozenset((CAR.ACURA_RDX_3G_MMR, CAR.HONDA_ODYSSEY_5G_MMR,
   CAR.ACURA_TLX_2G, CAR.ACURA_MDX_4G))
-BOSCH_WORDS = frozenset((CLUSTER_WORD, ALT_BRAKE_CLUSTER_WORD, 0, 1, 8, 9, 10, 11, 16, 17, 80, 81, 512, 513, 1058, 1059, 1570, 1571, 2082, 2083, 2211))
+BOSCH_WORDS = frozenset((CLUSTER_WORD, ALT_BRAKE_CLUSTER_WORD, 0, 1, 8, 9, 10, 11, 16, 17, 80, 81, 512, 513, 1058, 1059, 1570, 1571, 2082, 2083, 2211,
+  int(HondaSafetyFlags.RADARLESS | HondaSafetyFlags.INTEGRA_MANUAL),
+  int(HondaSafetyFlags.RADARLESS | HondaSafetyFlags.BOSCH_LONG | HondaSafetyFlags.INTEGRA_MANUAL)))
 NIDEC_WORDS = frozenset((0, 4, 260, 544, 548, 804))
 MANUAL_SELECTION_PORTS = CLASSIC_BOSCH | NIDEC | RADARLESS | CANFD_STOCK | ALT_RADAR_STOCK | {CAR.HONDA_ACCORD_11G}
 
@@ -53,11 +55,15 @@ _TRANSMISSIONS = (structs.CarParams.TransmissionType.automatic, structs.CarParam
 _HONDA_NIDEC, _HONDA_BOSCH = structs.CarParams.SafetyModel.hondaNidec, structs.CarParams.SafetyModel.hondaBosch
 
 
+def _integra_manual(cp):
+  return cp.carFingerprint == CAR.ACURA_INTEGRA and cp.transmissionType == structs.CarParams.TransmissionType.manual
+
+
 def qualified(cp, *, marked_only=False):
   if (cp.brand != 'honda' or cp.passive or cp.notCar or cp.dashcamOnly or len(cp.safetyConfigs) not in (1, 2) or
       (len(cp.safetyConfigs) == 2 and not (cp.carFingerprint in CANFD_STOCK and
        cp.safetyConfigs[0].safetyModel == structs.CarParams.SafetyModel.noOutput and cp.safetyConfigs[0].safetyParam == 0)) or
-      (cp.fingerprintSource == _FIXED and cp.carFingerprint not in MANUAL_SELECTION_PORTS) or cp.transmissionType not in _TRANSMISSIONS or
+      (cp.fingerprintSource == _FIXED and cp.carFingerprint not in MANUAL_SELECTION_PORTS) or (cp.transmissionType not in _TRANSMISSIONS and not _integra_manual(cp)) or
       cp.alternativeExperience not in ((32,) if marked_only else (0, 32))):
     return False
   safety = cp.safetyConfigs[-1]
@@ -120,6 +126,8 @@ def qualified(cp, *, marked_only=False):
     expected = 8 | int(bool(flags & _BOSCH_ALT_BRAKE)) | (2 if cp.openpilotLongitudinalControl else 0)
     if safety.safetyParam in (CLUSTER_WORD, ALT_BRAKE_CLUSTER_WORD) and cluster_supported(cp):
       expected = cluster_word(cp)
+    if _integra_manual(cp):
+      expected |= int(HondaSafetyFlags.INTEGRA_MANUAL)
     return (bool(cp.pcmCruise) == (not cp.openpilotLongitudinalControl) and
             safety.safetyModel == _HONDA_BOSCH and safety.safetyParam == expected)
   return False
