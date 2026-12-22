@@ -11,6 +11,13 @@ def _diagnostic_mask(cp):
   try:
     if cp.brand == 'honda':
       from opendbc.car.honda.stock_aol import qualified, CLASSIC_BOSCH, RADARLESS, CANFD_STOCK
+      from opendbc.car.honda.values import CAR as HONDA, HondaSafetyFlags
+      # The manual Integra answers too few firmware queries to be identified, so it can only be selected by hand.
+      # Its panda reports the same CAN2 interrupt-rate diagnostic (nothing acknowledges the bus 1 queries).
+      # INTEGRA_MANUAL is set for that car alone, and qualified() still checks the whole configuration.
+      if (cp.carFingerprint == HONDA.ACURA_INTEGRA and len(cp.safetyConfigs) == 1 and
+          int(cp.safetyConfigs[0].safetyParam) & int(HondaSafetyFlags.INTEGRA_MANUAL)):
+        return (1 << 3) if qualified(cp, marked_only=True) else 0
       if (cp.carFingerprint in CLASSIC_BOSCH and cp.openpilotLongitudinalControl) or str(cp.fingerprintSource) == 'fixed':
         return 0  # New alpha owner and explicit selection cannot borrow the recorded exception.
       from opendbc.car.honda.values import HondaFlags

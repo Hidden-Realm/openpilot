@@ -76,10 +76,25 @@ def native_latch_rejected(CP, native):
   return qualified_stock(CP, marked_only=True) and native.requestedLateral and not native.lateralAllowed
 
 
+def manual_integra(cp) -> bool:
+  return bool(cp.carFingerprint == CAR.ACURA_INTEGRA and len(cp.safetyConfigs) == 1 and
+              int(cp.safetyConfigs[0].safetyParam) & int(HondaSafetyFlags.INTEGRA_MANUAL) and
+              qualified_stock(cp, marked_only=True))
+
+
+def parked_arm_allowed(cp, cs) -> bool:
+  """Let the cruise button arm lane keep while stopped with the parking brake on; nothing steers at standstill."""
+  return manual_integra(cp) and cs.canValid and not cs.canTimeout and cs.standstill
+
+
 def below_engage_lateral_allowed(cp, cs, intent, *, previously_active):
-  """Keep armed Fit steering independent of the PCM cruise minimum."""
-  return bool(cp.carFingerprint == CAR.HONDA_FIT and cp.pcmCruise and
-              qualified_stock(cp, marked_only=True) and previously_active and
+  """Keep armed steering independent of the cruise minimum.
+
+  The Fit only keeps steering it already had. The manual Integra may also arm below it: its cruise button is lane
+  keep's own switch, and a press the panda sees but nobody requests within 200 ms is forgotten.
+  """
+  return bool(((cp.carFingerprint == CAR.HONDA_FIT and cp.pcmCruise and
+                qualified_stock(cp, marked_only=True) and previously_active) or manual_integra(cp)) and
               cs.canValid and not cs.canTimeout and cs.cruiseState.available and
               intent is not None and intent.settingsQualified and intent.allowedLatch and
               intent.lateralArmed and not intent.pauseLateral)

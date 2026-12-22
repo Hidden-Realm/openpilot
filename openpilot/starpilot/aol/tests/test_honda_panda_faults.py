@@ -145,3 +145,44 @@ def test_canfd_diagnostic_requires_the_qualified_single_panda_stock_owner(mutati
   blocks = mutation not in ('none', 'hybrid', 'alternate_brake')
   assert blocking_fault_mask(1 << 3, cp) == blocks
   assert blocking_fault_list([log.PandaState.FaultType.interruptRateCan2], cp) == blocks
+
+
+def manual_integra(alpha=False):
+  cp = CarInterface.get_params(CAR.ACURA_INTEGRA, gen_empty_fingerprint(), [], alpha, False, False)
+  cp.fingerprintSource = structs.CarParams.FingerprintSource.fixed
+  cp.alternativeExperience = 32
+  return cp
+
+
+@pytest.mark.parametrize('alpha', (False, True))
+@pytest.mark.parametrize('fault,value', tuple(log.PandaState.FaultType.schema.enumerants.items()))
+def test_hand_selected_manual_integra_only_allows_can2(alpha, fault, value):
+  cp = manual_integra(alpha)
+  blocks = fault != 'interruptRateCan2'
+  assert blocking_fault_mask(1 << value, cp) == blocks
+  assert blocking_fault_mask((1 << value) | (1 << 3), cp) == blocks
+  assert blocking_fault_list([value], cp) == blocks
+
+
+@pytest.mark.parametrize('mutation', ('automatic', 'unmarked', 'dashcam', 'passive', 'extra_panda', 'wrong_word', 'other_car'))
+def test_manual_integra_exception_is_not_borrowed(mutation):
+  cp = manual_integra()
+  if mutation == 'automatic':
+    fingerprint = gen_empty_fingerprint()
+    fingerprint[0][0x1A3] = 8
+    cp = CarInterface.get_params(CAR.ACURA_INTEGRA, fingerprint, [], False, False, False)
+    cp.fingerprintSource = structs.CarParams.FingerprintSource.fixed
+    cp.alternativeExperience = 32
+  elif mutation == 'unmarked':
+    cp.alternativeExperience = 0
+  elif mutation == 'dashcam':
+    cp.dashcamOnly = True
+  elif mutation == 'passive':
+    cp.passive = True
+  elif mutation == 'extra_panda':
+    cp.safetyConfigs = [cp.safetyConfigs[0], cp.safetyConfigs[0]]
+  elif mutation == 'wrong_word':
+    cp.safetyConfigs[0].safetyParam = 8
+  else:
+    cp.carFingerprint = CAR.HONDA_CIVIC_2022
+  assert blocking_fault_mask(1 << 3, cp)

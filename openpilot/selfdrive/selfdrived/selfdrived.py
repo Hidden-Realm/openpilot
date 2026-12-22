@@ -2041,6 +2041,7 @@ class SelfdriveD:
     from openpilot.starpilot.car.hyundai.aol import physical_cancel_lateral_allowed as hkg_cancel_lateral_allowed
     from openpilot.starpilot.car.mazda.aol import physical_cancel_lateral_allowed as mazda_cancel_lateral_allowed
     from openpilot.starpilot.car.honda.aol import (below_engage_lateral_allowed as honda_below_engage_lateral_allowed,
+                                                   parked_arm_allowed as honda_parked_arm_allowed,
                                                    physical_cancel_lateral_allowed as honda_cancel_lateral_allowed)
     from openpilot.starpilot.car.ford.aol import physical_cancel_lateral_allowed as ford_cancel_lateral_allowed
     from openpilot.starpilot.car.chrysler.aol import physical_cancel_lateral_allowed as chrysler_cancel_lateral_allowed
@@ -2062,6 +2063,8 @@ class SelfdriveD:
       lateral_events = [event for event in lateral_events if event != EventName.espDisabled]
     if gear_pause:
       lateral_events = [event for event in lateral_events if event not in (EventName.wrongGear, EventName.reverseGear)]
+    if honda_parked_arm_allowed(self.CP, CS):
+      lateral_events = [event for event in lateral_events if event != EventName.parkBrake]
     speed_limited = EventName.speedTooHigh in lateral_events
     if speed_limited:
       lateral_events.remove(EventName.speedTooHigh)
