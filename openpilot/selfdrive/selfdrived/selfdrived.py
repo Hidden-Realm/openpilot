@@ -24,6 +24,7 @@ from openpilot.common.params import Params
 from openpilot.common.realtime import config_realtime_process, Priority, Ratekeeper, DT_CTRL
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.gps import get_gps_location_service
+from openpilot.starpilot.car.honda.steer_limit import IntegraSteerLimit
 from openpilot.starpilot.gps.source import observation as gps_observation
 
 from openpilot.selfdrive.car.car_events import CarEvents
@@ -264,6 +265,7 @@ class SelfdriveD:
     self.kona_label_pedal_guard = early_kona_ev_label_profile(self.CP)
     self.kona_factory_pedal_override = False
     self.last_steering_pressed_frame = 0
+    self.integra_steer_limit = IntegraSteerLimit(self.CP)
     self.hkg_angle_steering = bool(self.CP.brand == 'hyundai' and not self.CP.notCar and
       self.CP.steerControlType == car.CarParams.SteerControlType.angle and
       self.CP.flags & HyundaiFlags.CANFD and self.CP.flags & HyundaiFlags.CANFD_ANGLE_STEERING)
@@ -821,6 +823,11 @@ class SelfdriveD:
       # TODO: lac.saturated includes speed and other checks, should be pulled out
       if undershooting and turning and lac.saturated:
         self.events.add(EventName.steerSaturated)
+
+    steer_limit = getattr(self, 'integra_steer_limit', None)
+    if (steer_limit is not None and steer_limit.update(CS, lac, model.action.desiredCurvature, controlstate.curvature) and
+        EventName.steerSaturated not in self.events.names):
+      self.events.add(EventName.steerSaturated)
 
     self._update_hkg_angle_limit_warning(CS)
 

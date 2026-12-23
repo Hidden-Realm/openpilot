@@ -1354,7 +1354,7 @@ class TransportPauseFeedback(HondaTransportPause):
           self.sequence, self.signature = int(axis.sequence), signature
           return False
       fit_eps_retained = False
-      if cp.carFingerprint == 'HONDA_FIT' and current and continuity:
+      if cp.brand == 'honda' and current and continuity:
         from openpilot.starpilot.aol.temporary_steering import retain_fit_eps_intent
         fit_eps_retained = retain_fit_eps_intent(self, sm, cp, cs, axis, now_ns, latched=latched, producer=intent_producer_session)
       if current and continuity and self._temporary_steering_intent_current(sm, cp, cs, axis, stamp, now_ns,

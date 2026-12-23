@@ -53,12 +53,14 @@ class TestManualIntegraCaller(unittest.TestCase):
       io.enter_context(patch.object(car_helpers, 'can_fingerprint', return_value=(None, gen_empty_fingerprint())))
       return Car()
 
-  def frames(self, ci, *, main, button=0, cruise=0, reverse=0, brake=0, kph=70., parkbrake=0):
+  def frames(self, ci, *, main, button=0, cruise=0, reverse=0, brake=0, kph=70., parkbrake=0, setting=0,
+             driver=0, eps=0):
     if not hasattr(self, 'packers') or self.packed_ci is not ci:
       ci.update([])
       self.packed_ci, self.packers = ci, {bus: CANPacker(p.dbc.name) for bus, p in ci.can_parsers.items()}
     wanted = {
-      'SCM_BUTTONS': {'CRUISE_BUTTONS': button},
+      'SCM_BUTTONS': {'CRUISE_BUTTONS': button, 'CRUISE_SETTING': setting},
+      'STEER_STATUS': {'STEER_TORQUE_SENSOR': driver, 'STEER_STATUS': eps},
       'WHEEL_SPEEDS': {f'WHEEL_SPEED_{w}': kph for w in ('FL', 'FR', 'RL', 'RR')},
       'CAR_SPEED': {'CAR_SPEED': kph},
       'POWERTRAIN_DATA': {'ACC_STATUS': cruise, 'BRAKE_PRESSED': brake, 'BRAKE_SWITCH': brake},
@@ -230,6 +232,37 @@ class TestManualIntegraCaller(unittest.TestCase):
     self.assertTrue(rows[255].lat and not rows[255].enabled, rows[255])
     self.assertFalse(rows[290].lat or rows[290].permission, rows[290])
     self.assertTrue(rows[335].lat and not rows[335].enabled, rows[335])
+
+  def test_lane_keep_returns_after_takeover(self):
+    # Hard steering makes this EPS refuse torque (NO_TORQUE_ALERT_1). Drive logs show it at about 3000 driver torque.
+    def takeover(tick):
+      return {'main': int(tick >= 40), 'driver': 3000 if 200 <= tick < 300 else 0, 'eps': 2 if 220 <= tick < 310 else 0}
+
+    def cruise(tick, end):
+      return takeover(tick) | {'button': 3 if tick == 100 else 0, 'cruise': int(101 <= tick < end)}
+    cases = {
+      'below cruise minimum': lambda t: takeover(t) | {'kph': 20.},
+      'braking': lambda t: takeover(t) | {'kph': 20., 'brake': int(230 <= t < 270)},
+      'slowing through the minimum': lambda t: takeover(t) | {'kph': max(20., 70. - max(0, t - 210) * .6)},
+      'speeding up through the minimum': lambda t: takeover(t) | {'kph': min(70., 20. + max(0, t - 210) * .5)},
+      'stopping': lambda t: takeover(t) | {'kph': 0. if 240 <= t < 320 else 20., 'brake': int(225 <= t < 325)},
+      'cruise on': lambda t: cruise(t, 999),
+      'cruise on, brake': lambda t: cruise(t, 235) | {'brake': int(230 <= t < 300)},
+      'cruise on, cancel': lambda t: cruise(t, 229) | ({'button': 2} if t == 226 else {}),
+    }
+    for name, script in cases.items():
+      with self.subTest(name):
+        rows = self.drive(script=script, ticks=400)
+        self.assertTrue(rows[195].lat, rows[195])
+        self.assertFalse(any(row.lat or row.torque for row in rows[222:305]), 'steered while the EPS refused')
+        self.assertTrue(rows[-1].lat and rows[-1].permission & 1, rows[-1])
+        self.assertFalse(any('controlsMismatch' in (row.events or ()) for row in rows[20:]))
+    rows = self.drive(script=lambda t: takeover(t) | {'main': int(40 <= t < 250)}, ticks=400)
+    self.assertFalse(any(row.lat or row.permission for row in rows[260:]), 'cruise button must still turn lane keep off')
+
+  def test_stock_lkas_button_does_not_change_lane_keep(self):
+    rows = self.drive(script=lambda t: {'main': int(t >= 40), 'setting': int(150 <= t < 170)}, ticks=260)
+    self.assertTrue(all(row.lat and row.permission & 1 for row in rows[90:]))
 
   def test_parking_brake_while_moving_still_blocks(self):
     rows = self.drive(script=lambda tick: {'main': int(tick >= 40), 'parkbrake': int(tick >= 80)}, ticks=120)

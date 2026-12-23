@@ -3,11 +3,37 @@ from opendbc.car.honda.values import CAR
 from openpilot.cereal import log
 from openpilot.starpilot.aol.runtime import AXIS_MAX_AGE_NS, SAFETY_MAX_AGE_NS
 
+CRUISE_OFF_MARGIN = 2.5  # m/s, car_events reports cruise off as speedTooLow until 2 above the minimum; events arrive a cycle late
+CRUISE_ONLY_BUTTONS = ('cancel', 'accelCruise', 'decelCruise', 'resumeCruise', 'setCruise', 'gapAdjustCruise')
+
+
+def low_speed_lane_keep(cp):
+  """Cars whose lane keep runs below the cruise minimum, so an EPS pause there must not end it."""
+  from openpilot.starpilot.car.honda.aol import manual_integra
+  return cp.carFingerprint == CAR.HONDA_FIT or manual_integra(cp)
+
 
 def _fit_cruise_minimum_event(cp, cs, event):
-  return (cp.carFingerprint == CAR.HONDA_FIT and cp.pcmCruise and not cs.cruiseState.enabled and
-          0 <= cs.vEgo < cp.minEnableSpeed and event.name == log.OnroadEvent.EventName.speedTooLow and
+  return (low_speed_lane_keep(cp) and cp.pcmCruise and not cs.cruiseState.enabled and
+          0 <= cs.vEgo < cp.minEnableSpeed + (0. if cp.carFingerprint == CAR.HONDA_FIT else CRUISE_OFF_MARGIN) and
+          event.name == log.OnroadEvent.EventName.speedTooLow and
           event.userDisable and not event.softDisable and not event.immediateDisable)
+
+
+def _integra_cruise_off_event(cp, cs, event):
+  """Stock cruise being off, or its cancel button, ends cruise only; the cruise main button owns lane keep."""
+  from openpilot.starpilot.car.honda.aol import manual_integra
+  names = log.OnroadEvent.EventName
+  return bool(event.userDisable and not event.softDisable and not event.immediateDisable and
+              (event.name == names.cruiseDisabled or
+               event.name == names.buttonCancel and all(b.type in CRUISE_ONLY_BUTTONS for b in cs.buttonEvents)) and
+              cp.pcmCruise and (event.name == names.buttonCancel or not cs.cruiseState.enabled) and manual_integra(cp))
+
+
+def _lane_keep_button(cp, cs):
+  """Any button press ends the Fit's EPS recovery; on the manual Integra, cruise-only buttons do not."""
+  return bool(cs.buttonEvents and (cp.carFingerprint == CAR.HONDA_FIT or
+                                   any(b.type not in CRUISE_ONLY_BUTTONS for b in cs.buttonEvents)))
 
 
 def temporary_steering_intent_current(self, sm, cp, cs, axis, stamp, now_ns, *, latched, producer, signature):
@@ -255,13 +281,13 @@ def retain_fit_eps_intent(feedback, sm, cp, cs, axis, now_ns, *, latched, produc
   from opendbc.car.honda.stock_aol import qualified
   from openpilot.starpilot.aol.transport_pause import _configured_transport_native
 
-  if (cp.carFingerprint != CAR.HONDA_FIT or not cp.pcmCruise or cs.cruiseState.enabled or
+  if (not low_speed_lane_keep(cp) or not cp.pcmCruise or cs.cruiseState.enabled and cp.carFingerprint == CAR.HONDA_FIT or
       not qualified(cp, marked_only=True) or not latched or feedback.failed or feedback.paused or
       feedback.pending_event or feedback.retention_started_ns or not feedback.ever_lateral_active or
       feedback.session != axis.sessionId or not producer or axis.intentProducerSessionId != producer or
       not cs.canValid or cs.canTimeout or not cs.cruiseState.available or cs.steerFaultPermanent or
       cs.accFaulted or cs.vehicleSensorsInvalid or cs.steeringDisengage or cs.doorOpen or cs.seatbeltUnlatched or
-      cs.buttonEvents or cs.regenBraking or cs.gearShifter not in
+      _lane_keep_button(cp, cs) or cs.regenBraking or cs.gearShifter not in
       (structs.CarState.GearShifter.drive, structs.CarState.GearShifter.sport, structs.CarState.GearShifter.low) or
       str(axis.faultReason) != 'none' or axis.desiredLongitudinal or axis.longitudinalActive or
       not 0 < axis.sourceCarStateMonoTime <= axis.observedMonoTime <= now_ns or
@@ -279,7 +305,7 @@ def retain_fit_eps_intent(feedback, sm, cp, cs, axis, now_ns, *, latched, produc
       not 0 < axis.faultEventMonoTime <= axis.observedMonoTime or
       abs(axis.faultEventMonoTime - event_ns) > AXIS_MAX_AGE_NS or
       any(e.immediateDisable or e.softDisable and e.name != log.OnroadEvent.EventName.steerTempUnavailable or
-          e.userDisable and not (_fit_cruise_minimum_event(cp, cs, e) or
+          e.userDisable and not (_fit_cruise_minimum_event(cp, cs, e) or _integra_cruise_off_event(cp, cs, e) or
             e.name == log.OnroadEvent.EventName.pedalPressed and not e.softDisable and cs.brakePressed)
           for e in events)):
     return False
@@ -329,7 +355,7 @@ def honda_eps_recovery_intent_current(self, sm, cp, cs, axis, stamp, now_ns, *, 
     source = previous[8]
     known_eps = False
   event_ns = int(sm.logMonoTime['onroadEvents'])
-  fit_eps_join = bool(cp.carFingerprint == CAR.HONDA_FIT and cp.pcmCruise and
+  fit_eps_join = bool(low_speed_lane_keep(cp) and cp.pcmCruise and
     not cs.cruiseState.enabled and known_eps and 0 < source <= now_ns <= source + SAFETY_MAX_AGE_NS)
   active_recovery = bool(known_eps and (cs.steerFaultTemporary or fit_eps_join) and axis.desiredLateral and axis.lateralActive)
   first_recovered_withdrawal = bool(known_eps and cp.carFingerprint == CAR.HONDA_CIVIC_2022 and cp.pcmCruise and not cp.openpilotLongitudinalControl and
