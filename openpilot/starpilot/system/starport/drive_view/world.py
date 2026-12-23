@@ -61,6 +61,7 @@ TRAIL_STEP = 3.0  # m between remembered points of the road behind
 JOIN = 15.0  # m behind the car over which the remembered road blends into what is seen now
 LINE_JUMP = 1.3  # m sideways between two looks at a line: it is a different line
 HIGHWAY = 31.0  # m/s at which the view has fully pulled back
+MOVING = 1.5  # m/s
 BRAKING = -0.6  # m/s^2, a followed car slowing more than this shows brake lights
 
 
@@ -260,6 +261,7 @@ class World:
     self.clock = 0.0
     self.speed = self.turn = 0.0
     self.lead = Follow()
+    self._doubt, self._doubt_gone = False, 0.0
     self.stop = PlannedStop()
     self.stop_line: Fixed | None = None
     self.signal: Fixed | None = None
@@ -348,6 +350,20 @@ class World:
     values = float(lead.dRel) + CAMERA_TO_BUMPER, float(lead.yRel), float(lead.vLead), float(lead.aLeadK)
     return values if finite(*values) and 1.0 < values[0] < 180 else None
 
+  def believe(self, lead, parked: bool, dt: float):
+    """The car ahead, unless it was first there while parked: the driving model calls a garage door or a wall a stopped car.
+
+    It stays hidden after setting off, until it moves by itself or is out of sight.
+    """
+    if lead is None:
+      self._doubt_gone += dt
+      if self._doubt_gone > 1.0:
+        self._doubt = False
+      return None
+    self._doubt_gone = 0.0
+    self._doubt = parked or self._doubt and lead[2] < MOVING
+    return None if self._doubt else lead
+
   def read_stop_sign(self, sample, speed: float) -> None:
     """``sample`` is a fresh ``StopEvidence``; two boxes in a row make a sign, placed where the image puts it."""
     from openpilot.starpilot.speed_limits.vision.stop_observation import ROAD_FOCAL_PX, STOP_SIGN_HEIGHT_M
@@ -422,7 +438,7 @@ class World:
         del self.others[number]
 
   def update(self, dt: float, *, speed: float, model=None, lead=None, others=(), beside=(False, False), blinkers=(False, False), braking: bool = False,
-             active: bool = False) -> Scene:
+             active: bool = False, parked: bool = False) -> Scene:
     """Advance by ``dt`` seconds. ``model`` is only passed when it is new; the rest is the current state."""
     dt = min(max(dt, 0.0), 0.25)
     self.clock += dt
@@ -434,7 +450,7 @@ class World:
     live = self._model_age < MODEL_STALE
     self.road_fade = ease(self.road_fade, 1.0 if live else 0.0, dt, 0.35)
     self._active = ease(self._active, 1.0 if active else 0.0, dt, 0.15)
-    self.lead.update(lead if live else None, speed, dt)
+    self.lead.update(self.believe(lead if live else None, parked, dt), speed, dt)
     self.track_others(others if live else (), speed, dt)
     for item in self.fixed:
       item.move(speed, self.turn, dt)

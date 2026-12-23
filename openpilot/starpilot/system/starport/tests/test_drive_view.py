@@ -271,6 +271,21 @@ def test_factory_camera_vehicles_fill_the_other_lanes_without_repeating_the_foll
   assert len(named(drive(world, 2.0, lead=(30.0, 0.0, 13.0, 0.0), others=[]), "vehicle")) == 1
 
 
+def test_a_garage_door_is_not_a_car():
+  # Recorded in a driveway: certain, 2.2 m ahead, standing still.
+  door, world = (3.8, 0.0, 0.03, 0.0), World()
+  assert not named(drive(world, 2.0, lead=door, speed=0.0, parked=True), "vehicle")
+  assert not named(drive(world, 1.0, lead=door, speed=1.5), "vehicle")  # brake off, driving away
+  drive(world, 1.5, lead=None)
+  assert len(named(drive(world, 1.5, lead=(30.0, 0.0, 0.0, 0.0)), "vehicle")) == 1  # a stopped car met on the road
+
+
+def test_a_real_car_ahead_appears_once_it_moves_after_parking():
+  world = World()
+  drive(world, 1.0, lead=(6.0, 0.0, 0.0, 0.0), speed=0.0, parked=True)
+  assert len(named(drive(world, 1.5, lead=(8.0, 0.0, 3.0, 0.5), speed=1.0), "vehicle")) == 1
+
+
 def test_a_lost_model_fades_the_road_and_bad_numbers_are_ignored():
   world = World()
   drive(world, 1.0, lead=(30.0, 0.0, 13.0, 0.0))

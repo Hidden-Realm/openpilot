@@ -173,7 +173,8 @@ class DriveView:
       interval, speed=speed, model=model, lead=self._world.read_lead(radar) if radar is not None else None, others=others, beside=sides,
       blinkers=(bool(car.leftBlinker), bool(car.rightBlinker)) if car is not None else (False, False),
       braking=bool(car.brakePressed) or bool(getattr(state, "brake_lights", False)) if car is not None else False,
-      active=bool(state is not None and (state.engaged or state.lateral_active)))
+      active=bool(state is not None and (state.engaged or state.lateral_active)),
+      parked=car is not None and (bool(car.parkingBrake) or car.gearShifter == "reverse"))
 
   def _read_signs(self, ui, now_ns: int, after: int, speed: float, state) -> None:
     from openpilot.starpilot.speed_limits.vision.stop_observation import read_stop_evidence
