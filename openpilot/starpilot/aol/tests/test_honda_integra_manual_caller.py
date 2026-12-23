@@ -17,6 +17,7 @@ from opendbc.can.packer import CANPacker
 from opendbc.can.parser import CANParser
 from opendbc.car import Bus, car_helpers, gen_empty_fingerprint, structs
 from opendbc.car.honda.hud_objects import create_hud_object
+from opendbc.car.honda.interface import CarInterface
 from opendbc.car.honda.lane_path import MUX_CYCLE
 from opendbc.car.honda.values import CAR, DBC
 from opendbc.safety.tests.libsafety import libsafety_py
@@ -29,7 +30,9 @@ from openpilot.selfdrive.selfdrived.selfdrived import SelfdriveD
 from openpilot.starpilot.aol.tests.honda_native_fixture import honda_native_pair
 from openpilot.starpilot.aol.tests.honda_pandad_order import PandadOrder
 from openpilot.starpilot.aol.tests.honda_selfdrive_step import selfdrive_step
+from openpilot.starpilot.car.honda.cluster import DEFAULT_ON_MARKER, default_on
 from openpilot.starpilot.lateral.tests.test_lane_runtime import feed
+from openpilot.starpilot.storage import starpilot_storage_root
 
 DIAGNOSTIC = 1 << 3
 LANE_PATH, HUD_OBJECTS, LKAS_HUD_2 = 0x6CD5554, 0x6CD5557, 0xF31AA54
@@ -57,7 +60,26 @@ def road(now):
   return event.as_reader()
 
 
+class FactoryLaneKeep:
+  """The camera's own lane keep: each press of the LKAS button toggles it."""
+  def __init__(self, on=True, deaf=False, flaky=False):
+    self.on, self.deaf, self.flaky, self.presses, self.last = on, deaf, flaky, 0, -100
+
+  def see(self, tick, buttons):
+    if (0, 1) not in buttons:
+      return
+    if tick - self.last > 10:
+      self.presses += 1
+      # Flaky: misses the first press, takes the second as two
+      if not self.deaf and not (self.flaky and self.presses < 3):
+        self.on = not self.on
+    self.last = tick
+
+
 class TestManualIntegraCaller(unittest.TestCase):
+  factory_lane_keep = None
+  first_start = False
+
   @classmethod
   def setUpClass(cls):
     super().setUpClass()
@@ -67,8 +89,13 @@ class TestManualIntegraCaller(unittest.TestCase):
     saved = Params()
     for name, value in (('OpenpilotEnabledToggle', True), ('AlphaLongitudinalEnabled', alpha), ('AlwaysOnLateral', True),
                         ('SafeMode', False), ('IsOffroad', False), ('ControlsReady', False), ('IsReleaseBranch', False),
-                        ('HondaCivicCluster', cluster)):
+                        ('HondaCivicCluster', cluster and not self.first_start)):
       saved.put_bool(name, value, block=True)
+    marker = starpilot_storage_root() / DEFAULT_ON_MARKER
+    marker.unlink(missing_ok=True)
+    if not self.first_start:
+      marker.parent.mkdir(parents=True, exist_ok=True)
+      marker.touch()
     for name, value in (('LKASButtonControl', 0), ('MainCruiseButtonControl', 0), ('PauseAOLOnBrake', 0.0)):
       saved.put(name, value, block=True)
     fingerprint = gen_empty_fingerprint()
@@ -99,7 +126,8 @@ class TestManualIntegraCaller(unittest.TestCase):
       'ACC_HUD': {'CRUISE_SPEED': 45.0},
       'CRUISE': {'CRUISE_SPEED_PCM': 45.0},
     }
-    camera = {'LKAS_HUD': {'STEERING_REQUIRED': int(hands > 0), 'BEEP': int(hands > 1)}}
+    lane_keep = self.factory_lane_keep is not None and self.factory_lane_keep.on
+    camera = {'LKAS_HUD': {'LKAS_READY': int(lane_keep), 'STEERING_REQUIRED': int(lane_keep and hands > 0), 'BEEP': int(lane_keep and hands > 1)}}
     out = []
     for bus, parser in ci.can_parsers.items():
       for address in sorted(parser.addresses):
@@ -207,17 +235,23 @@ class TestManualIntegraCaller(unittest.TestCase):
                 patch.object(controls.pm, 'send', side_effect=capture)):
             controls.publish(*controls.state_control())
           latest.update(control)
-          blocked, dash, hands_on = 0, [], None
+          blocked, dash, hands_on, buttons = 0, [], None, []
           if 'sendcan' in published:
             for m in published['sendcan'].sendcan:
               ok = safety.safety_tx_hook(libsafety_py.make_CANPacket(m.address, m.src, m.dat))
               if m.address in (LANE_PATH, HUD_OBJECTS, LKAS_HUD_2):
                 dash.append((m.address, bytes(m.dat), ok))
+              if m.address == 0x296:
+                self.assertEqual(m.src, 2)
+                blocked += not ok
+                buttons.append(((m.dat[0] >> 5) & 7, (m.dat[0] >> 2) & 3))
               if m.address == 0x33D and m.src == 0:
                 hands_on = (m.dat[1] & 1, m.dat[2] & 3)
               if m.address == 0xE4:
                 blocked += not ok
                 tx.update([(now, [(m.address, bytes(m.dat), m.src)])])
+          if self.factory_lane_keep is not None:
+            self.factory_lane_keep.see(tick, buttons)
           cs, cc = published['carState'].carState, control['carControl'].carControl
           rows.append(SimpleNamespace(
             tick=tick, can=cs.canValid, main=cs.cruiseState.available, cruise=cs.cruiseState.enabled, enabled=sd.enabled,
@@ -225,7 +259,8 @@ class TestManualIntegraCaller(unittest.TestCase):
             controls=bool(safety.get_controls_allowed()), torque=tx.vl['STEERING_CONTROL']['STEER_TORQUE'], blocked=blocked, dash=dash,
             wheel=str(published['slcCruiseEvent'].slcCruiseEvent.wheelAction.buttonKey) if 'slcCruiseEvent' in published else '',
             events=tuple(str(e.name) for e in new['onroadEvents'].onroadEvents) if 'onroadEvents' in new else None,
-            alert=new['selfdriveState'].selfdriveState.alertText1 if 'selfdriveState' in new else '', hands_on=hands_on,
+            alert=new['selfdriveState'].selfdriveState.alertText1 if 'selfdriveState' in new else '', hands_on=hands_on, buttons=buttons,
+            factory=self.factory_lane_keep is not None and self.factory_lane_keep.on,
             alert_status=str(new['selfdriveState'].selfdriveState.alertStatus) if 'selfdriveState' in new else '',
             alert_sound=str(new['selfdriveState'].selfdriveState.alertSound) if 'selfdriveState' in new else '',
             alert_detail=new['selfdriveState'].selfdriveState.alertText2 if 'selfdriveState' in new else ''))
@@ -304,23 +339,52 @@ class TestManualIntegraCaller(unittest.TestCase):
     rows = self.drive(script=lambda t: takeover(t) | {'main': int(40 <= t < 250)}, ticks=400)
     self.assertFalse(any(row.lat or row.permission for row in rows[260:]), 'cruise button must still turn lane keep off')
 
-  def test_factory_hands_on_warning_is_shown_and_cruise_loss_is_not_red(self):
-    # The recorded order: the camera asks for hands, beeps, then turns cruise off while the comma keeps steering.
+  def test_factory_lane_keep_is_switched_off_so_cruise_never_wants_hands(self):
+    # Its LKAS button was pressed before cruise was set. A hands-on warning is due 13 s later; the button must win long before.
+    self.factory_lane_keep = FactoryLaneKeep()
+    rows = self.drive(script=lambda t: {'main': int(t >= 40), 'button': 3 if t == 100 else 0, 'cruise': int(t >= 101), 'hands': int(t >= 700)}, ticks=800)
+    self.assertFalse(any(row.blocked for row in rows[20:]))
+    self.assertEqual(self.factory_lane_keep.presses, 1)
+    self.assertFalse(any(row.buttons for row in rows[:101]), 'pressed without cruise')
+    self.assertFalse(any(row.factory for row in rows[340:]))
+    self.assertTrue(all(row.lat and row.enabled for row in rows[330:]))
+    self.assertFalse([row for row in rows if 'LKAS' in row.alert or 'Cruise' in row.alert])
+    self.assertEqual({row.hands_on for row in rows if row.hands_on is not None}, {(0, 0)})
+
+  def test_missed_or_double_presses_are_corrected(self):
+    self.factory_lane_keep = FactoryLaneKeep(flaky=True)
+    rows = self.drive(script=lambda t: {'main': int(t >= 40), 'button': 3 if t == 100 else 0, 'cruise': int(t >= 101)}, ticks=900)
+    self.assertEqual(self.factory_lane_keep.presses, 3)
+    self.assertFalse(rows[-1].factory or rows[-1].buttons)
+    self.assertFalse(any(row.blocked for row in rows[20:]))
+
+  def test_factory_lane_keep_already_off_is_never_touched(self):
+    self.factory_lane_keep = FactoryLaneKeep(on=False)
+    rows = self.drive(script=lambda t: {'main': int(t >= 40), 'button': 3 if t == 100 else 0, 'cruise': int(t >= 101)}, ticks=500)
+    self.assertFalse(any(row.buttons for row in rows))
+
+  def test_the_drivers_buttons_come_first(self):
+    self.factory_lane_keep = FactoryLaneKeep(deaf=True)
+    rows = self.drive(script=lambda t: {'main': int(t >= 40), 'button': 3 if t == 100 else 4 if 310 <= t < 330 else 0, 'cruise': int(t >= 101),
+                                        'setting': 1 if 600 <= t < 620 else 0}, ticks=700)
+    self.assertTrue(any(row.buttons for row in rows[300:310]))
+    self.assertFalse(any(row.buttons for row in (*rows[312:520], *rows[602:700])))
+
+  def test_factory_lane_keep_that_stays_on_asks_for_its_button_and_cruise_loss_is_not_red(self):
+    self.factory_lane_keep = FactoryLaneKeep(deaf=True)
+
     def script(tick):
-      return {'main': int(tick >= 40), 'button': 3 if tick == 100 else 0, 'cruise': int(101 <= tick < 300),
-              'hands': 2 if 240 <= tick < 330 else 1 if 180 <= tick < 240 else 0}
-    rows = self.drive(script=script, ticks=760)
-    dash = {row.tick: row.hands_on for row in rows if row.hands_on is not None}
-    self.assertEqual({dash[t] for t in dash if 100 < t < 180}, {(0, 0)})
-    self.assertEqual({dash[t] for t in dash if 190 <= t < 240}, {(1, 0)})
-    self.assertEqual({dash[t] for t in dash if 250 <= t < 330}, {(1, 1)})
-    self.assertEqual({dash[t] for t in dash if t >= 350}, {(0, 0)})
-    for tick, sound in ((200, 'prompt'), (260, 'promptRepeat')):
-      self.assertEqual((rows[tick].alert, rows[tick].alert_sound), ('Hold the Wheel', sound), rows[tick])
-    self.assertFalse([row for row in rows if row.alert == 'Hold the Wheel' and (row.tick < 180 or row.tick > 302)])
-    off = rows[320]
-    self.assertEqual((off.alert, off.alert_status, off.alert_detail), ('Cruise Is Off', 'userPrompt', 'The car felt no hands. Still steering'))
-    self.assertTrue(all(row.lat and row.torque for row in rows[200:]))
+      return {'main': int(tick >= 40), 'button': 3 if tick == 100 else 0, 'cruise': int(101 <= tick < 1700),
+              'hands': 2 if 1600 <= tick < 1730 else 1 if 1500 <= tick < 1600 else 0}
+    rows = self.drive(script=script, ticks=2200)
+    self.assertEqual(self.factory_lane_keep.presses, 5)  # then it gives up
+    self.assertFalse(any(row.blocked for row in rows[20:] if row.tick < 1700))
+    self.assertEqual({row.hands_on for row in rows if row.hands_on is not None}, {(0, 0)})
+    for tick, sound in ((1520, 'prompt'), (1620, 'promptRepeat')):
+      self.assertEqual((rows[tick].alert, rows[tick].alert_sound), ('Press the LKAS Button', sound), rows[tick])
+    off = rows[1720]
+    self.assertEqual((off.alert, off.alert_status, off.alert_detail), ('Cruise Is Off', 'userPrompt', 'Acura lane keep ended it. Still steering'))
+    self.assertTrue(all(row.lat for row in rows[200:]))
     self.assertFalse([row for row in rows if row.alert_status == 'critical'])
     self.assertFalse(rows[-1].alert)
 
@@ -355,6 +419,30 @@ class TestManualIntegraCaller(unittest.TestCase):
         self.assertNotEqual(shown.vl['LANE_PATH']['PATH_OFFSET_1'], 2047)
         if not alpha:  # the test's planner has no lead for openpilot longitudinal
           self.assertIn((0, 1, 40), cars)  # the model's car ahead
+
+  def test_dash_lanes_are_on_from_the_first_start_with_factory_lane_keep_off(self):
+    self.first_start, self.factory_lane_keep = True, FactoryLaneKeep(on=False)
+    rows = self.drive(cluster=True, script=lambda t: {'main': int(t >= 40)}, ticks=300)
+    self.assertFalse(any(row.buttons or row.blocked for row in rows[20:]))
+    lanes = [data for row in rows[150:] for address, data, ok in row.dash if address == LKAS_HUD_2 and ok]
+    self.assertTrue(lanes)
+    shown = CANParser(DBC[CAR.ACURA_INTEGRA][Bus.pt], [('LKAS_HUD_2', 0)], 0)
+    for i, data in enumerate(lanes):
+      shown.update([(i + 1, [(LKAS_HUD_2, data, 0)])])
+      self.assertEqual((shown.vl['LKAS_HUD_2']['LEFT_LANE'], shown.vl['LKAS_HUD_2']['RIGHT_LANE']), (3, 3))
+
+  def test_turning_the_dash_lanes_off_stays_off(self):
+    with OpenpilotPrefix():
+      (starpilot_storage_root() / DEFAULT_ON_MARKER).unlink(missing_ok=True)
+      params = Params()
+      cp = CarInterface.get_params(CAR.ACURA_INTEGRA, gen_empty_fingerprint(), [], False, False, False)
+      cp.fingerprintSource = structs.CarParams.FingerprintSource.fixed
+      params.put_bool('HondaCivicCluster', False, block=True)
+      default_on(cp, params)
+      self.assertTrue(params.get_bool('HondaCivicCluster'))
+      params.put_bool('HondaCivicCluster', False, block=True)
+      default_on(cp, params)
+      self.assertFalse(params.get_bool('HondaCivicCluster'))
 
   def test_dash_setting_off_sends_nothing(self):
     rows = self.drive(ticks=120)

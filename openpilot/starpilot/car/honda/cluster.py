@@ -8,12 +8,35 @@ from opendbc.car.honda import hud_objects, lane_path
 from opendbc.car.honda.cluster_profile import CLUSTER_ADDRESSES, CLUSTER_KEY, cluster_supported, cluster_word, integra_manual
 from opendbc.car.honda.values import CAR, DBC
 from openpilot.cereal import messaging
+from openpilot.common.swaglog import cloudlog
+from openpilot.starpilot.storage import starpilot_storage_root
 
 
 CAMERA_TIMEOUT_NS = 1_000_000_000
+DEFAULT_ON_MARKER = 'integra-dash-default'
+
+
+def default_on(cp, params):
+  """Turn the dash drawing on once for a manual Integra; after that the driver's own choice stands.
+
+  Its factory lane keep is kept off, and without it the camera sends an empty road.
+  """
+  if not integra_manual(cp) or cp.openpilotLongitudinalControl or not cluster_supported(cp):
+    return
+  marker = starpilot_storage_root() / DEFAULT_ON_MARKER
+  try:
+    if marker.exists():
+      return
+    marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    marker.touch()  # first, so a failed save can never undo a later choice
+    params.put_bool(CLUSTER_KEY, True, block=True)
+  except OSError:
+    cloudlog.exception("Could not turn on the Integra dash drawing")
 
 
 def configure(cp, params, is_release, camera_fingerprint=None):
+  if not is_release:
+    default_on(cp, params)
   if is_release or not cluster_supported(cp) or not params.get_bool(CLUSTER_KEY):
     return None
   word = cluster_word(cp)

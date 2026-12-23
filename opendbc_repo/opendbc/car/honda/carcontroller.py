@@ -7,6 +7,8 @@ from opendbc.can import CANPacker
 from opendbc.car import Bus, DT_CTRL, rate_limit, make_tester_present_msg, structs
 from opendbc.car.honda import hondacan
 from opendbc.car.honda.accord_mvl_stock import AccordMvlStock, qualified as mvl_stock_qualified
+from opendbc.car.honda.cluster_profile import integra_manual
+from opendbc.car.honda.factory_lane_keep import FactoryLaneKeepOff
 from opendbc.car.honda.modified_civic_steering import ModifiedCivicSteering
 from opendbc.car.honda.nidec_interceptor import NidecInterceptor, create_command, qualified as interceptor_qualified
 from opendbc.car.honda.bosch_longitudinal import BoschLongitudinal, qualified as bosch_long_qualified
@@ -108,6 +110,7 @@ class CarController(CarControllerBase):
     self.nidec_interceptor = NidecInterceptor(CP) if interceptor_qualified(CP) else None
     self.interceptor_learning_params = None
     self.accord_mvl_stock = AccordMvlStock() if mvl_stock_qualified(CP) else None
+    self.factory_lane_keep = FactoryLaneKeepOff() if integra_manual(CP) and not CP.openpilotLongitudinalControl else None
     self.tja_control = bool(CP.flags & HondaFlags.BOSCH_TJA_CONTROL)
     self.modified_civic_steering = (ModifiedCivicSteering() if CP.carFingerprint == CAR.HONDA_CIVIC_BOSCH and
                                     CP.flags & HondaFlags.EPS_MODIFIED and not CP.passive and not CP.dashcamOnly and not CP.notCar else None)
@@ -331,6 +334,9 @@ class CarController(CarControllerBase):
 
     if self.accord_mvl_stock is not None:
       can_sends.extend(self.accord_mvl_stock.update(self.packer, self.CAN, self.CP, CC, CS, self.frame))
+
+    if self.factory_lane_keep is not None:
+      can_sends.extend(self.factory_lane_keep.update(self.packer, self.CAN, self.CP, CC, CS))
 
     if self.interceptor_learning_params is not None:
       self.interceptor_learning_params.persist(self.frame)
