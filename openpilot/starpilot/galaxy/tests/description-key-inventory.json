@@ -397,6 +397,7 @@
   "sounds:auto:RefuseVolume",
   "sounds:auto:WarningImmediateVolume",
   "sounds:auto:WarningSoftVolume",
+  "starport:drive_view",
   "steering_delay",
   "steering_delay_reset",
   "torque:automatic_delay:value",

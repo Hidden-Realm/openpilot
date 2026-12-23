@@ -10,6 +10,7 @@ from openpilot.starpilot.ui.display_preferences import (
 )
 from openpilot.starpilot.ui.feature_settings_state import FeatureRow, FeatureSettingsRequest, FeatureSettingsState
 from openpilot.starpilot.ui.presentation import Profile
+from openpilot.starpilot.system.starport.drive_view import settings as drive_view
 
 
 LABELS = {
@@ -22,6 +23,7 @@ LABELS = {
   SCREEN_OFF_MINUTES: "On-Road Screen Off Timer",
   GPU_LOADING: "Keep Screen On While eGPU Loads",
   RETAIN_CAMERA_SATURATION: "Retain color saturation through all engagement levels",
+  drive_view.KEY: "Android Auto 3D View",
 }
 AUTO_PREFIX = "display:auto:"
 INDEPENDENT = (SCREEN_OFF, SCREEN_OFF_MINUTES, GPU_LOADING, RETAIN_CAMERA_SATURATION)
@@ -42,11 +44,12 @@ def _display(key: str, value: int | None, valid: bool, unsupported: bool) -> str
 
 
 class DisplayOwner:
-  def __init__(self, params, parked: Callable[[], bool], *, gpu_capable=None):
+  def __init__(self, params, parked: Callable[[], bool], *, gpu_capable=None, drive_view_path=None):
     from openpilot.common.hardware import HARDWARE
     self.gpu_capable = HARDWARE.get_device_type() in ("tici", "mici") if gpu_capable is None else bool(gpu_capable)
     self.params = params
     self.parked = parked
+    self.drive_view_path = drive_view_path
 
   def snapshot(self, profile: Profile) -> FeatureSettingsState:
     large = profile == Profile.LARGE
@@ -103,10 +106,17 @@ class DisplayOwner:
     defaults = {key: ('Off' if key in DISPLAY_SWITCHES else 'Auto' if key in BRIGHTNESS else str(default_value(key, large=large)))
                 for key in KEYS}
     rows = tuple(replace(row, default_value=defaults[row.key]) if row.key in defaults else row for row in rows)
+    # Kept in its own small file, beside StarPort's other data: see drive_view/settings.py.
+    rows += (FeatureRow(drive_view.KEY, LABELS[drive_view.KEY], "On" if drive_view.read(self.drive_view_path)["enabled"] else "Off",
+                        choices=("Off", "On"), available=parked, default_value="On",
+                        reason="Adds a button to the car screen that swaps the camera for a 3D driving view. Off removes the button and loads none of it."),)
     return FeatureSettingsState(page="display", title="Display", subtitle="Saved brightness and interaction timing.",
                                 rows=tuple(rows), parked=parked)
 
   def apply(self, request: FeatureSettingsRequest) -> bool:
+    if request.key == drive_view.KEY:
+      return (request.value in ("Off", "On") and self.parked() and
+              drive_view.write(self.drive_view_path, enabled=request.value == "On"))
     key = request.key.removeprefix(AUTO_PREFIX)
     if key not in KEYS or not self.parked() or key == GPU_LOADING and not self.gpu_capable:
       return False

@@ -1,0 +1,338 @@
+"""Draws one ``Scene`` in 3D into a texture. Knows nothing about openpilot."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import numpy as np
+
+from openpilot.starpilot.system.starport.drive_view import gl as api
+from openpilot.starpilot.system.starport.drive_view.scene import (ACTIVE, COLUMNS, DASHED, EDGE, IDLE, ROAD, ROWS, SHADOW, SOLID,
+                                                                  STOP, Scene)
+
+MODELS = Path(__file__).with_name("assets") / "models.npz"
+MODEL_STRIDE = 20
+MODEL_LAYOUT = ((3, api.FLOAT, 0, 0), (4, api.BYTE, 1, 12), (4, api.UNSIGNED_BYTE, 1, 16))
+STRIP_VALUES = 7  # x, y, z, across, along, kind, alpha
+STRIP_LAYOUT = ((3, api.FLOAT, 0, 0), (4, api.FLOAT, 0, 12))
+MAX_QUADS = 24
+
+BACKGROUND = (0.052, 0.057, 0.068)
+FIELD_OF_VIEW = math.radians(34)
+OWN_PAINT = (0.60, 0.64, 0.70)
+VEHICLE_PAINT = (0.50, 0.53, 0.58)
+FOG = (70.0, 120.0)  # m from the car: where the scene starts to fade, and where it is gone
+
+FOG_FUNCTION = """
+uniform vec2 fog;
+float clearness(vec2 p) { return 1.0 - smoothstep(fog.x, fog.y, length(p)); }
+"""
+
+STRIP_VERTEX = """
+layout(location = 0) in vec3 position;
+layout(location = 1) in vec4 detail;
+uniform mat4 camera;
+out vec3 world;
+out vec2 cell;
+flat out int kind;
+out float alpha;
+void main() {
+  world = position;
+  cell = detail.xy;
+  kind = int(detail.z + 0.5);
+  alpha = detail.w;
+  gl_Position = camera * vec4(position, 1.0);
+}
+"""
+
+STRIP_FRAGMENT = FOG_FUNCTION + """
+in vec3 world;
+in vec2 cell;
+flat in int kind;
+in float alpha;
+uniform vec4 tint[9];
+out vec4 color;
+void main() {
+  vec4 c = tint[kind];
+  float a = alpha * c.a * clearness(world.xy);
+  float across = abs(cell.x);
+  float soft = max(fwidth(cell.x), 1e-4);
+  if (kind == 0) {
+    a *= smoothstep(1.0, 0.985 - soft, across);
+  } else if (kind == 7) {
+    // A soft contact shadow: cell is the position inside the quad, -1 to 1 both ways.
+    vec2 d = max(abs(cell) - vec2(0.62, 0.80), 0.0) / vec2(0.38, 0.20);
+    float s = clamp(1.0 - length(d), 0.0, 1.0);
+    a *= s * s * (3.0 - 2.0 * s);
+  } else {
+    a *= smoothstep(1.0, 1.0 - 1.6 * soft, across);
+    if (kind == 2) {
+      float phase = fract(cell.y / 12.0) * 12.0;
+      float edge = max(fwidth(cell.y), 0.05);
+      a *= smoothstep(0.0, edge, phase) * (1.0 - smoothstep(4.5 - edge, 4.5, phase));
+    } else if (kind == 4 || kind == 5) {
+      // The path: bright edges, a calmer middle and a slow pulse of light running ahead.
+      c.rgb *= 0.80 + 0.32 * across * across;
+      a *= 0.72 + 0.28 * across;
+    }
+  }
+  if (a < 0.004) discard;
+  color = vec4(c.rgb, a);
+}
+"""
+
+MODEL_VERTEX = """
+layout(location = 0) in vec3 position;
+layout(location = 1) in vec4 packed_normal;
+layout(location = 2) in vec4 tint;
+uniform mat4 camera;
+uniform vec4 place;    // x, y, z, scale
+uniform vec2 heading;  // cos, sin
+out vec3 world;
+out vec3 normal;
+out vec4 base;
+flat out int material;
+vec3 turn(vec3 v) { return vec3(v.x * heading.x - v.y * heading.y, v.x * heading.y + v.y * heading.x, v.z); }
+void main() {
+  material = int(packed_normal.w * 127.0 + 0.5);
+  normal = turn(packed_normal.xyz);
+  base = tint;
+  world = turn(position * place.w) + place.xyz;
+  gl_Position = camera * vec4(world, 1.0);
+}
+"""
+
+MODEL_FRAGMENT = FOG_FUNCTION + """
+in vec3 world;
+in vec3 normal;
+in vec4 base;
+flat in int material;
+uniform vec3 eye;
+uniform vec3 paint;
+uniform float fade;
+uniform vec4 glow;  // tail, left, right, head
+out vec4 color;
+// A plain studio: a wide soft light overhead, a darker horizon and a dim floor.
+vec3 studio(vec3 d) {
+  float up = d.z;
+  vec3 c = mix(vec3(0.05, 0.055, 0.065), vec3(0.20, 0.215, 0.24), smoothstep(-0.10, 0.35, up));
+  c += vec3(0.62, 0.67, 0.75) * smoothstep(0.25, 1.0, up);
+  c += vec3(0.16, 0.18, 0.21) * smoothstep(0.03, 0.10, up) * (1.0 - smoothstep(0.14, 0.34, up));
+  return c;
+}
+void main() {
+  vec3 n = normalize(normal);
+  vec3 v = normalize(eye - world);
+  float open_sky = base.a;
+  vec3 albedo = material == 1 ? base.rgb * paint : base.rgb;
+  float up = n.z * 0.5 + 0.5;
+  vec3 ambient = mix(vec3(0.15, 0.16, 0.18), vec3(0.56, 0.59, 0.65), up * up) * open_sky;
+  float key = max(dot(n, normalize(vec3(-0.45, 0.38, 0.80))), 0.0);
+  vec3 light = ambient + vec3(0.58, 0.58, 0.57) * key * mix(0.5, 1.0, open_sky);
+  if (material == 0) light *= 1.6;  // signs are reflective
+  float facing = clamp(dot(n, v), 0.0, 1.0);
+  float fresnel = pow(1.0 - facing, 5.0);
+  float shine = material == 2 ? 0.07 + 0.60 * fresnel : material == 1 ? 0.055 + 0.42 * fresnel :
+                material == 0 ? 0.0 : 0.05 + 0.35 * fresnel;
+  vec3 c = albedo * light + studio(reflect(-v, n)) * shine * mix(0.35, 1.0, open_sky);
+  if (material >= 4) {
+    float on = material == 4 ? glow.x : material == 5 ? glow.y : material == 6 ? glow.z : glow.w;
+    vec3 lamp = base.rgb / max(max(base.r, base.g), max(base.b, 0.01));
+    c = mix(c, lamp * (0.95 + 0.35 * facing) + 0.22 * facing, clamp(on, 0.0, 1.0));
+  }
+  float a = fade * clearness(world.xy);
+  if (a < 0.004) discard;
+  color = vec4(c, a);
+}
+"""
+
+SKY_VERTEX = """
+out vec2 at;
+void main() {
+  at = vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0);
+  gl_Position = vec4(at, 0.0, 1.0);
+}
+"""
+
+SKY_FRAGMENT = """
+in vec2 at;
+uniform vec3 back;
+uniform float horizon;
+out vec4 color;
+void main() {
+  float ground = smoothstep(horizon + 0.10, horizon - 1.25, at.y);
+  float glow = exp(-pow((at.y - horizon) / 0.34, 2.0)) * (1.0 - 0.45 * at.x * at.x);
+  vec3 c = back * (0.80 + 0.95 * ground) + vec3(0.030, 0.034, 0.043) * glow;
+  // One level of noise hides banding on a dark gradient.
+  float noise = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
+  color = vec4(c + noise / 255.0, 1.0);
+}
+"""
+
+TINTS = {ROAD: (0.140, 0.150, 0.172, 0.96), SOLID: (0.86, 0.89, 0.94, 0.95), DASHED: (0.86, 0.89, 0.94, 0.95), EDGE: (0.40, 0.44, 0.51, 0.75),
+         ACTIVE: (0.18, 0.47, 1.0, 0.88), IDLE: (0.50, 0.55, 0.63, 0.34), STOP: (0.95, 0.97, 1.0, 0.98), SHADOW: (0.0, 0.0, 0.0, 0.62)}
+
+
+def look_at(eye, target):
+  forward = np.subtract(target, eye).astype(float)
+  forward /= np.linalg.norm(forward)
+  right = np.cross(forward, (0, 0, 1))
+  right /= np.linalg.norm(right)
+  up = np.cross(right, forward)
+  view = np.eye(4)
+  view[0, :3], view[1, :3], view[2, :3] = right, up, -forward
+  view[:3, 3] = -view[:3, :3] @ np.array(eye, float)
+  return view
+
+
+def perspective(field_of_view, aspect, near=1.0, far=260.0):
+  scale = 1 / math.tan(field_of_view / 2)
+  matrix = np.zeros((4, 4))
+  matrix[0, 0], matrix[1, 1] = scale / aspect, scale
+  matrix[2, 2], matrix[2, 3], matrix[3, 2] = (far + near) / (near - far), 2 * far * near / (near - far), -1
+  return matrix
+
+
+def strip_indices(rows: int, columns: int, quads: int):
+  first = np.arange(columns - 1) * 2
+  strip = np.stack([first, first + 2, first + 1, first + 1, first + 2, first + 3], axis=1).reshape(-1)
+  strips = (strip[None] + np.arange(rows)[:, None] * columns * 2).reshape(-1)
+  quad = np.array([0, 2, 1, 1, 2, 3])
+  return np.concatenate([strips, (quad[None] + np.arange(quads)[:, None] * 4).reshape(-1) + rows * columns * 2]).astype(np.uint16)
+
+
+class Renderer:
+  def __init__(self, width: int, height: int, samples: int = 4):
+    self.gl = gl = api.load()
+    self.width, self.height = width, height
+    self._closers = []
+    try:
+      self.target = self._own(api.Target(gl, width, height, samples))
+      self.sky = self._own(api.Program(gl, SKY_VERTEX, SKY_FRAGMENT))
+      self.strips = self._own(api.Program(gl, STRIP_VERTEX, STRIP_FRAGMENT))
+      self.models = self._own(api.Program(gl, MODEL_VERTEX, MODEL_FRAGMENT))
+      with np.load(MODELS) as arrays:
+        self.meshes = {name[:-2]: self._own(api.Mesh(gl, MODEL_LAYOUT, MODEL_STRIDE, arrays[name], arrays[name[:-2] + "_i"]))
+                       for name in arrays.files if name.endswith("_v")}
+      self._ground = np.zeros((ROWS * COLUMNS * 2 + MAX_QUADS * 4, STRIP_VALUES), np.float32)
+      self.ground = self._own(api.Mesh(gl, STRIP_LAYOUT, STRIP_VALUES * 4, self._ground.nbytes,
+                                       strip_indices(ROWS, COLUMNS, MAX_QUADS), dynamic=True))
+      self.empty = self._own(api.Mesh(gl, ((1, api.FLOAT, 0, 0),), 4, np.zeros(1, np.float32), np.zeros(1, np.uint16)))
+      # GLES guarantees gl_VertexID, so the background needs no vertices of its own.
+      self._tints = np.zeros((9, 4), np.float32)
+      for kind, tint in TINTS.items():
+        self._tints[kind] = tint
+      gl.UseProgram(self.strips.id)
+      gl.Uniform4fv(self.strips["tint"], 9, self._tints.ctypes.data)
+      gl.Uniform2f(self.strips["fog"], *FOG)
+      gl.UseProgram(self.models.id)
+      gl.Uniform2f(self.models["fog"], *FOG)
+      gl.UseProgram(self.sky.id)
+      gl.Uniform3f(self.sky["back"], *BACKGROUND)
+      if error := gl.GetError():
+        raise RuntimeError(f"Drive view setup failed ({error:#x})")
+    except BaseException:
+      self.close()
+      raise
+    finally:
+      api.restore(gl)
+
+  def _own(self, resource):
+    self._closers.append(resource.close)
+    return resource
+
+  @property
+  def texture(self) -> int:
+    return self.target.texture
+
+  def _fill_ground(self, scene: Scene) -> int:
+    """All flat shapes in one buffer, in drawing order: road, shadows, then markings."""
+    data = self._ground
+    strips = data[:ROWS * COLUMNS * 2].reshape(ROWS, COLUMNS, 2, STRIP_VALUES)
+    strips[...] = scene.strips
+    quads = data[ROWS * COLUMNS * 2:].reshape(MAX_QUADS, 4, STRIP_VALUES)
+    count = 0
+    for thing in scene.things:
+      if thing.shadow is None or thing.fade <= 0.01 or count == MAX_QUADS:
+        continue
+      half_x, half_y = thing.shadow
+      c, s = math.cos(thing.yaw), math.sin(thing.yaw)
+      for corner, (u, v) in enumerate(((-1, -1), (1, -1), (-1, 1), (1, 1))):
+        px, py = v * half_x, u * half_y
+        quads[count, corner] = (thing.x + px * c - py * s, thing.y + px * s + py * c, 0.0, u, v, SHADOW, thing.fade)
+      count += 1
+    return count
+
+  def draw(self, scene: Scene) -> int:
+    gl = self.gl
+    quads = self._fill_ground(scene)
+    try:
+      self.ground.update(self._ground)
+      projection = perspective(FIELD_OF_VIEW, self.width / self.height)
+      camera = projection @ look_at(scene.eye, scene.look)
+      # The horizon, straight ahead of the viewer on the ground.
+      level = np.subtract(scene.look, scene.eye)[:2] / max(math.dist(scene.look[:2], scene.eye[:2]), 1e-6) * 5000
+      ahead = camera @ np.array((scene.eye[0] + level[0], scene.eye[1] + level[1], 0, 1.0))
+      matrix = np.ascontiguousarray(camera.T, np.float32)
+      self.target.begin()
+      gl.Disable(api.SCISSOR_TEST)
+      gl.DepthMask(1)
+      gl.ClearColor(*BACKGROUND, 1.0)
+      gl.Clear(api.COLOR_BUFFER_BIT | api.DEPTH_BUFFER_BIT)
+      gl.Disable(api.CULL_FACE)
+      gl.Disable(api.DEPTH_TEST)
+      gl.Disable(api.BLEND)
+      gl.UseProgram(self.sky.id)
+      gl.Uniform1f(self.sky["horizon"], float(ahead[1] / ahead[3]))
+      gl.BindVertexArray(self.empty.array)
+      gl.DrawArrays(api.TRIANGLES, 0, 3)
+
+      gl.Enable(api.BLEND)
+      gl.BlendFuncSeparate(api.SRC_ALPHA, api.ONE_MINUS_SRC_ALPHA, api.ONE, api.ONE_MINUS_SRC_ALPHA)
+      gl.UseProgram(self.strips.id)
+      gl.UniformMatrix4fv(self.strips["camera"], 1, 0, matrix.ctypes.data)
+      self.ground.draw((ROWS * (COLUMNS - 1) + quads) * 6)
+
+      gl.Enable(api.DEPTH_TEST)
+      gl.Enable(api.CULL_FACE)
+      program = self.models
+      gl.UseProgram(program.id)
+      gl.UniformMatrix4fv(program["camera"], 1, 0, matrix.ctypes.data)
+      gl.Uniform3f(program["eye"], *scene.eye)
+      for thing in sorted(scene.things, key=lambda item: -math.dist((item.x, item.y), scene.eye[:2])):  # far to near, for the ones fading in or out
+        mesh = self.meshes.get(thing.model)
+        # Nothing may stand right in front of the viewer; the own car never does.
+        fade = thing.fade if thing.model == "own" else thing.fade * min(max((math.dist((thing.x, thing.y), scene.eye[:2]) - 5.0) / 4.0, 0.0), 1.0)
+        if mesh is None or fade <= 0.01:
+          continue
+        gl.Uniform4f(program["place"], thing.x, thing.y, thing.z, thing.scale)
+        gl.Uniform2f(program["heading"], math.cos(thing.yaw), math.sin(thing.yaw))
+        gl.Uniform3f(program["paint"], *(OWN_PAINT if thing.model == "own" else VEHICLE_PAINT))
+        gl.Uniform1f(program["fade"], fade)
+        gl.Uniform4f(program["glow"], *thing.glow)
+        mesh.draw()
+        self._number(program, thing)
+      gl.BindVertexArray(0)
+      self.target.resolve()
+      return self.target.texture
+    finally:
+      api.restore(gl)
+
+  def _number(self, program, thing) -> None:
+    """The digits on a speed-limit sign."""
+    if not thing.number:
+      return
+    c, s = math.cos(thing.yaw), math.sin(thing.yaw)
+    spacing = 0.265
+    for index, character in enumerate(thing.number):
+      mesh = self.meshes.get("digit_" + character)
+      if mesh is None:
+        continue
+      offset = ((len(thing.number) - 1) / 2 - index) * spacing * thing.scale
+      self.gl.Uniform4f(program["place"], thing.x - s * offset, thing.y + c * offset, thing.z, thing.scale)
+      mesh.draw()
+
+  def close(self) -> None:
+    while self._closers:
+      self._closers.pop()()

@@ -12,6 +12,7 @@ import unittest
 from openpilot.common.params import Params
 from openpilot.starpilot.ui import display_compact
 from openpilot.starpilot.ui.display_owner import DisplayOwner
+from openpilot.starpilot.system.starport.drive_view.settings import KEY as DRIVE_VIEW
 from openpilot.starpilot.ui.display_preferences import MASTER, RETAIN_CAMERA_SATURATION, SCREEN_OFF, read_choice, read_preferences
 from openpilot.starpilot.ui.feature_settings_state import (
   FEATURE_CONTROL_LEFT, FEATURE_CONTROL_RIGHT, FEATURE_ROW_HEIGHT, FEATURE_VISIBLE_ROWS,
@@ -86,7 +87,7 @@ class DisplaySettingsTests(unittest.TestCase):
           submenu = session.system_snapshot()
           self.assertEqual(tuple(row.key for row in submenu.rows), (MASTER, "ScreenBrightness", "ScreenBrightnessOnroad",
                                                                    "ScreenTimeout", "ScreenTimeoutOnroad", SCREEN_OFF, "OnroadScreenOffMinutes",
-                                                                   RETAIN_CAMERA_SATURATION))
+                                                                   RETAIN_CAMERA_SATURATION, DRIVE_VIEW))
           self.assertEqual(submenu.rows[1].source, self.row("ScreenBrightness").source)
           self.assertEqual(submenu.rows[1].dependencies, self.row("ScreenBrightness").dependencies)
           session._display_ui(FeatureUiAction("back"))
@@ -154,10 +155,10 @@ class DisplaySettingsTests(unittest.TestCase):
         inputs.release(800, y, root)
         submenu = session.system_snapshot()
         self.assertEqual(submenu.page, "display")
-        self.assertEqual(len(submenu.rows), 8)
+        self.assertEqual(len(submenu.rows), 9)
         self.assertEqual(submenu.rows[0].key, MASTER)
         self.assertTrue(all(not row.available for row in submenu.rows[1:]
-                            if row.key not in (SCREEN_OFF, "OnroadScreenOffMinutes", RETAIN_CAMERA_SATURATION)))
+                            if row.key not in (SCREEN_OFF, "OnroadScreenOffMinutes", RETAIN_CAMERA_SATURATION, DRIVE_VIEW)))
         self.assertTrue(submenu.rows[-1].available)
         self.assertFalse(read_preferences(self.params, large=True).enabled)
         session._emit(ShellRequest("settings", SettingsAction(SettingsActionKind.CLOSE)))
@@ -179,7 +180,7 @@ class DisplaySettingsTests(unittest.TestCase):
         self.assertEqual(session.system_snapshot().page, "display")
         self.assertFalse(read_preferences(self.params, large=True).enabled)
         self.assertTrue(all(not row.available for row in session.system_snapshot().rows[1:]
-                            if row.key not in (SCREEN_OFF, "OnroadScreenOffMinutes", RETAIN_CAMERA_SATURATION)))
+                            if row.key not in (SCREEN_OFF, "OnroadScreenOffMinutes", RETAIN_CAMERA_SATURATION, DRIVE_VIEW)))
         session._display_ui(FeatureUiAction("back"))
         self.parked = False
         root = session.system_snapshot()
