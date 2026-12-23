@@ -113,6 +113,8 @@ class Car:
     return np.maximum(np.maximum(belt - z, z - top), np.maximum(ends, 0.42 - np.abs(y)))
 
   def end_window(self, x, y, z, span):
+    if span is None:
+      return np.full(np.broadcast(x, y, z).shape, 1e3)
     rear, front = span
     belt = self.hood(np.clip(x, *self.roof_span))
     rise = np.clip((z - belt) / (self.roof_top - belt), 0, 1)
@@ -276,8 +278,10 @@ class Builder:
     return packed, triangles.astype(np.uint16)
 
 
-def build_car(car: Car, *, faces, step, spoiler=False):
+def build_car(car: Car, *, faces, step, spoiler=False, more=None, far=False):
   b = Builder()
+  if more is not None:
+    more(b)
   half = car.half_length + 0.06
   bounds = ((-half, half), (-car.half_width - 0.05, car.half_width + 0.05), (0.08, car.roof_top + 0.05))
   dark, trim = (0.035, 0.037, 0.042), (0.055, 0.057, 0.063)
@@ -315,6 +319,8 @@ def build_car(car: Car, *, faces, step, spoiler=False):
   add_shell(lambda x, y, z: np.maximum(solid(x, y, z) - 0.012, np.maximum(car.side_window(x, y, z), 0.022 - np.abs(x - car.pillar))),
             dark, GLASS, faces // 9)
   for span in (car.front_glass, car.rear_glass):
+    if span is None:
+      continue
     add_shell(lambda x, y, z, span=span: np.maximum(solid(x, y, z) - 0.012, car.end_window(x, y, z, span)), dark, GLASS, faces // 3)
 
   # Lower trim: sills, a rear diffuser and the front intake.
@@ -353,6 +359,10 @@ def build_car(car: Car, *, faces, step, spoiler=False):
   add_shell(lambda x, y, z: np.maximum(solid(x, y, z) - 0.012,
                                       np.maximum(np.maximum(x + car.half_length * 0.8, np.abs(z - plate_z) - 0.062), np.abs(y) - 0.165)),
             (0.30, 0.31, 0.33), METAL, faces // 40)
+
+  if far:  # from far away: plain wheels, and nothing too small to see
+    add_wheels(b, car.axles, car.wheel, car.half_width - 0.01, 0.22)
+    return b.build()
 
   # Mirrors.
   mirror_x, mirror_z = car.front_glass[0] + 0.42, float(car.hood(car.front_glass[0] + 0.42)) + 0.11
@@ -427,6 +437,182 @@ def crossover():
              roof=((-2.22, 1.05), (-2.02, 1.30), (-1.80, 1.545), (-1.25, 1.635), (-0.45, 1.665), (0.15, 1.63), (0.62, 1.42), (1.24, 0.99)),
              belt_half=0.825, roof_half=0.645, nose_bow=0.24, tail_bow=0.10, nose_taper=0.09, tail_taper=0.05, tail_z=0.985, head_z=0.785,
              rear_glass=(-2.16, -1.80), front_glass=(0.22, 1.14), side_glass=(0.76, -1.86), pillar=-0.28, clearance=0.21)
+
+
+def van():
+  """A tall delivery van; the windows of its rear doors are flat panes."""
+  car = Car(length=5.70, width=2.00, front_axle=1.85, rear_axle=-1.65, wheel=0.36,
+             hood=((-2.85, 1.15), (-2.6, 1.22), (-1.6, 1.22), (0.5, 1.20), (1.55, 1.18), (2.15, 1.05), (2.55, 0.92), (2.80, 0.76)),
+             roof=((-2.80, 1.20), (-2.74, 1.90), (-2.62, 2.32), (-2.0, 2.42), (-0.5, 2.45), (0.75, 2.40), (1.25, 2.12), (1.95, 1.12)),
+             belt_half=0.93, roof_half=0.82, nose_bow=0.22, tail_bow=0.05, nose_taper=0.08, tail_taper=0.02, tail_z=1.08, head_z=0.86,
+             rear_glass=None, front_glass=(0.86, 1.86), side_glass=(1.48, 0.42), pillar=9.0, clearance=0.20)
+
+  def panes(b):
+    for sign in (-1, 1):
+      b.box((-2.79, sign * 0.37, 1.86), (0.08, 0.60, 0.52), (0.035, 0.037, 0.042), GLASS)
+  return car, panes
+
+
+def pickup():
+  """A crew-cab pickup; its open bed is a dark panel set into the body."""
+  car = Car(length=5.75, width=2.00, front_axle=1.82, rear_axle=-1.72, wheel=0.40,
+            hood=((-2.88, 1.16), (-2.75, 1.27), (-1.6, 1.27), (-0.5, 1.24), (0.6, 1.23), (1.15, 1.22), (1.9, 1.17), (2.45, 1.09), (2.82, 0.90)),
+            roof=((-0.98, 1.22), (-0.90, 1.55), (-0.72, 1.83), (-0.2, 1.90), (0.45, 1.88), (0.80, 1.70), (1.38, 1.18)),
+            belt_half=0.90, roof_half=0.72, nose_bow=0.16, tail_bow=0.05, nose_taper=0.06, tail_taper=0.02, tail_z=1.08, head_z=0.95,
+            rear_glass=(-1.05, -0.66), front_glass=(0.52, 1.30), side_glass=(1.0, -0.80), pillar=0.10, clearance=0.28)
+
+  def bed(b):
+    b.box((-1.90, 0, 1.262), (1.60, 1.62, 0.05), (0.030, 0.031, 0.034), MATTE)
+  return car, bed
+
+
+def rounded_box(center, size, corner):
+  center, half = np.array(center, float), np.array(size, float) / 2
+  return lambda x, y, z: smax(smax(np.abs(x - center[0]) - half[0], np.abs(y - center[1]) - half[1], corner), np.abs(z - center[2]) - half[2], corner)
+
+
+def add_solid(b, field, bounds, step, faces, color, material=MATTE):
+  points, triangles = surface(field, bounds, step, faces)
+  normals = gradient(field, points)
+  b.add(points, triangles, normals, color, material, occlusion(field, points, normals))
+
+
+def add_box(b, center, size, corner, color, material=PAINT, faces=700, step=0.05):
+  bounds = tuple((c - s / 2 - 0.08, c + s / 2 + 0.08) for c, s in zip(center, size, strict=True))
+  add_solid(b, rounded_box(center, size, corner), bounds, step, faces, color, material)
+
+
+def add_wheels(b, places, radius, half_width, thick=0.26):
+  for x in places:
+    for sign in (-1, 1):
+      b.cylinder((x, sign * (half_width - thick), radius), (x, sign * half_width, radius), radius, (0.040, 0.041, 0.045), MATTE, 22)
+      b.disc((x, sign * (half_width + 0.004), radius), (0, sign, 0), radius * 0.58, (0.34, 0.35, 0.38), METAL, 20)
+
+
+def add_tail(b, x, half_width, z, size=(0.16, 0.24)):
+  for sign, material in ((1, LEFT), (-1, RIGHT)):
+    b.box((x, sign * (half_width - 0.16), z), (0.03, *size), (0.50, 0.02, 0.03), TAIL)
+    b.box((x, sign * (half_width - 0.16), z - 0.20), (0.03, size[0], 0.09), (0.45, 0.16, 0.02), material)
+
+
+def truck():
+  """A box truck: cab, cargo box, and lights low on the frame."""
+  b = Builder()
+  dark = (0.035, 0.037, 0.042)
+  add_box(b, (-1.05, 0, 2.18), (6.2, 2.45, 2.45), 0.05, (1, 1, 1), PAINT, 500)
+  add_box(b, (3.15, 0, 1.55), (1.75, 2.15, 1.95), 0.28, (0.9, 0.9, 0.92), PAINT, 900, 0.04)
+  add_box(b, (-0.2, 0, 0.82), (7.4, 0.95, 0.30), 0.03, dark, METAL, 200)
+  b.box((4.0, 0, 1.92), (0.10, 1.75, 0.72), dark, GLASS)
+  for sign in (-1, 1):
+    b.box((3.35, sign * 1.075, 1.92), (0.80, 0.03, 0.60), dark, GLASS)
+    b.box((4.02, sign * 0.80, 1.05), (0.05, 0.34, 0.18), (0.80, 0.86, 0.92), HEAD)
+  b.box((-4.16, 0, 2.20), (0.02, 2.10, 2.15), (0.62, 0.63, 0.66), METAL)
+  b.box((-4.10, 0, 0.62), (0.10, 2.20, 0.14), dark, METAL)
+  add_tail(b, -4.17, 1.22, 0.92)
+  add_wheels(b, (3.05, -2.75), 0.48, 1.12)
+  return b.build()
+
+
+def bus():
+  b = Builder()
+  dark = (0.035, 0.037, 0.042)
+  add_box(b, (0, 0, 1.72), (11.4, 2.52, 2.78), 0.20, (1, 1, 1), PAINT, 1400, 0.06)
+  for sign in (-1, 1):
+    b.box((-0.2, sign * 1.262, 2.15), (10.2, 0.02, 0.88), dark, GLASS)
+    b.box((5.70, sign * 0.92, 0.85), (0.05, 0.36, 0.20), (0.80, 0.86, 0.92), HEAD)
+  b.box((5.71, 0, 2.05), (0.03, 2.15, 1.30), dark, GLASS)
+  b.box((-5.71, 0, 2.30), (0.03, 1.90, 0.70), dark, GLASS)
+  add_tail(b, -5.715, 1.24, 1.15, (0.20, 0.34))
+  add_wheels(b, (3.55, -2.75), 0.50, 1.24)
+  return b.build()
+
+
+def stick(a, b, radius, end_radius=None):
+  """A limb: a line with a round thickness."""
+  a, b = np.array(a, float), np.array(b, float)
+  end_radius = radius if end_radius is None else end_radius
+
+  def field(x, y, z):
+    along = np.clip(((x - a[0]) * (b[0] - a[0]) + (y - a[1]) * (b[1] - a[1]) + (z - a[2]) * (b[2] - a[2])) / ((b - a) ** 2).sum(), 0, 1)
+    return np.sqrt(sum((v - (p + along * (q - p))) ** 2 for v, p, q in zip((x, y, z), a, b, strict=True))) - (radius + (end_radius - radius) * along)
+  return field
+
+
+def figure(limbs, blend=0.05):
+  def field(x, y, z):
+    value = limbs[0](x, y, z)
+    for limb in limbs[1:]:
+      value = smin(value, limb(x, y, z), blend)
+    return value
+  return field
+
+
+def person():
+  b = Builder()
+  limbs = [stick((0.10, 0.10, 0.06), (0.0, 0.09, 0.86), 0.065, 0.095), stick((-0.14, -0.10, 0.06), (0.0, -0.09, 0.86), 0.065, 0.095),
+           stick((0, 0, 0.92), (0, 0, 1.38), 0.145, 0.175), stick((0, 0.21, 1.38), (-0.06, 0.25, 0.88), 0.060, 0.045),
+           stick((0, -0.21, 1.38), (0.10, -0.25, 0.88), 0.060, 0.045), stick((0, 0, 1.45), (0, 0, 1.52), 0.06)]
+  add_solid(b, figure(limbs), ((-0.4, 0.4), (-0.42, 0.42), (-0.02, 1.62)), 0.022, 1500, (0.42, 0.50, 0.62))
+  add_solid(b, stick((0.01, 0, 1.63), (0.0, 0, 1.68), 0.105), ((-0.16, 0.16), (-0.16, 0.16), (1.48, 1.84)), 0.018, 400, (0.62, 0.64, 0.68))
+  return b.build()
+
+
+def rider(b, saddle, hands, feet):
+  """Someone sitting on two wheels, leaning forward to the handlebar."""
+  x, z = saddle
+  shoulder = (x + 0.34, z + 0.52)
+  limbs = [stick((x, 0, z + 0.10), (shoulder[0], 0, shoulder[1]), 0.15, 0.17)]
+  for sign in (-1, 1):
+    limbs += [stick((shoulder[0], sign * 0.20, shoulder[1]), (hands[0], sign * 0.27, hands[1]), 0.06, 0.045),
+              stick((x, sign * 0.10, z + 0.05), (x + 0.42, sign * 0.17, z - 0.06), 0.095, 0.075),
+              stick((x + 0.42, sign * 0.17, z - 0.06), (feet[0], sign * 0.15, feet[1]), 0.07, 0.055)]
+  add_solid(b, figure(limbs), ((x - 0.35, hands[0] + 0.15), (-0.42, 0.42), (feet[1] - 0.12, shoulder[1] + 0.25)), 0.024, 1500, (0.42, 0.50, 0.62))
+  head = (shoulder[0] + 0.10, shoulder[1] + 0.29)
+  around = ((head[0] - 0.2, head[0] + 0.2), (-0.2, 0.2), (head[1] - 0.2, head[1] + 0.22))
+  add_solid(b, stick((head[0], 0, head[1]), (head[0] - 0.03, 0, head[1] + 0.03), 0.135), around, 0.02, 400, (0.70, 0.72, 0.76), METAL)
+
+
+def hoop(b, x, radius, thick):
+  add_solid(b, lambda px, py, pz: np.sqrt((np.sqrt((px - x) ** 2 + (pz - radius) ** 2) - radius + thick) ** 2 + py ** 2) - thick,
+            ((x - radius - 0.03, x + radius + 0.03), (-thick - 0.03, thick + 0.03), (-0.02, 2 * radius + 0.03)),
+            max(thick / 2.2, 0.012), 700, (0.040, 0.041, 0.045))
+
+
+def motorcycle():
+  b = Builder()
+  for x in (0.74, -0.72):
+    hoop(b, x, 0.31, 0.07)
+    b.disc((x, 0.03, 0.31), (0, 1, 0), 0.17, (0.34, 0.35, 0.38), METAL)
+    b.disc((x, -0.03, 0.31), (0, -1, 0), 0.17, (0.34, 0.35, 0.38), METAL)
+  body = figure([stick((0.42, 0, 0.80), (0.05, 0, 0.82), 0.17, 0.15), stick((0.0, 0, 0.76), (-0.72, 0, 0.88), 0.13, 0.08),
+                 stick((0.10, 0, 0.42), (-0.15, 0, 0.45), 0.19), stick((0.74, 0, 0.34), (0.48, 0, 0.92), 0.05), stick((0.60, 0, 0.86), (0.66, 0, 0.92), 0.13)])
+  add_solid(b, body, ((-0.95, 0.95), (-0.35, 0.35), (0.15, 1.15)), 0.024, 1800, (1, 1, 1), PAINT)
+  b.box((-0.84, 0, 0.86), (0.04, 0.16, 0.07), (0.50, 0.02, 0.03), TAIL)
+  b.disc((0.80, 0, 0.90), (1, 0, 0), 0.08, (0.80, 0.86, 0.92), HEAD)
+  rider(b, (-0.22, 0.86), (0.46, 1.03), (0.02, 0.34))
+  return b.build()
+
+
+def bicycle():
+  b = Builder()
+  for x in (0.52, -0.50):
+    hoop(b, x, 0.34, 0.022)
+  frame = (0.55, 0.57, 0.62)
+  for a, c in (((-0.50, 0.34), (-0.16, 0.86)), ((-0.50, 0.34), (-0.05, 0.30)), ((-0.05, 0.30), (-0.20, 0.92)), ((-0.05, 0.30), (0.36, 0.80)),
+               ((-0.16, 0.80), (0.36, 0.84)), ((0.52, 0.34), (0.34, 0.98))):
+    b.cylinder((a[0], 0, a[1]), (c[0], 0, c[1]), 0.022, frame, METAL, 8)
+  b.cylinder((0.36, -0.28, 0.98), (0.36, 0.28, 0.98), 0.018, frame, METAL, 8)
+  rider(b, (-0.22, 0.93), (0.36, 1.02), (0.0, 0.26))
+  return b.build()
+
+
+def wall():
+  """Something solid close in front while parked. It says "stop here", not what it is."""
+  b = Builder()
+  add_box(b, (0.10, 0, 0.75), (0.20, 5.2, 1.5), 0.05, (0.40, 0.42, 0.46), METAL, 260, 0.04)
+  for y in np.arange(-2.2, 2.3, 0.88):
+    b.box((-0.012, y, 1.18), (0.02, 0.44, 0.16), (0.72, 0.46, 0.10), MATTE)
+  return b.build()
 
 
 def text_plate(b, text, center, size, color, *, tracking=0.0, squeeze=1.0):
@@ -510,8 +696,10 @@ def digit(value):
   return b.build()
 
 
-def traffic_light():
-  """Three-lamp signal head. The lamps use the tail (red), left (amber) and head (green) switches."""
+def traffic_light(pole: bool):
+  """Three-lamp signal head. The lamps use the tail (red), left (amber) and head (green) switches.
+
+  The pole is long enough for the highest light; the shader hides what is below the ground."""
   b = Builder()
   case = (0.045, 0.047, 0.052)
   center = 0.0
@@ -519,7 +707,8 @@ def traffic_light():
     return smax(smax(np.abs(y) - 0.21, np.abs(z - center) - 0.60, 0.07), np.abs(x - 0.10) - 0.12, 0.03)
   points, triangles = surface(shell, ((-0.06, 0.26), (-0.25, 0.25), (-0.65, 0.65)), 0.016, 1100)
   b.add(points, triangles, gradient(shell, points), case, METAL)
-  b.cylinder((0.12, 0, -2.05), (0.12, 0, -0.55), 0.045, (0.30, 0.31, 0.33), METAL, 14)
+  if pole:
+    b.cylinder((0.12, 0, -4.6), (0.12, 0, -0.55), 0.045, (0.30, 0.31, 0.33), METAL, 14)
   plate(b, rounded(0.66, 1.48, 0.0, 0.10), 0.10, 0.012, (0.15, 0.155, 0.17), (0.05, 0.05, 0.055))
   for z, color, material in ((0.38, (0.24, 0.025, 0.03), TAIL), (0.0, (0.22, 0.12, 0.02), LEFT), (-0.38, (0.02, 0.17, 0.08), HEAD)):
     b.disc((-0.030, 0, z), (-1, 0, 0), 0.145, color, material, 36)
@@ -538,9 +727,14 @@ def main():
   models = {
     "own": build_car(liftback(), faces=int(11000 * scale), step=step, spoiler=True),
     "vehicle": build_car(crossover(), faces=int(7000 * scale), step=step),
-    "stop_sign": stop_sign(), "speed_sign": speed_sign(), "traffic_light": traffic_light(),
+    "van": build_car(van()[0], faces=int(5500 * scale), step=step, more=van()[1]),
+    "pickup": build_car(pickup()[0], faces=int(6500 * scale), step=step, more=pickup()[1]),
+    "truck": truck(), "bus": bus(), "motorcycle": motorcycle(), "bicycle": bicycle(), "person": person(), "wall": wall(),
+    "stop_sign": stop_sign(), "speed_sign": speed_sign(), "traffic_light": traffic_light(True), "hanging_light": traffic_light(False),
     **{f"digit_{value}": digit(value) for value in range(10)},
   }
+  for name, (shape, more) in (("vehicle", (crossover(), None)), ("van", van()), ("pickup", pickup())):
+    models[name + "_far"] = build_car(shape, faces=900, step=0.035, more=more, far=True)
   arrays = {}
   for name, (vertices, triangles) in models.items():
     arrays[name + "_v"], arrays[name + "_i"] = np.frombuffer(vertices.tobytes(), np.uint8), triangles.reshape(-1)

@@ -1,18 +1,20 @@
 """Turns the messages the comma already publishes into a ``Scene``.
 
-Nothing is detected here. Sources, and what each one can and cannot say:
+Sources, and what each one can and cannot say:
 
 * ``modelV2``: the driving model's four lane lines, two road edges and planned path.
 * ``radarState``: the car being followed. That is the only vehicle ahead openpilot reports.
+* ``sense``, a small reader of the comma's own cameras that only runs while this view is open: how each lane
+  line is painted, further lanes, vehicles of all kinds standing, passing and oncoming, people, traffic lights.
 * On radarless Hondas and Acuras, the factory camera's own list of vehicles in all lanes (``nearby``).
 * ``carState`` blind-spot flags or StarPilot's V-ASM: a car beside, side only, so it is drawn in
   the usual blind-spot position rather than at a measured one.
 * ``slcVisionObservation``: stop signs with their box in the image, so with a real position, and
   speed-limit signs, which are read without a position and drawn at the right road edge.
 * A planned stop in ``modelV2``: drawn as a white stop line where the car means to stop, which is
-  not a measurement of the painted line. With no car and no stop sign to stop for, a red traffic
-  light stands behind it. No traffic-light detector runs on the comma, so the light is inferred, as
-  it is for StarPilot's own stop-light mode; it turns green when the model pulls away again.
+  not a measurement of the painted line. With no car and no stop sign to stop for, and no traffic light
+  seen by the camera reader, a red light is inferred behind it, as it is for StarPilot's own stop-light
+  mode; it turns green when the model pulls away again.
 
 What the car has passed is not measured again: it stays where it was last seen and moves with the
 car's own motion until it is lost in the fog.
@@ -25,24 +27,29 @@ import math
 
 import numpy as np
 
+from openpilot.starpilot.system.starport.drive_view.lines import Markings
 from openpilot.starpilot.system.starport.drive_view.nearby import real_side
 from openpilot.starpilot.system.starport.drive_view.orbit import Orbit
-from openpilot.starpilot.system.starport.drive_view.scene import (ACTIVE, COLUMNS, DASHED, DISTANCE, EDGE, IDLE, ROAD, ROW_EDGES, ROW_EDGES_BEHIND,
-                                                                  ROW_LANES, ROW_LANES_BEHIND, ROW_PATH, ROW_ROAD, ROW_ROAD_BEHIND, ROW_STOPS,
-                                                                  SOLID, STOP, Scene, Thing, band, ribbon)
+from openpilot.starpilot.system.starport.drive_view.scene import (ACTIVE, COLUMNS, DISTANCE, DOUBLE, EDGE, IDLE, LANES, PAINT, ROAD, ROW_EDGES,
+                                                                  ROW_EDGES_BEHIND, ROW_LANES, ROW_LANES_BEHIND, ROW_MEDIAN, ROW_MEDIAN_BEHIND,
+                                                                  ROW_PATH, ROW_ROAD, ROW_ROAD_BEHIND, ROW_STOPS, SOLID, STOP, TURN, Scene, Thing,
+                                                                  band, ribbon)
+from openpilot.starpilot.system.starport.drive_view.seen import LENGTHS, MODELS, SHADOWS, WIDTHS, SeenThings
 
 MODEL_X = 192.0 * (np.arange(33) / 32.0) ** 2
 CAMERA_TO_BUMPER = 1.52  # m, the windshield camera to the front bumper; radar distances start at the bumper
 OWN_LENGTH, VEHICLE_LENGTH = 4.70, 4.62
 OWN_X = CAMERA_TO_BUMPER - OWN_LENGTH / 2
-OWN_SHADOW, VEHICLE_SHADOW = (2.75, 1.32), (2.75, 1.36)
+OWN_SHADOW, VEHICLE_SHADOW = (2.75, 1.32), SHADOWS["car"]
 TRUCK_SCALE = 1.3
 LANE_WIDTH = 3.6
-LINE_HALF, EDGE_HALF, STOP_LINE_DEPTH = 0.075, 0.09, 0.42  # m, half of each marking's width
+LINE_HALF, DOUBLE_HALF, EDGE_HALF, STOP_LINE_DEPTH = 0.075, 0.20, 0.09, 0.42  # m, half of each marking's width
 LINE_SEEN = 0.25  # lane-line probability that counts as seen
 EDGE_TRUST = 1.6  # m, a road edge less certain than this is not drawn
 MODEL_STALE = 0.6  # s without a new model frame before the road fades
-DASH_PERIOD = 12.0  # m, must match the shader
+NO_LINE, SURE_LINE = 0.28, 0.45  # probability of our own lane's better line: none, and certainly one
+NO_EDGE, SURE_EDGE = 1.9, 1.5  # m of doubt about the better road edge: none, and certainly one
+WALL_RANGE = 9.0  # m ahead, where something solid that is no vehicle is shown while parked
 
 STOP_SPEED = 1.0  # m/s, a planned speed below this is a planned stop
 STOP_RANGE = (9.0, 85.0)  # m, where a newly planned stop may appear
@@ -180,36 +187,40 @@ class PlannedStop:
 
 
 class Trail:
-  """The road already driven: its sides, edges and lane lines every TRAIL_STEP meters, fixed to the ground."""
-  LINES = 8  # the road's left and right side, two edges, four lane lines
+  """The road already driven: its sides, edges, lane lines and what lies between two yellow ones, every TRAIL_STEP meters, fixed to the ground."""
+  LINES = 4 + LANES + 2  # the road's left and right side, two edges, the lane lines, both sides of a turn lane or median
 
   def __init__(self):
     self.position = np.zeros(2)
     self.heading = 0.0
     self.travel = 0.0
     self._last = 0.0
-    self._points = np.zeros((COLUMNS - 1, self.LINES, 2))  # newest first
+    self._x, self._y = np.zeros((COLUMNS - 1, self.LINES)), np.zeros((COLUMNS - 1, self.LINES))  # newest first
     self._alpha = np.zeros((COLUMNS - 1, self.LINES))
     self._kind = np.full((COLUMNS - 1, self.LINES), SOLID, np.float64)
-    self._along = np.zeros(COLUMNS - 1)
+    self._along = np.zeros((COLUMNS - 1, self.LINES))
     self.filled = 0
 
   def move(self, speed: float, turn: float, dt: float) -> None:
     middle = self.heading + turn * dt / 2
-    self.position += np.array((math.cos(middle), math.sin(middle))) * speed * dt
+    self.position[0] += math.cos(middle) * speed * dt
+    self.position[1] += math.sin(middle) * speed * dt
     self.heading += turn * dt
     self.travel += speed * dt
 
-  def _ground(self, points: np.ndarray) -> np.ndarray:
-    c, s = math.cos(self.heading), math.sin(self.heading)
-    return points @ np.array(((c, s), (-s, c))) + self.position
+  # Plain sums: a product of stacked matrices takes several milliseconds on the comma's slow cores.
 
-  def _car(self, points: np.ndarray) -> np.ndarray:
+  def _ground(self, x, y):
     c, s = math.cos(self.heading), math.sin(self.heading)
-    return (points - self.position) @ np.array(((c, -s), (s, c)))
+    return x * c - y * s + self.position[0], x * s + y * c + self.position[1]
 
-  def _push(self, points: np.ndarray, alpha: np.ndarray, kind: np.ndarray, along: float) -> None:
-    for held, value in ((self._points, points), (self._alpha, alpha), (self._kind, kind), (self._along, along)):
+  def _car(self, x, y):
+    c, s = math.cos(self.heading), math.sin(self.heading)
+    x, y = x - self.position[0], y - self.position[1]
+    return x * c + y * s, y * c - x * s
+
+  def _push(self, x: np.ndarray, y: np.ndarray, alpha: np.ndarray, kind: np.ndarray, along: np.ndarray) -> None:
+    for held, value in ((self._x, x), (self._y, y), (self._alpha, alpha), (self._kind, kind), (self._along, along)):
       held[1:] = held[:-1].copy()
       held[0] = value
     self.filled = min(self.filled + 1, COLUMNS - 1)
@@ -221,36 +232,38 @@ class Trail:
     jumped[:2] = False
     return jumped
 
-  def record(self, sides: np.ndarray, slopes: np.ndarray, alpha: np.ndarray, kind: np.ndarray) -> None:
-    """``sides`` is where each line is beside the car now, in meters to the left."""
+  def record(self, sides: np.ndarray, slopes: np.ndarray, alpha: np.ndarray, kind: np.ndarray, along: np.ndarray) -> None:
+    """``sides`` is where each line is beside the car now, in meters to the left; ``along`` where its dashes are."""
     if self.filled == 0:
       for back in (15.0, 12.0, 9.0, 6.0, 3.0):  # the picture starts just ahead of the car; continue it a little
-        self._push(self._ground(np.column_stack((np.full(self.LINES, -back), sides - slopes * back))), alpha, kind, self.travel - back)
+        self._push(*self._ground(np.full(self.LINES, -back), sides - slopes * back), alpha, kind, along - back)
       self._last = self.travel
     elif self.travel - self._last >= TRAIL_STEP:
       self._last = self.travel
-      jumped = self._jumped(self._car(self._points[0])[:, 1], sides)
+      jumped = self._jumped(self._car(self._x[0], self._y[0])[1], sides)
       self._alpha[0][jumped] = 0.0
-      self._push(self._ground(np.column_stack((np.zeros(self.LINES), sides))), np.where(jumped, 0.0, alpha), kind, self.travel)
+      self._push(*self._ground(np.zeros(self.LINES), sides), np.where(jumped, 0.0, alpha), kind, along)
 
-  def behind(self, sides: np.ndarray, slopes: np.ndarray, bend: float, alpha: np.ndarray, kind: np.ndarray):
-    """x, y, alpha and kind of every line (LINES, COLUMNS) and the dash position (COLUMNS), from the car backward.
+  def behind(self, sides: np.ndarray, slopes: np.ndarray, bend: float, alpha: np.ndarray, kind: np.ndarray, along: np.ndarray):
+    """x, y, alpha, kind and dash position of every line (LINES, COLUMNS), from the car backward.
 
     Two looks at the same line never agree exactly, so near the car the remembered line is eased into
     the direction the model sees it in now. ``bend`` is the car's own curvature, to the left."""
-    points = self._car(self._points)
-    back = np.minimum(points[..., 0], 0.0)
+    x, y = self._car(self._x, self._y)
+    # Only the newest few points are near enough to be eased.
+    recent = int(JOIN / TRAIL_STEP) + 2
+    back = np.minimum(x[:recent], 0.0)
     now = sides + slopes * back + 0.5 * bend * back * back
-    near = np.clip(1 + back / JOIN, 0, 1) ** 2 * (abs(points[..., 1] - now) < LINE_JUMP)
-    points[..., 1] += (now - points[..., 1]) * near
-    points[self.filled:] = points[max(self.filled - 1, 0)]
-    shown = self._alpha.copy()
-    shown[self.filled:] = 0.0
-    jumped = self._jumped(points[0, :, 1], sides)
-    first = np.stack((np.zeros(self.LINES), sides), axis=1)
-    every = np.concatenate((first[None], points))
-    along = np.concatenate(((self.travel,), self._along))
-    return (every[..., 0].T, every[..., 1].T, np.vstack((np.where(jumped, 0.0, alpha), shown)).T, np.vstack((kind, self._kind)).T, along)
+    near = np.clip(1 + back / JOIN, 0, 1) ** 2 * (abs(y[:recent] - now) < LINE_JUMP)
+    y[:recent] += (now - y[:recent]) * near
+    jumped = self._jumped(y[0], sides)
+    result = np.empty((5, COLUMNS, self.LINES))
+    for index, (first, rest) in enumerate(((0.0, x), (sides, y), (np.where(jumped, 0.0, alpha), self._alpha), (kind, self._kind), (along, self._along))):
+      result[index, 0], result[index, 1:] = first, rest
+    if self.filled < COLUMNS - 1:
+      result[:2, self.filled + 1:] = result[:2, self.filled:self.filled + 1]
+      result[2, self.filled + 1:] = 0.0
+    return result.transpose(0, 2, 1)
 
 
 class World:
@@ -268,10 +281,20 @@ class World:
     self.fixed: list[Fixed] = []
     self.beside = [0.0, 0.0]
     self.others: dict[int, Other] = {}
+    self.seen = SeenThings()
+    self.markings = Markings()
+    self.lead_kind = "car"
+    self._lead_votes = 0.0
+    self._wall = 0.0  # how clearly the wall ahead is drawn
+    self._wall_at = (0.0, 0.0)
     self.road_fade = 0.0
+    self.road_there = 1.0  # 0 on a driveway or a parking lot, where the model sees no lane and no road edge
+    self._road_sure = 1.0
     self._model_age = 1e3
     self._lanes = np.tile(np.array([[1.5], [0.5], [-0.5], [-1.5]]) * LANE_WIDTH, (1, len(DISTANCE)))
     self._edges = np.tile(np.array([[2.2], [-2.2]]) * LANE_WIDTH, (1, len(DISTANCE)))
+    self._sides = self._edges.copy()
+    self._sides_away = np.zeros((2, len(DISTANCE)))  # how far each is from the middle of our lane, outward
     self._path = np.zeros(len(DISTANCE))
     self._track = np.zeros((2, 33))  # the planned path itself, point by point
     self._cut, self._end = 0.0, 0.0
@@ -315,8 +338,10 @@ class World:
       if ahead[-1] > 4:
         self._path = self._along(ahead, -self._track[1])
     self._path_end = float(model.position.x[len(model.position.x) - 1]) if len(model.position.x) else 0.0
-    for index, (line, probability) in enumerate(zip(model.laneLines, model.laneLineProbs, strict=False)):
-      value = self._along(line.x, line.y)
+    lines = [self._along(line.x, line.y) for line in model.laneLines]
+    if len(lines) == 4 and all(line is not None for line in lines):
+      self._renumber(lines)
+    for index, (value, probability) in enumerate(zip(lines, model.laneLineProbs, strict=False)):
       if index < 4 and value is not None:
         self._blend(self._lanes, index, value, amount)
         self._lane_seen[index] = probability if math.isfinite(probability) else 0.0
@@ -325,10 +350,28 @@ class World:
       if index < 2 and value is not None:
         self._blend(self._edges, index, value, amount)
         self._edge_seen[index] = float(np.clip((EDGE_TRUST - spread) / 0.8, 0, 1)) if math.isfinite(spread) else 0.0
+    inner, spreads = [float(value) for value in model.laneLineProbs][1:3], [float(value) for value in model.roadEdgeStds]
+    if finite(*inner, *spreads):
+      self._road_sure = float(max(np.clip((max(inner, default=0.0) - NO_LINE) / (SURE_LINE - NO_LINE), 0, 1),
+                                  np.clip((NO_EDGE - min(spreads, default=9.0)) / (NO_EDGE - SURE_EDGE), 0, 1)))
     self._planned = self.planned_stop(model)
     rates = model.orientationRate.z
     # The model's frame has z down, so its positive yaw is to the right.
     self.turn = -float(rates[0]) if len(rates) and math.isfinite(rates[0]) else 0.0
+
+  def _renumber(self, lines) -> None:
+    """After a lane change the model's line 2 is what was line 1 or 3: what is known of its paint moves with it."""
+    held = self._lanes[:, 0]
+    for shift, new, old in ((1, 2, 1), (-1, 1, 2)):
+      if abs(lines[new][0] - held[old]) < 0.7 and abs(lines[1][0] - held[1]) > 1.6:
+        self.markings.renumber(shift)
+        return
+
+  def read_sense(self, sense: dict, age: float) -> None:
+    """A report of the camera reader about a picture taken ``age`` seconds ago."""
+    age = min(max(age, 0.0), 1.0)
+    self.seen.report(sense["things"], age, self.speed, self.turn)
+    self.markings.report(sense["lines"], self.speed * age)
 
   @staticmethod
   def planned_stop(model) -> float | None:
@@ -353,8 +396,16 @@ class World:
   def believe(self, lead, parked: bool, dt: float):
     """The car ahead, unless it was first there while parked: the driving model calls a garage door or a wall a stopped car.
 
-    It stays hidden after setting off, until it moves by itself or is out of sight.
+    It stays hidden after setting off, until it moves by itself or is out of sight. When the camera reader
+    looks too, it says which of the two it is: a vehicle is drawn as one, anything else close ahead as a wall.
     """
+    wall = False
+    if lead is not None and self._doubt and self.seen.alive:
+      vehicle = self.seen.near(lead[0] + VEHICLE_LENGTH / 2, lead[1], 5.0, 1.8)
+      wall = vehicle is None and lead[0] < WALL_RANGE and lead[2] < MOVING
+      if wall:
+        self._wall_at = lead[:2] if self._wall < 0.05 else (ease(self._wall_at[0], lead[0], dt, 0.4), ease(self._wall_at[1], lead[1], dt, 0.6))
+    self._wall = ease(self._wall, float(wall), dt, 0.4)
     if lead is None:
       self._doubt_gone += dt
       if self._doubt_gone > 1.0:
@@ -416,6 +467,55 @@ class World:
     row = 0 if self._lane_seen[0] > LINE_SEEN else 1
     return self._lanes[row] + 0.8
 
+  def _widen(self, index: int, side: np.ndarray, further: np.ndarray, rows: tuple[int, int], sign: float, dt: float) -> np.ndarray:
+    """The road's left or right side, moved out past further lane lines and moving traffic, and gliding.
+
+    A side that is out of sight behind traffic stays about where it was: the road rarely ends there."""
+    for row in rows:
+      if self.markings.fade[row] > 0.02:
+        side = side + sign * self.markings.fade[row] * np.maximum((further[row - 4] + sign * 0.8 - side) * sign, 0.0)
+    # Measured from the middle of the lane: the planned path may leave the road at a crossing.
+    middle = (self._lanes[1] + self._lanes[2]) / 2
+    away = (side - middle) * sign
+    edge_seen = self._edge_seen[index] > 0.2
+    if not edge_seen:
+      for seen in self.seen.known.values():
+        if seen.moving and seen.fade > 0.5 and 2 < seen.x < 50 and abs(seen.yaw - self._heading(seen.x)) % math.pi < 0.3:
+          beside = (seen.y - float(np.interp(seen.x, DISTANCE, middle))) * sign
+          if 0 < beside < 12:
+            away = np.maximum(away, beside + 1.6)
+    held = self._sides_away[index]
+    if self.road_fade < 0.1:
+      held[:] = away
+    else:
+      inward = 0.7 if edge_seen else 5.0
+      held += (away - held) * np.where(away > held, 1 - math.exp(-dt / 0.7), 1 - math.exp(-dt / inward))
+    self._sides[index] = middle + sign * held
+    return self._sides[index]
+
+  def _match(self, dt: float) -> None:
+    """One vehicle, one drawing: the followed car comes from openpilot, which places it best, in the shape the camera reader saw."""
+    for seen in self.seen.known.values():
+      seen.hidden = False
+    taken = [(OWN_X, 0.0, 0.0, OWN_LENGTH, 1.83)]
+    if self.lead.fade > 0.3:
+      self._match_lead(dt)
+      x = self.lead.x + LENGTHS[self.lead_kind] / 2
+      taken.append((x, self.lead.y, self._heading(x), LENGTHS[self.lead_kind], WIDTHS[self.lead_kind]))
+    else:
+      self._lead_votes = 0.0
+    self.seen.make_room(taken)
+
+  def _match_lead(self, dt: float) -> None:
+    match = self.seen.near(self.lead.x + LENGTHS[self.lead_kind] / 2, self.lead.y, 5.0 + 0.12 * self.lead.x, 1.9)
+    if match is None:
+      return
+    match.hidden = True
+    same = match.kind == self.lead_kind
+    self._lead_votes = 0.0 if same else self._lead_votes + dt
+    if self._lead_votes > 0.8 or self.lead.fade < 0.5 and not same:
+      self.lead_kind, self._lead_votes = match.kind, 0.0
+
   def track_others(self, vehicles, speed: float, dt: float) -> None:
     """Follow each listed vehicle by its number; the followed car already comes from openpilot."""
     for other in self.others.values():
@@ -424,6 +524,8 @@ class World:
       x = vehicle.distance + CAMERA_TO_BUMPER
       y = real_side(vehicle.side, float(np.interp(x, DISTANCE, self._path)))
       if not finite(x, y) or not -12 < x < 120 or abs(y) > 20:
+        continue
+      if self.seen.near(x + VEHICLE_LENGTH / 2, y, 6.0 + 0.1 * abs(x), 2.0) is not None:
         continue
       if self.lead.fade > 0.3 and (vehicle.lead or abs(x - self.lead.x) < 7 and abs(y - self.lead.y) < 1.8):
         continue
@@ -438,8 +540,8 @@ class World:
         del self.others[number]
 
   def update(self, dt: float, *, speed: float, model=None, lead=None, others=(), beside=(False, False), blinkers=(False, False), braking: bool = False,
-             active: bool = False, parked: bool = False) -> Scene:
-    """Advance by ``dt`` seconds. ``model`` is only passed when it is new; the rest is the current state."""
+             active: bool = False, parked: bool = False, sense: dict | None = None, sense_age: float = 0.0) -> Scene:
+    """Advance by ``dt`` seconds. ``model`` and ``sense`` are only passed when they are new; the rest is the current state."""
     dt = min(max(dt, 0.0), 0.25)
     self.clock += dt
     self.speed = speed = max(0.0, speed) if math.isfinite(speed) else 0.0
@@ -448,9 +550,15 @@ class World:
     if model is not None:
       self.read_model(model, dt)
     live = self._model_age < MODEL_STALE
+    self.markings.move(speed * dt, dt)
+    self.seen.advance(speed, self.turn, dt)
+    if sense is not None:
+      self.read_sense(sense, sense_age)
     self.road_fade = ease(self.road_fade, 1.0 if live else 0.0, dt, 0.35)
+    self.road_there = ease(self.road_there, self._road_sure, dt, 0.5 if self._road_sure > self.road_there else 1.2)
     self._active = ease(self._active, 1.0 if active else 0.0, dt, 0.15)
     self.lead.update(self.believe(lead if live else None, parked, dt), speed, dt)
+    self._match(dt)
     self.track_others(others if live else (), speed, dt)
     for item in self.fixed:
       item.move(speed, self.turn, dt)
@@ -463,7 +571,7 @@ class World:
     self._braking = ease(self._braking, 1.0 if braking else 0.0, dt, 0.08)
 
     scene = self.scene
-    self._road(scene)
+    self._road(scene, dt)
     scene.things = self._things(blinkers)
     scene.eye, scene.look = self.orbit.update(dt, min(speed / HIGHWAY, 1.0))
     return scene
@@ -486,7 +594,7 @@ class World:
 
   def _leave_stop(self, ended: str) -> None:
     """The stop is over: its line and light stay behind as part of the road."""
-    for item in (self.stop_line, None if self.stop.for_sign else self.signal):
+    for item in (self.stop_line, None if self.stop.for_sign or self.seen.lights() else self.signal):
       if item is not None and item.fade > 0.05:
         item.age, item.lamp = 0.0, "green" if ended == "went" else ""
         self.fixed.append(item)
@@ -520,7 +628,7 @@ class World:
     c, s = math.cos(yaw), math.sin(yaw)
     ribbon(strips, row, x - s * offset, y + c * offset, STOP_LINE_DEPTH, STOP, alpha, 0.0)
 
-  def _road(self, scene: Scene) -> None:
+  def _road(self, scene: Scene, dt: float) -> None:
     strips, seen = scene.strips, self._lane_seen
     # The model's lines are only good about as far as its plan, so like the camera view, do not draw them far beyond it.
     self._reach = ease(self._reach, float(np.clip(self._path_end, 40, 110)), 0.05, 0.5)
@@ -535,28 +643,47 @@ class World:
     if self._cut > 0.01:
       fade = fade * (1 - self._cut * (1 - np.clip((self._end + 7.0 - DISTANCE) / 6.0, 0, 1)))
 
-    # A line with another line beyond it divides two lanes, so it is dashed; the outermost ones are solid.
     # How sure the model is of a line or an edge decides how clearly it is drawn.
-    lines = np.vstack((self._left_side(), self._right_side(), self._edges, self._lanes))
-    kinds = np.array((ROAD, ROAD, EDGE, EDGE, SOLID, DASHED if seen[0] > 0.5 else SOLID, DASHED if seen[3] > 0.5 else SOLID, SOLID), np.float64)
-    shown = np.concatenate(((1.0, 1.0), self._edge_seen, np.clip((seen - 0.10) / 0.35, 0, 1)))
-    base = DASH_PERIOD * math.floor(self.trail.travel / DASH_PERIOD)
-    along = DISTANCE + (self.trail.travel - base)
-    x = np.broadcast_to(DISTANCE, (4, COLUMNS))
-    band(strips, ROW_ROAD, (DISTANCE, lines[0]), (DISTANCE, lines[1]), ROAD, fade, along)
-    ribbon(strips, ROW_EDGES, x[:2], lines[2:4], EDGE_HALF, kinds[2:4, None], shown[2:4, None] * fade, along)
-    ribbon(strips, ROW_LANES, x, lines[4:], LINE_HALF, kinds[4:, None], shown[4:, None] * fade, along)
+    marks, there = self.markings, self.road_there
+    further = marks.places(self._lanes)
+    lines = np.empty((Trail.LINES, COLUMNS))
+    lines[0], lines[1] = self._widen(0, self._left_side(), further, (4, 5), 1.0, dt), self._widen(1, self._right_side(), further, (6, 7), -1.0, dt)
+    lines[2:4], lines[4:8], lines[8:12] = self._edges, self._lanes, further
+    shown = np.empty(Trail.LINES)
+    shown[:2], shown[2:4], shown[4:8], shown[8:12] = 1.0, self._edge_seen, np.clip((seen - 0.10) / 0.35, 0, 1), marks.fade[4:]
+    marks.find_between(lines[4:12, 0], shown[4:12], dt)
+    kinds = np.empty(Trail.LINES)
+    kinds[:2], kinds[2:4], kinds[4:12] = ROAD, EDGE, marks.kinds(seen)
+    left, right, between = marks.between or (0, 0, TURN)
+    lines[12], lines[13], shown[12:], kinds[12:] = lines[4 + left], lines[4 + right], marks.between_fade, between
+    halves = np.where((kinds >= PAINT) & (kinds.astype(int) & DOUBLE > 0), DOUBLE_HALF, LINE_HALF)[4:12, None]
+    # Dash positions; whole periods are left out so that they stay small numbers.
+    clocks, scales = np.zeros(Trail.LINES), np.ones(Trail.LINES)
+    clocks[4:12], scales[4:12] = marks.clock, marks.scale
+    clocks[12:] = self.trail.travel
+    whole = 12.0 * np.floor(clocks / 12.0)
+    if between != TURN:
+      whole[12:] = 3.6 * math.floor(self.trail.travel / 3.6)
+    along = (clocks - whole)[:, None] + DISTANCE * scales[:, None]
+    fade = fade * there
+    x = np.broadcast_to(DISTANCE, (LANES, COLUMNS))
+    band(strips, ROW_ROAD, (DISTANCE, lines[0]), (DISTANCE, lines[1]), ROAD, fade, 0.0)
+    band(strips, ROW_MEDIAN, (DISTANCE, lines[12]), (DISTANCE, lines[13]), between, shown[12] * fade, along[12])
+    ribbon(strips, ROW_EDGES, x[:2], lines[2:4], EDGE_HALF, EDGE, shown[2:4, None] * fade, 0.0)
+    ribbon(strips, ROW_LANES, x, lines[4:12], halves, kinds[4:12, None], shown[4:12, None] * fade, along[4:12])
 
-    now = shown * self.road_fade
+    now = shown * (self.road_fade * there)
     slopes = (lines[:, 8] - lines[:, 0]) / DISTANCE[8]
     if self.road_fade > 0.05:
-      self.trail.record(lines[:, 0], slopes, now, kinds)
+      self.trail.record(lines[:, 0], slopes, now, kinds, clocks)
     bend = float(np.clip(self.turn / max(self.speed, 2.0), -0.15, 0.15))
-    past_x, past_y, alpha, kind, along = self.trail.behind(lines[:, 0], slopes, bend, now, kinds)
-    along = along - base
-    band(strips, ROW_ROAD_BEHIND, (past_x[0], past_y[0]), (past_x[1], past_y[1]), ROAD, np.minimum(alpha[0], alpha[1]), along)
-    ribbon(strips, ROW_EDGES_BEHIND, past_x[2:4], past_y[2:4], EDGE_HALF, kind[2:4], alpha[2:4], along)
-    ribbon(strips, ROW_LANES_BEHIND, past_x[4:], past_y[4:], LINE_HALF, kind[4:], alpha[4:], along)
+    past_x, past_y, alpha, kind, along = self.trail.behind(lines[:, 0], slopes, bend, now, kinds, clocks)
+    along = along - whole[:, None]
+    band(strips, ROW_ROAD_BEHIND, (past_x[0], past_y[0]), (past_x[1], past_y[1]), ROAD, np.minimum(alpha[0], alpha[1]), 0.0)
+    band(strips, ROW_MEDIAN_BEHIND, (past_x[12], past_y[12]), (past_x[13], past_y[13]), kind[12], np.minimum(alpha[12], alpha[13]), along[12])
+    ribbon(strips, ROW_EDGES_BEHIND, past_x[2:4], past_y[2:4], EDGE_HALF, EDGE, alpha[2:4], 0.0)
+    double = (kind[4:12] >= PAINT) & (kind[4:12].astype(int) & DOUBLE > 0)
+    ribbon(strips, ROW_LANES_BEHIND, past_x[4:12], past_y[4:12], np.where(double, DOUBLE_HALF, LINE_HALF), kind[4:12], alpha[4:12], along[4:12])
 
     # The planned path, from the bumper to the car ahead, the stop line or its own end.
     end = 100.0
@@ -575,12 +702,16 @@ class World:
            ACTIVE if active else IDLE, alpha * abs(self._active - 0.5) * 2, 0.0)
 
     stops = strips[ROW_STOPS]
-    stops[...] = 0.0
+    stops[..., 6] = 0.0
     passed = sorted((item for item in self.fixed if item.kind == "stop_line"), key=lambda item: abs(item.x))[:len(stops) - 1]
     for row, item in enumerate(passed, 1):
       self._bar(stops, row, item.x, item.y, item.yaw, item.reach, item.fade)
     if (line := self.stop_line) is not None:
       self._bar(stops, 0, line.x, line.y, line.yaw, line.reach, line.fade * self.road_fade)
+
+  def _over_road(self, x: float, y: float) -> bool:
+    left, right = (float(np.interp(min(x, 60.0), DISTANCE, side)) for side in self._sides)
+    return right - 0.3 < y < left + 0.3
 
   def _heading(self, x: float) -> float:
     ahead, here = np.interp((x + 3.0, x - 3.0), DISTANCE, self._path)
@@ -591,11 +722,16 @@ class World:
     things = [Thing("own", OWN_X, 0.0, shadow=OWN_SHADOW,
                     glow=(0.16 + 0.84 * self._braking, float(blinkers[0] and lit), float(blinkers[1] and lit), 0.7))]
     if self.lead.fade > 0.02:
-      x = self.lead.x + VEHICLE_LENGTH / 2
-      things.append(Thing("vehicle", x, self.lead.y, yaw=self._heading(x), fade=self.lead.fade, shadow=VEHICLE_SHADOW,
+      kind = self.lead_kind
+      x = self.lead.x + LENGTHS[kind] / 2
+      things.append(Thing(MODELS.get(kind, kind), x, self.lead.y, yaw=self._heading(x), fade=self.lead.fade, shadow=SHADOWS[kind],
                           glow=(0.12 + 0.88 * self.lead.brake, 0.0, 0.0, 0.4)))
+    if self._wall > 0.02:
+      things.append(Thing("wall", *self._wall_at, fade=self._wall))
+    things += self.seen.things(self._over_road)
     for side, (shown, sign) in enumerate(zip(self.beside, (1.0, -1.0), strict=True)):
-      if shown > 0.02 and not any(other.fade > 0.3 and -9 < other.x < 4 and 1.5 < other.y * sign < 6 for other in self.others.values()):
+      if shown > 0.02 and not any(other.fade > 0.3 and -9 < other.x < 4 and 1.5 < other.y * sign < 6 for other in self.others.values()) and \
+         self.seen.near(OWN_X - 1.5, sign * LANE_WIDTH, 7.0, 2.2) is None:
         outer, inner = (0, 1) if side == 0 else (3, 2)
         width = abs(float(self._lanes[outer][4] - self._lanes[inner][4])) if self._lane_seen[outer] > LINE_SEEN else LANE_WIDTH
         edge = float(self._lanes[inner][4]) if self._lane_seen[inner] > LINE_SEEN else sign * LANE_WIDTH / 2
@@ -607,13 +743,13 @@ class World:
       things.append(Thing("vehicle", x, other.y, yaw=self._heading(x) if other.yaw is None else other.yaw, fade=other.fade, scale=scale,
                           shadow=(VEHICLE_SHADOW[0] * scale, VEHICLE_SHADOW[1] * scale), glow=(0.12, 0.0, 0.0, 0.4)))
     for item in self.fixed:
-      if item.kind == "stop_line":
+      if item.kind == "stop_line" or item.kind == "traffic_light" and self.seen.lights():
         continue
       light = item.kind == "traffic_light"
       green = float(item.lamp == "green") * min(max(GREEN_SECONDS - item.age, 0.0), 1.0)
       things.append(Thing(item.kind, item.x, item.y, z=LIGHT_HEIGHT if light else 0.0, yaw=item.yaw, fade=item.fade,
                           scale=LIGHT_SCALE if light else SIGN_SCALE, number=item.number, glow=(0.0, 0.0, 0.0, green)))
-    if (signal := self.signal) is not None and not self.stop.for_sign:
+    if (signal := self.signal) is not None and not self.stop.for_sign and not self.seen.lights():
       things.append(Thing("traffic_light", signal.x, signal.y, z=LIGHT_HEIGHT, yaw=signal.yaw, fade=signal.fade * self.road_fade, scale=LIGHT_SCALE,
                           glow=(1.0, 0.0, 0.0, 0.0)))
     return things

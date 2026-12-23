@@ -8,15 +8,14 @@ from pathlib import Path
 import numpy as np
 
 from openpilot.starpilot.system.starport.drive_view import gl as api
-from openpilot.starpilot.system.starport.drive_view.scene import (ACTIVE, COLUMNS, DASHED, EDGE, IDLE, ROAD, ROWS, SHADOW, SOLID,
-                                                                  STOP, Scene)
+from openpilot.starpilot.system.starport.drive_view.scene import (ACTIVE, COLUMNS, DASHED, EDGE, IDLE, MAX_QUADS, MEDIAN, ROAD, ROWS, SHADOW, SOLID,
+                                                                  STOP, STRIP_VALUES, TINT_COUNT, TURN, YELLOW_PAINT, Scene)
 
 MODELS = Path(__file__).with_name("assets") / "models.npz"
 MODEL_STRIDE = 20
 MODEL_LAYOUT = ((3, api.FLOAT, 0, 0), (4, api.BYTE, 1, 12), (4, api.UNSIGNED_BYTE, 1, 16))
-STRIP_VALUES = 7  # x, y, z, across, along, kind, alpha
 STRIP_LAYOUT = ((3, api.FLOAT, 0, 0), (4, api.FLOAT, 0, 12))
-MAX_QUADS = 24
+DETAIL = 36.0  # m from the viewer beyond which vehicles are drawn from fewer triangles
 
 BACKGROUND = (0.052, 0.057, 0.068)
 FIELD_OF_VIEW = math.radians(34)
@@ -51,14 +50,34 @@ in vec3 world;
 in vec2 cell;
 flat in int kind;
 in float alpha;
-uniform vec4 tint[9];
+uniform vec4 tint[11];
 out vec4 color;
+float dash(float along) {
+  float phase = fract(along / 12.0) * 12.0;
+  float edge = max(fwidth(along), 0.05);
+  return smoothstep(0.0, edge, phase) * (1.0 - smoothstep(4.5 - edge, 4.5, phase));
+}
 void main() {
-  vec4 c = tint[kind];
+  vec4 c = tint[kind < 16 ? kind : (kind & 8) != 0 ? 10 : 1];
   float a = alpha * c.a * clearness(world.xy);
   float across = abs(cell.x);
   float soft = max(fwidth(cell.x), 1e-4);
-  if (kind == 0) {
+  if (kind >= 16) {
+    // Paint that was read: bit 1 and 2 dashed on its left and right side, 4 two lines, 8 yellow.
+    bool broken = (kind & (cell.x > 0.0 ? 1 : 2)) != 0;
+    if ((kind & 4) != 0) a *= smoothstep(0.32 - soft, 0.32 + soft, across);
+    else broken = (kind & 3) != 0;
+    a *= 1.0 - smoothstep(1.0 - 1.6 * soft, 1.0, across);
+    if (broken) a *= dash(cell.y);
+  } else if (kind == 9) {
+    // A painted median: slanted stripes, as on the road.
+    float slant = (cell.y + 2.2 * cell.x) / 3.6;
+    float line = max(fwidth(slant), 0.01);
+    float stripe = smoothstep(0.0, line, fract(slant)) * (1.0 - smoothstep(0.22, 0.22 + line, fract(slant)));
+    a *= mix(0.16, 1.0, stripe * (1.0 - smoothstep(0.25, 0.6, line)));
+  } else if (kind == 8) {
+    a *= 0.75 + 0.25 * across;
+  } else if (kind == 0) {
     a *= 1.0 - smoothstep(0.985 - soft, 1.0, across);
   } else if (kind == 7) {
     // A soft contact shadow: cell is the position inside the quad, -1 to 1 both ways.
@@ -68,9 +87,7 @@ void main() {
   } else {
     a *= 1.0 - smoothstep(1.0 - 1.6 * soft, 1.0, across);
     if (kind == 2) {
-      float phase = fract(cell.y / 12.0) * 12.0;
-      float edge = max(fwidth(cell.y), 0.05);
-      a *= smoothstep(0.0, edge, phase) * (1.0 - smoothstep(4.5 - edge, 4.5, phase));
+      a *= dash(cell.y);
     } else if (kind == 4 || kind == 5) {
       // The path: bright edges, a calmer middle and a slow pulse of light running ahead.
       c.rgb *= 0.80 + 0.32 * across * across;
@@ -141,7 +158,7 @@ void main() {
     vec3 lamp = base.rgb / max(max(base.r, base.g), max(base.b, 0.01));
     c = mix(c, lamp * (0.95 + 0.35 * facing) + 0.22 * facing, clamp(on, 0.0, 1.0));
   }
-  float a = fade * clearness(world.xy);
+  float a = world.z < -0.03 ? 0.0 : fade * clearness(world.xy);
   if (a < 0.004) discard;
   color = vec4(c, a);
 }
@@ -171,7 +188,8 @@ void main() {
 """
 
 TINTS = {ROAD: (0.140, 0.150, 0.172, 0.96), SOLID: (0.86, 0.89, 0.94, 0.95), DASHED: (0.86, 0.89, 0.94, 0.95), EDGE: (0.40, 0.44, 0.51, 0.75),
-         ACTIVE: (0.18, 0.47, 1.0, 0.88), IDLE: (0.50, 0.55, 0.63, 0.34), STOP: (0.95, 0.97, 1.0, 0.98), SHADOW: (0.0, 0.0, 0.0, 0.62)}
+         ACTIVE: (0.18, 0.47, 1.0, 0.88), IDLE: (0.50, 0.55, 0.63, 0.34), STOP: (0.95, 0.97, 1.0, 0.98), SHADOW: (0.0, 0.0, 0.0, 0.62),
+         TURN: (0.95, 0.74, 0.22, 0.13), MEDIAN: (0.95, 0.74, 0.22, 0.42), YELLOW_PAINT: (0.98, 0.76, 0.20, 0.95)}
 
 
 def look_at(eye, target):
@@ -219,16 +237,16 @@ class Renderer:
       with np.load(MODELS) as arrays:
         self.meshes = {name[:-2]: self._own(api.Mesh(gl, MODEL_LAYOUT, MODEL_STRIDE, arrays[name], arrays[name[:-2] + "_i"]))
                        for name in arrays.files if name.endswith("_v")}
-      self._ground = np.zeros((ROWS * COLUMNS * 2 + MAX_QUADS * 4, STRIP_VALUES), np.float32)
-      self.ground = self._own(api.Mesh(gl, STRIP_LAYOUT, STRIP_VALUES * 4, self._ground.nbytes,
+      size = (ROWS * COLUMNS * 2 + MAX_QUADS * 4) * STRIP_VALUES * 4
+      self.ground = self._own(api.Mesh(gl, STRIP_LAYOUT, STRIP_VALUES * 4, size,
                                        strip_indices(ROWS, COLUMNS, MAX_QUADS), dynamic=True))
       self.empty = self._own(api.Mesh(gl, ((1, api.FLOAT, 0, 0),), 4, np.zeros(1, np.float32), np.zeros(1, np.uint16)))
       # GLES guarantees gl_VertexID, so the background needs no vertices of its own.
-      self._tints = np.zeros((9, 4), np.float32)
+      self._tints = np.zeros((TINT_COUNT, 4), np.float32)
       for kind, tint in TINTS.items():
         self._tints[kind] = tint
       gl.UseProgram(self.strips.id)
-      gl.Uniform4fv(self.strips["tint"], 9, self._tints.ctypes.data)
+      gl.Uniform4fv(self.strips["tint"], TINT_COUNT, self._tints.ctypes.data)
       gl.Uniform2f(self.strips["fog"], *FOG)
       gl.UseProgram(self.models.id)
       gl.Uniform2f(self.models["fog"], *FOG)
@@ -271,29 +289,28 @@ class Renderer:
   def texture(self) -> int:
     return self.target.texture
 
-  def _fill_ground(self, scene: Scene) -> int:
-    """All flat shapes in one buffer, in drawing order: road, shadows, then markings."""
-    data = self._ground
-    strips = data[:ROWS * COLUMNS * 2].reshape(ROWS, COLUMNS, 2, STRIP_VALUES)
-    strips[...] = scene.strips
-    quads = data[ROWS * COLUMNS * 2:].reshape(MAX_QUADS, 4, STRIP_VALUES)
-    count = 0
+  @staticmethod
+  def _shadows(scene: Scene) -> int:
+    """Behind the strips in the scene's own buffer; the strips are already there."""
+    corners: list[tuple] = []
     for thing in scene.things:
-      if thing.shadow is None or thing.fade <= 0.01 or count == MAX_QUADS:
+      if thing.shadow is None or thing.fade <= 0.01 or len(corners) == MAX_QUADS * 4:
         continue
       half_x, half_y = thing.shadow
       c, s = math.cos(thing.yaw), math.sin(thing.yaw)
-      for corner, (u, v) in enumerate(((-1, -1), (1, -1), (-1, 1), (1, 1))):
+      for u, v in ((-1, -1), (1, -1), (-1, 1), (1, 1)):
         px, py = v * half_x, u * half_y
-        quads[count, corner] = (thing.x + px * c - py * s, thing.y + px * s + py * c, 0.0, u, v, SHADOW, thing.fade)
-      count += 1
-    return count
+        corners.append((thing.x + px * c - py * s, thing.y + px * s + py * c, 0.0, u, v, SHADOW, thing.fade))
+    first = ROWS * COLUMNS * 2
+    if corners:
+      scene.ground[first:first + len(corners)] = corners
+    return len(corners) // 4
 
   def draw(self, scene: Scene) -> int:
     gl = self.gl
-    quads = self._fill_ground(scene)
+    quads = self._shadows(scene)
     try:
-      self.ground.update(self._ground)
+      self.ground.update(scene.ground)
       projection = perspective(FIELD_OF_VIEW, self.width / self.height)
       camera = projection @ look_at(scene.eye, scene.look)
       # The horizon, straight ahead of the viewer on the ground.
@@ -326,9 +343,10 @@ class Renderer:
       gl.UniformMatrix4fv(program["camera"], 1, 0, matrix.ctypes.data)
       gl.Uniform3f(program["eye"], *scene.eye)
       for thing in sorted(scene.things, key=lambda item: -math.dist((item.x, item.y), scene.eye[:2])):  # far to near, for the ones fading in or out
-        mesh = self.meshes.get(thing.model)
+        away = math.dist((thing.x, thing.y), scene.eye[:2])
+        mesh = (self.meshes.get(thing.model + "_far") if away > DETAIL else None) or self.meshes.get(thing.model)
         # Nothing may stand right in front of the viewer; the own car never does.
-        fade = thing.fade if thing.model == "own" else thing.fade * min(max((math.dist((thing.x, thing.y), scene.eye[:2]) - 5.0) / 4.0, 0.0), 1.0)
+        fade = thing.fade if thing.model == "own" else thing.fade * min(max((away - 5.0) / 4.0, 0.0), 1.0)
         if mesh is None or fade <= 0.01:
           continue
         gl.Uniform4f(program["place"], thing.x, thing.y, thing.z, thing.scale)

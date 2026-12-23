@@ -1,0 +1,83 @@
+"""The 3D view's end of the camera reader: starts it, takes its newest report without waiting, stops it."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+import json
+import socket
+import subprocess
+import sys
+
+STALE = 1.5  # s
+STARTS = 3
+START_AGAIN = 10.0  # s
+MESSAGE_BYTES = 1 << 17
+
+
+class CameraReader:
+  def __init__(self, *, larger: bool = False, report: Callable[[str], None] = print, start: Callable | None = None):
+    self._larger, self._report = larger, report
+    self._start = start or self._launch
+    self._socket: socket.socket | None = None
+    self._process = None
+    self._starts = 0
+    self._again = -1e9
+    self._latest: dict | None = None
+    self._at = -1e9
+
+  def _launch(self, theirs: socket.socket):
+    command = [sys.executable, "-m", "openpilot.starpilot.system.starport.drive_view.sense.worker", str(theirs.fileno())]
+    return subprocess.Popen(command + ["--larger"] * self._larger, pass_fds=(theirs.fileno(),), stdin=subprocess.DEVNULL)
+
+  def read(self, now: float) -> dict | None:
+    """A report that has not been read before, or None. ``at`` in it is when its picture was taken."""
+    if self._process is None or self._process.poll() is not None:
+      if self._process is not None:
+        self._report(f"drive view: camera reader stopped ({self._process.returncode})")
+        self._stop()
+        self._again = now + START_AGAIN
+      if self._starts >= STARTS or now < self._again:
+        return None
+      self._starts += 1
+      try:
+        self._socket, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self._socket.setblocking(False)
+        with theirs:
+          self._process = self._start(theirs)
+      except OSError as error:
+        self._report(f"drive view: no camera reader: {error}")
+        self._stop()
+        self._again = now + START_AGAIN
+      return None
+    newest = None
+    for _ in range(16):
+      try:
+        raw = self._socket.recv(MESSAGE_BYTES)
+      except (BlockingIOError, ConnectionResetError):
+        break
+      try:
+        message = json.loads(raw)
+      except ValueError:
+        continue
+      if "note" in message:
+        self._report(f"drive view: {message['note']}")
+      else:
+        newest = message
+    if newest is not None:
+      newest["at"] = now - min(max(float(newest.get("age", 0.0)), 0.0), 1.0)
+      self._latest, self._at = newest, now
+    return newest
+
+  def alive(self, now: float) -> bool:
+    return now - self._at < STALE
+
+  def _stop(self) -> None:
+    process, self._process = self._process, None
+    if process is not None and process.poll() is None:
+      process.kill()
+      process.wait()
+    if self._socket is not None:
+      self._socket.close()
+      self._socket = None
+
+  close = _stop

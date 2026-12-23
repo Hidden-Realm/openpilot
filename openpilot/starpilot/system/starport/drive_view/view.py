@@ -24,6 +24,7 @@ NOTICE_NS = 8_000_000_000
 SLOW_SECONDS = 6.0
 SLOW_FRAME = 0.030  # s of work for one 3D frame
 SLOW_INTERVAL = 0.110  # s between frames; the camera delivers one every 0.050 s
+READER_WAITS = 2.0  # s after the view opens before the camera reader starts loading
 SETTLE_SECONDS = 3.0  # the first seconds include loading
 
 FAILED = "3D View Off: It Could Not Start"
@@ -47,12 +48,15 @@ def keep(text: str, path: Path | None = None) -> None:
 
 class DriveView:
   def __init__(self, native, viewport, *, render_size=None, path=None, report: Callable[[str], None] | None = None,
-               load: Callable | None = None, clock: Callable[[], float] = time.monotonic):
+               load: Callable | None = None, read_cameras: Callable | None = None, record: Callable | None = None,
+               clock: Callable[[], float] = time.monotonic, now_ns: Callable[[], int] = time.monotonic_ns):
     self.native, self.viewport = native, viewport
     self.render_size = render_size or viewport
-    self.path, self.clock = path, clock
+    self.path, self.clock, self._now_ns = path, clock, now_ns
     self.report = report or keep
     self._load = load or self._load_renderer
+    self._read_cameras = read_cameras or self._start_reader
+    self._record = record or self._start_recorder
     self._watcher = settings.Watcher(path)
     self.shown = bool(self._watcher.choices["shown"])
     self.orbit = Orbit()
@@ -62,9 +66,10 @@ class DriveView:
     self.at: tuple[float, float] | None = None
     self.angle_at: tuple[float, float] | None = None
     self.notice: tuple[str, int, str] | None = None
-    self._renderer = self._world = self._spot = self._nearby = self._asked = None
+    self._renderer = self._world = self._spot = self._nearby = self._asked = self._reader = self._recorder = None
     self._texture = 0
     self._failed = False
+    self._reader_choices = (False, False)
     self._last: float | None = None
     self._model_stamp = 0
     self._started_at = 0.0
@@ -107,8 +112,10 @@ class DriveView:
     renderer, self._renderer, self._world = self._renderer, None, None
     spot, self._spot = self._spot, None
     nearby, self._nearby, self._asked = self._nearby, None, None
+    reader, self._reader = self._reader, None
+    recorder, self._recorder = self._recorder, None
     self._texture, self._last, self._slow_since = 0, None, None
-    for resource in (renderer, spot, nearby):
+    for resource in (reader, recorder, renderer, spot, nearby):
       if resource is not None:
         try:
           resource.close()
@@ -121,6 +128,32 @@ class DriveView:
     from openpilot.starpilot.system.starport.drive_view.renderer import Renderer
     from openpilot.starpilot.system.starport.drive_view.world import World
     return Renderer(width, height, report=self.report), World()
+
+  def _start_reader(self, larger: bool):
+    from openpilot.starpilot.system.starport.drive_view.sense.client import CameraReader
+    return CameraReader(larger=larger, report=self.report)
+
+  @staticmethod
+  def _start_recorder():
+    from openpilot.starpilot.system.starport.drive_view.record import Recorder
+    return Recorder()
+
+  def _sense(self, now: float) -> dict | None:
+    """The camera reader's newest report. It runs apart from this screen, so that it can never hold it up."""
+    choices = self._watcher.choices
+    wanted = (choices["cameras"], choices["larger"])
+    if self._reader is not None and self._reader_choices != wanted:
+      self._reader.close()
+      self._reader = None
+    if not choices["cameras"] or now - self._started_at < READER_WAITS:
+      return None
+    if self._reader is None:
+      self._reader, self._reader_choices = self._read_cameras(choices["larger"]), wanted
+      self._recorder = self._recorder or self._record()
+    report = self._reader.read(now)
+    if report is not None:
+      self._recorder.keep({key: report[key] for key in ("age", "lines", "things") if key in report}, self.orbit.view, self.orbit.turn)
+    return report
 
   @staticmethod
   def _find_nearby(ui):
@@ -154,7 +187,7 @@ class DriveView:
     self._pace(now, self.clock())
 
   def _observe(self, ui, state, now: float):
-    sm, now_ns, after = ui.sm, time.monotonic_ns(), ui.started_frame
+    sm, now_ns, after = ui.sm, self._now_ns(), ui.started_frame
     message = self.native.display_message
     interval = 0.05 if self._last is None else now - self._last
     self._interval += 0.05 * (interval - self._interval) if self._last is not None else 0.05 - self._interval
@@ -169,8 +202,10 @@ class DriveView:
     self._read_signs(ui, now_ns, after, speed, state)
     sides = self._beside(car, now_ns)
     others = self._nearby.read(now) if self._nearby is not None else ()
+    sense = self._sense(now)
     return self._world.update(
-      interval, speed=speed, model=model, lead=self._world.read_lead(radar) if radar is not None else None, others=others, beside=sides,
+      interval, speed=speed, sense=sense, sense_age=now - sense["at"] if sense is not None else 0.0, model=model,
+      lead=self._world.read_lead(radar) if radar is not None else None, others=others, beside=sides,
       blinkers=(bool(car.leftBlinker), bool(car.rightBlinker)) if car is not None else (False, False),
       braking=bool(car.brakePressed) or bool(getattr(state, "brake_lights", False)) if car is not None else False,
       active=bool(state is not None and (state.engaged or state.lateral_active)),

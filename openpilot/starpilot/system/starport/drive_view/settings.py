@@ -1,7 +1,9 @@
 """The drive view's saved switch: one small file of its own, so no openpilot setting is added or changed.
 
 ``enabled`` is the device setting. Off, the car screen never loads any of the 3D code, and its
-button is not drawn. ``shown`` remembers whether the last drive used the 3D view.
+button is not drawn. ``shown`` remembers whether the last drive used the 3D view. ``cameras`` lets the
+view look for lane markings and traffic in the comma's own cameras. ``larger`` lets it use a larger
+detector while a Chestnut or Jetlink runs the driving model and the comma's own GPU has room.
 """
 
 from __future__ import annotations
@@ -14,8 +16,10 @@ import tempfile
 from openpilot.starpilot.system.starport.identity import DATA_DIR
 
 KEY = "starport:drive_view"
+# The device settings: key, saved choice.
+SWITCHES = {KEY: "enabled", KEY + "_cameras": "cameras", KEY + "_larger": "larger"}
 PATH = DATA_DIR / "drive_view.json"
-DEFAULT = {"enabled": True, "shown": False}
+DEFAULT = {"enabled": True, "shown": False, "cameras": True, "larger": True}
 MAX_BYTES = 1024
 
 

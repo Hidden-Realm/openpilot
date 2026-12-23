@@ -24,6 +24,13 @@ LABELS = {
   GPU_LOADING: "Keep Screen On While eGPU Loads",
   RETAIN_CAMERA_SATURATION: "Retain color saturation through all engagement levels",
   drive_view.KEY: "Android Auto 3D View",
+  drive_view.KEY + "_cameras": "3D View: Find Traffic & Lane Markings",
+  drive_view.KEY + "_larger": "3D View: Larger Detector With Jetlink",
+}
+DRIVE_VIEW_REASONS = {
+  drive_view.KEY: "Adds a button to the car screen that swaps the camera for a 3D driving view. Off removes the button and loads none of it.",
+  drive_view.KEY + "_cameras": "Reads the comma's cameras while the 3D view is open. It rests by itself when driving needs the comma.",
+  drive_view.KEY + "_larger": "Sees farther while a Jetlink or Chestnut runs the driving model. Uses the comma's own GPU.",
 }
 AUTO_PREFIX = "display:auto:"
 INDEPENDENT = (SCREEN_OFF, SCREEN_OFF_MINUTES, GPU_LOADING, RETAIN_CAMERA_SATURATION)
@@ -107,16 +114,16 @@ class DisplayOwner:
                 for key in KEYS}
     rows = tuple(replace(row, default_value=defaults[row.key]) if row.key in defaults else row for row in rows)
     # Kept in its own small file, beside StarPort's other data: see drive_view/settings.py.
-    rows += (FeatureRow(drive_view.KEY, LABELS[drive_view.KEY], "On" if drive_view.read(self.drive_view_path)["enabled"] else "Off",
-                        choices=("Off", "On"), available=parked, default_value="On",
-                        reason="Adds a button to the car screen that swaps the camera for a 3D driving view. Off removes the button and loads none of it."),)
+    choices = drive_view.read(self.drive_view_path)
+    rows += tuple(FeatureRow(key, LABELS[key], "On" if choices[choice] else "Off", choices=("Off", "On"), available=parked, default_value="On",
+                             reason=DRIVE_VIEW_REASONS[key]) for key, choice in drive_view.SWITCHES.items())
     return FeatureSettingsState(page="display", title="Display", subtitle="Saved brightness and interaction timing.",
                                 rows=tuple(rows), parked=parked)
 
   def apply(self, request: FeatureSettingsRequest) -> bool:
-    if request.key == drive_view.KEY:
+    if request.key in drive_view.SWITCHES:
       return (request.value in ("Off", "On") and self.parked() and
-              drive_view.write(self.drive_view_path, enabled=request.value == "On"))
+              drive_view.write(self.drive_view_path, **{drive_view.SWITCHES[request.key]: request.value == "On"}))
     key = request.key.removeprefix(AUTO_PREFIX)
     if key not in KEYS or not self.parked() or key == GPU_LOADING and not self.gpu_capable:
       return False

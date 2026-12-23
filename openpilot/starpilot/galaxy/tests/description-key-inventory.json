@@ -398,6 +398,8 @@
   "sounds:auto:WarningImmediateVolume",
   "sounds:auto:WarningSoftVolume",
   "starport:drive_view",
+  "starport:drive_view_cameras",
+  "starport:drive_view_larger",
   "steering_delay",
   "steering_delay_reset",
   "torque:automatic_delay:value",

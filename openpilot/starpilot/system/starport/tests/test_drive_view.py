@@ -57,7 +57,7 @@ def test_road_follows_the_model_and_left_stays_left():
   lanes = scene.strips[ROW_LANES]
   middle = lanes[..., 1].mean(axis=2)
   near, far = int(np.argmin(abs(DISTANCE - 5))), int(np.argmin(abs(DISTANCE - 60)))
-  np.testing.assert_allclose(middle[:, near], [5.4, 1.8, -1.8, -5.4], atol=0.1)
+  np.testing.assert_allclose(middle[:4, near], [5.4, 1.8, -1.8, -5.4], atol=0.1)
   assert middle[1, far] < middle[1, near] - 2.5  # a right-hand bend goes to the right, which is negative here
   assert scene.strips[ROW_PATH, 0, 0, 5] == ACTIVE
   assert drive(World(), 1.0, active=False).strips[ROW_PATH, 0, 0, 5] == IDLE
@@ -386,8 +386,7 @@ class FakeRenderer:
 class Rig:
   def __init__(self, tmp_path, error=None, load_error=None, **saved):
     self.path, self.now, self.renderer, self.loads, self.reports = tmp_path / "drive_view.json", 100.0, FakeRenderer(error), 0, []
-    if saved:
-      settings.write(self.path, **saved)
+    settings.write(self.path, **{"cameras": False, **saved})  # no camera reader process, unless the test brings its own
     ui = SimpleNamespace(started=True, started_frame=0, is_metric=False, CP=None, params=None, sm=SimpleNamespace(logMonoTime={}))
     native = SimpleNamespace(rl=FakeRaylib(), ui_state=ui, display_message=lambda *args, **kwargs: None, clock_pair_ns=lambda: None,
                              widget_size=lambda document, profile, key: (100, 100))
@@ -479,7 +478,7 @@ view = DriveView(native, (1920, 1080), path={str(tmp_path / 'off.json')!r})
 view.prepare(None)
 assert not view.draw()
 loaded = [name for name in sys.modules if "drive_view." in name]
-assert not any(name.endswith((".renderer", ".world", ".scene", ".gl", ".nearby")) for name in loaded), loaded
+assert not any(name.endswith((".renderer", ".world", ".scene", ".gl", ".nearby", ".client", ".worker")) for name in loaded), loaded
 """
   subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
 
@@ -539,9 +538,10 @@ def test_a_drag_or_a_cancel_is_not_a_tap():
 
 def test_saved_choices_survive_damage(tmp_path):
   path = tmp_path / "deeper" / "drive_view.json"
-  assert settings.read(path) == {"enabled": True, "shown": False}
-  assert settings.write(path, enabled=False) and settings.read(path) == {"enabled": False, "shown": False}
-  assert settings.write(path, shown=True) and settings.read(path) == {"enabled": False, "shown": True}
+  rest = {"cameras": True, "larger": True}
+  assert settings.read(path) == {"enabled": True, "shown": False, **rest}
+  assert settings.write(path, enabled=False) and settings.read(path) == {"enabled": False, "shown": False, **rest}
+  assert settings.write(path, shown=True) and settings.read(path) == {"enabled": False, "shown": True, **rest}
   assert [item.name for item in path.parent.iterdir()] == ["drive_view.json"]
   for damaged in ("", "[]", '{"enabled": 0, "other": 1}', "\xff"):
     path.write_text(damaged)
@@ -561,6 +561,10 @@ def test_device_setting_controls_it_only_while_parked(tmp_path):
   def row():
     return next(item for item in owner.snapshot(Profile.COMPACT).rows if item.key == settings.KEY)
   assert row().value == "On" and row().available
+  for key, choice in settings.SWITCHES.items():
+    if key != settings.KEY:
+      other = next(item for item in owner.snapshot(Profile.COMPACT).rows if item.key == key)
+      assert other.value == "On" and owner.apply(row_change(other, 1)) and not settings.read(tmp_path / "drive_view.json")[choice]
   assert owner.apply(row_change(row(), 1)) and row().value == "Off"
   assert json.loads((tmp_path / "drive_view.json").read_text())["enabled"] is False
   request = row_change(row(), 1)
@@ -573,12 +577,13 @@ def test_device_setting_controls_it_only_while_parked(tmp_path):
 def test_models_are_complete():
   with np.load(MODELS) as arrays:
     names = {name[:-2] for name in arrays.files}
-    assert names == {"own", "vehicle", "stop_sign", "speed_sign", "traffic_light", *(f"digit_{n}" for n in range(10))}
+    assert names == {"own", "vehicle", "van", "pickup", "vehicle_far", "van_far", "pickup_far", "truck", "bus", "motorcycle", "bicycle", "person", "wall",
+                     "stop_sign", "speed_sign", "traffic_light", "hanging_light", *(f"digit_{n}" for n in range(10))}
     for name in names:
       vertices, indices = arrays[name + "_v"], arrays[name + "_i"]
       assert vertices.dtype == np.uint8 and vertices.size % 20 == 0 and indices.dtype == np.uint16
       assert indices.max() < vertices.size // 20 and indices.size % 3 == 0
-  assert MODELS.stat().st_size < 1_000_000
+  assert MODELS.stat().st_size < 1_800_000
 
 
 @pytest.fixture

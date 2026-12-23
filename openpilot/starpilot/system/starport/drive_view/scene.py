@@ -10,13 +10,22 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-# Strip kinds, which are also the shader's color numbers.
-ROAD, SOLID, DASHED, EDGE, ACTIVE, IDLE, STOP, SHADOW = range(8)
-# Rows, in drawing order: the road ahead and behind, its edges, the lane lines, the path and up to three stop lines.
-ROW_ROAD, ROW_ROAD_BEHIND, ROW_EDGES, ROW_EDGES_BEHIND = 0, 1, slice(2, 4), slice(4, 6)
-ROW_LANES, ROW_LANES_BEHIND, ROW_PATH, ROW_STOPS = slice(6, 10), slice(10, 14), 14, slice(15, 18)
-ROWS = 18
+# Strip kinds, which are also the shader's color numbers. TURN is a turn lane between yellow lines, MEDIAN a painted median.
+ROAD, SOLID, DASHED, EDGE, ACTIVE, IDLE, STOP, SHADOW, TURN, MEDIAN, YELLOW_PAINT = range(11)
+TINT_COUNT = 11
+# A line whose paint was read has kind PAINT plus these bits.
+PAINT = 16
+LEFT_DASHED, RIGHT_DASHED, DOUBLE, YELLOW = 1, 2, 4, 8
+# Lane lines: the driving model's four from left to right, then up to two beyond them on the left and on the right.
+LANES = 8
+# Rows, in drawing order: the road ahead and behind, the area between two yellow lines, the road's edges, the lane lines,
+# the path and up to three stop lines.
+ROW_ROAD, ROW_ROAD_BEHIND, ROW_MEDIAN, ROW_MEDIAN_BEHIND, ROW_EDGES, ROW_EDGES_BEHIND = 0, 1, 2, 3, slice(4, 6), slice(6, 8)
+ROW_LANES, ROW_LANES_BEHIND, ROW_PATH, ROW_STOPS = slice(8, 16), slice(16, 24), 24, slice(25, 28)
+ROWS = 28
 COLUMNS = 40
+STRIP_VALUES = 7  # x, y, z, across, along, kind, alpha
+MAX_QUADS = 40  # shadows
 # Where the strips ahead are sampled: dense near the car, sparse far away.
 DISTANCE = (122.0 * (np.arange(COLUMNS) / (COLUMNS - 1)) ** 1.6).astype(np.float32)
 
@@ -35,35 +44,46 @@ class Thing:
   number: str = ""
 
 
+def _flat_shapes() -> np.ndarray:
+  ground = np.zeros((ROWS * COLUMNS * 2 + MAX_QUADS * 4, STRIP_VALUES), np.float32)
+  ground[:ROWS * COLUMNS * 2:2, 3], ground[1:ROWS * COLUMNS * 2:2, 3] = 1.0, -1.0
+  return ground
+
+
 @dataclass
 class Scene:
-  strips: np.ndarray = field(default_factory=lambda: np.zeros((ROWS, COLUMNS, 2, 7), np.float32))
+  """``ground`` is what the renderer uploads: all strips, then room for the shadows. ``strips`` is its first part."""
+  ground: np.ndarray = field(default_factory=_flat_shapes)
   things: list[Thing] = field(default_factory=list)
   eye: tuple[float, float, float] = (-12.6, 0.0, 5.0)
   look: tuple[float, float, float] = (13.0, 0.0, 0.0)
 
+  def __post_init__(self):
+    self.strips = self.ground[:ROWS * COLUMNS * 2].reshape(ROWS, COLUMNS, 2, STRIP_VALUES)
+
 
 def ribbon(strips: np.ndarray, rows, x: np.ndarray, y: np.ndarray, half_width, kinds, alpha, along) -> None:
   """Fill ``rows`` with ribbons along the curves ``x``, ``y`` (rows, COLUMNS), however tight, square to their direction."""
-  step_x, step_y = np.gradient(x, axis=-1), np.gradient(y, axis=-1)
-  reach = np.asarray(half_width, np.float32) / np.maximum(np.hypot(step_x, step_y), 1e-6)
-  side_x, side_y = -step_y * reach, step_x * reach
+  step_x, step_y = np.empty_like(y), np.empty_like(y)
+  for step, value in ((step_x, x), (step_y, y)):
+    step[..., 1:-1] = value[..., 2:] - value[..., :-2]
+    step[..., 0], step[..., -1] = value[..., 1] - value[..., 0], value[..., -1] - value[..., -2]
+  reach = half_width / np.maximum(np.sqrt(step_x * step_x + step_y * step_y), 1e-6)
+  side_x, side_y = step_y * reach, step_x * reach
   target = strips[rows]
-  for side, sign in ((0, 1.0), (1, -1.0)):
-    target[..., side, 0], target[..., side, 1], target[..., side, 3] = x + side_x * sign, y + side_y * sign, sign
+  target[..., 0, 0], target[..., 0, 1] = x - side_x, y + side_y
+  target[..., 1, 0], target[..., 1, 1] = x + side_x, y - side_y
   _finish(target, kinds, alpha, along)
 
 
-def band(strips: np.ndarray, row: int, left, right, kind: int, alpha, along) -> None:
+def band(strips: np.ndarray, row: int, left, right, kind, alpha, along) -> None:
   """Fill one row with the area between two edges, each a pair of x and y over COLUMNS."""
   target = strips[row]
-  for side, (edge, sign) in enumerate(((left, 1.0), (right, -1.0))):
-    target[:, side, 0], target[:, side, 1], target[:, side, 3] = edge[0], edge[1], sign
+  target[:, 0, 0], target[:, 0, 1], target[:, 1, 0], target[:, 1, 1] = left[0], left[1], right[0], right[1]
   _finish(target, kind, alpha, along)
 
 
 def _finish(target: np.ndarray, kinds, alpha, along) -> None:
-  target[..., 2] = 0.0
-  target[..., 4] = np.asarray(along)[..., None]
-  target[..., 5] = np.asarray(kinds, np.float32)[..., None]
-  target[..., 6] = np.asarray(alpha, np.float32)[..., None]
+  # Height and "across" never change; they were set once.
+  for index, value in ((4, along), (5, kinds), (6, alpha)):
+    target[..., index] = value[..., None] if isinstance(value, np.ndarray) else value

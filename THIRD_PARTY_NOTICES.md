@@ -15,6 +15,10 @@ provides source packages alongside the binaries.
 
 Jetlink's comma client is copyright (c) 2026 Zeph Leggett and distributed under the MIT License. Its complete license and permission notice are retained in [jetlink_repo/LICENSE](jetlink_repo/LICENSE); source and revision are recorded in [CREDITS.md](CREDITS.md#jetlink-external-inference) and `upstream-sync.json`.
 
+## YOLOX
+
+The Android Auto 3D view finds vehicles, people and traffic lights with [YOLOX](https://github.com/Megvii-BaseDetection/YOLOX), copyright (c) 2021-2022 Megvii Inc., distributed under the Apache License 2.0. The license and the changes made are kept with the models in [`drive_view/sense/assets`](openpilot/starpilot/system/starport/drive_view/sense/assets/README.md).
+
 ## Timezone boundaries
 
 [`openpilot/common/timezone_grid.bin`](openpilot/common/timezone_grid.bin) is a grid derived from [timezone-boundary-builder](https://github.com/evansiroky/timezone-boundary-builder) release 2026f (`timezones.geojson`), which is made available under the [Open Database License](https://opendatacommons.org/licenses/odbl/1-0/) and contains data from © OpenStreetMap contributors. [`openpilot/tools/timezone_grid.py`](openpilot/tools/timezone_grid.py) rebuilds it from that release.

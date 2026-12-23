@@ -1,0 +1,193 @@
+"""Turns boxes in a picture into sightings on the road."""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+from openpilot.starpilot.system.starport.drive_view.sense.detector import Found
+from openpilot.starpilot.system.starport.drive_view.sense.fit import SIZES, fit
+from openpilot.starpilot.system.starport.drive_view.sense.tracks import FAR, LIGHT_HOUSING, NEAR, VEHICLES, WOBBLE, Sighting
+
+LEVEL_LIMIT = 0.02  # 1 / m
+WORST = 40.0  # a box that no vehicle fits is something else
+BORDER = 4.0  # picture points from an edge at which a box is cut off by it
+
+
+def lamps(y: np.ndarray, uv: np.ndarray, found: Found) -> float:
+  """Tail lights glow red on both sides of a car's back, headlights white: 1 surely a back, -1 surely a front, 0 unclear."""
+  top, bottom = (int(found.top + (found.bottom - found.top) * part) // 2 for part in (0.30, 0.80))
+  left, right = int(found.left) // 2, int(found.right) // 2
+  patch = uv[max(top, 0):bottom, max(left, 0):right].astype(np.int16)
+  if patch.shape[0] < 4 or patch.shape[1] < 8:
+    return 0.0
+  red = (patch[..., 1] > 152) & (patch[..., 0] < 134)
+  third = patch.shape[1] // 3
+  sides = float(red[:, :third].mean()), float(red[:, -third:].mean())
+  if min(sides) > 0.012 and max(sides) < 0.5:
+    return 1.0
+  light = y[max(top, 0) * 2:bottom * 2, max(left, 0) * 2:right * 2]
+  bright = light > 245
+  halves = float(bright[:, :light.shape[1] // 3].mean()), float(bright[:, -(light.shape[1] // 3):].mean())
+  dark = float(np.median(light)) < 90
+  return -1.0 if dark and min(halves) > 0.02 and float(red.mean()) < 0.004 else 0.0
+
+
+def lit(y: np.ndarray, uv: np.ndarray, found: Found) -> str:
+  """Which lamp of a traffic light is on. Only the middle of the housing is looked at: next to it is sky, and that is blue-green too."""
+  margin = 0.22 * (found.right - found.left)
+  top, bottom = int(found.top) // 2, int(found.bottom) // 2 + 1
+  left, right = int(found.left + margin) // 2, int(found.right - margin) // 2 + 1
+  color = uv[max(top, 0):bottom, max(left, 0):right].astype(np.float32) - 128.0
+  light = y[max(top, 0) * 2:bottom * 2:2, max(left, 0) * 2:right * 2:2]
+  rows, columns = min(color.shape[0], light.shape[0]), min(color.shape[1], light.shape[1])
+  if rows < 4 or columns < 2:
+    return ""
+  blue, red, light = color[:rows, :columns, 0], color[:rows, :columns, 1], light[:rows, :columns]
+  hot = (red > 26) & (red > abs(blue)) & (light > 60)
+  cool = (red < -16) & (blue < -0.45 * red) & (light > 90)
+  amber = (red > 26) & (blue < -red) & (light > 90)
+  if hot.sum() < 2 and cool.sum() < 2 and amber.sum() >= 2:
+    # Many housings are painted yellow: a lamp is only a part of it, in the middle.
+    height = float(np.flatnonzero(amber.any(axis=1)).mean()) / rows
+    return "yellow" if amber.mean() < 0.35 and 0.35 < height < 0.65 else ""
+  if max(hot.sum(), cool.sum()) < 2 or 0.5 < hot.sum() / max(cool.sum(), 1) < 2:
+    return ""
+  if cool.sum() > hot.sum():
+    # Green is the lowest lamp; higher up it is sky in the gaps of a light seen from behind.
+    return "green" if float(np.flatnonzero(cool.any(axis=1)).mean()) / rows > 0.42 else ""
+  # Red and amber look alike to a camera at night; the lamp's place in the housing tells them apart.
+  height = float(np.flatnonzero(hot.any(axis=1)).mean()) / rows
+  return "yellow" if height > 0.42 and float(blue[hot].mean()) < -20 else "red"
+
+
+class Level:
+  """How far the road's slope and the car's own nod put the horizon off, learned from cars whose size gives their distance too.
+
+  Without it, a third of a degree draws a car 40 m away a quarter too close. The error is the same
+  number for every distance when it is counted in 1 / meters."""
+
+  def __init__(self):
+    self.off = 0.0
+    self._seen = 0
+
+  def learn(self, on_road: float, by_size: float) -> None:
+    if not (9.0 < by_size < 60.0 and 0.3 < on_road / by_size < 3.5):
+      return
+    error = min(max(1 / on_road - 1 / by_size - self.off, -0.012), 0.012)
+    self._seen += 1
+    self.off = min(max(self.off + error / min(self._seen + 8, 60), -LEVEL_LIMIT), LEVEL_LIMIT)
+
+  def correct(self, on_road: float) -> float:
+    return 1 / max(1 / on_road - self.off, 1 / FAR / 2)
+
+
+def reaches(found: Found, camera, rows: tuple[int, int]) -> tuple[float | None, float | None]:
+  """Meters along the ray to something, from where it meets the road and from how tall it looks; None where the box is cut off."""
+  tall, middle = found.bottom - found.top, (found.left + found.right) / 2
+  low = found.bottom >= min(rows[1], camera.height) - BORDER
+  ground = None if low else camera.on_ground(middle, found.bottom)
+  size = None
+  if not low and found.top > rows[0] + BORDER:
+    size = camera.focal * SIZES[found.kind][2] / tall / max(math.cos(math.atan2(middle - camera.width / 2, camera.focal)), 0.3)
+  return None if ground is None else math.hypot(*ground), size
+
+
+def place(found: list[Found], camera, y: np.ndarray, uv: np.ndarray, rows: tuple[int, int], road_heading, lead=None,
+          level: Level | None = None) -> list[Sighting]:
+  """``lead`` is the driving model's own (distance, left, sureness) of the car ahead: far better than a box can tell.
+  ``road_heading(x)`` is the road's direction there, along which or across which vehicles stand."""
+  level = level or Level()
+  found = [one for one in found if one.right - one.left >= 6 and one.bottom - one.top >= 6]
+  result = [sighting for one in found if one.kind == "light" and (sighting := _light(one, camera, y, uv, rows)) is not None]
+  vehicles = []
+  for one in found:
+    if one.kind == "light":
+      continue
+    on_road, by_size = reaches(one, camera, rows)
+    cut = one.left <= BORDER or one.right >= camera.width - BORDER
+    if on_road is not None and by_size is not None and one.kind == "car" and one.sure > 0.5 and not cut:
+      level.learn(on_road, by_size)
+    guesses = []
+    if on_road is not None:
+      reach = level.correct(on_road)
+      guesses.append((reach, reach * reach / camera.up * WOBBLE + 0.03 * reach + 0.3))
+    if by_size is not None:
+      guesses.append((by_size, 0.16 * by_size + 0.3))
+    if not guesses:  # its foot and its top are both out of the picture: right beside us
+      guesses.append((camera.focal * SIZES[one.kind][2] / (one.bottom - one.top), 4.0))
+    weight = sum(1 / spread ** 2 for _, spread in guesses)
+    reach, along = sum(value / spread ** 2 for value, spread in guesses) / weight, math.sqrt(1 / weight)
+    if one.kind in VEHICLES:
+      vehicles.append((one, reach))
+    elif NEAR < reach < FAR:
+      ray = camera.direction((one.left + one.right) / 2, (one.top + one.bottom) / 2)
+      bearing = math.atan2(ray[1], ray[0])
+      result.append(Sighting(one.kind, one.sure, reach * math.cos(bearing), reach * math.sin(bearing), 0.0, along + 0.3,
+                             0.012 * reach + (0.9 if cut else 0.25), 0.0, box=(one.left, one.top, one.right, one.bottom)))
+  if vehicles:
+    result += _vehicles(vehicles, camera, y, uv, rows, road_heading, lead, level)
+  return result
+
+
+def _vehicles(vehicles, camera, y, uv, rows, road_heading, lead, level: Level) -> list[Sighting]:
+  boxes = np.array([(one.left, one.top, one.right, one.bottom) for one, _ in vehicles])
+  whole = np.stack((boxes[:, 0] > BORDER, boxes[:, 1] > rows[0] + BORDER, boxes[:, 2] < camera.width - BORDER,
+                    boxes[:, 3] < min(rows[1], camera.height) - BORDER), axis=1)
+  whole &= ~_covered(boxes)
+  leads = []
+  for one, reach in vehicles:
+    ray = camera.direction((one.left + one.right) / 2, one.bottom)
+    ours = (lead is not None and lead[2] > 0.6 and 0.6 < lead[0] / max(reach, 1.0) < 1.6 and
+            abs(math.atan2(ray[1], ray[0]) - math.atan2(lead[1], lead[0])) * lead[0] < 1.3)
+    leads.append(lead[0] + SIZES["car"][0] / 2 if ours else None)
+  fits = fit(boxes, whole, [one.kind for one, _ in vehicles], np.array([reach + 1.5 for _, reach in vehicles]), camera, road_heading,
+             camera.focal * camera.up * level.off, leads)
+  result = []
+  for (one, _), best, sides in zip(vehicles, fits, whole, strict=True):
+    places = [_spread(option) for option in (best, best.other)]
+    if not NEAR < math.hypot(places[0][0], places[0][1]) < FAR or best.misfit > WORST:
+      continue
+    surely = min(max((best.other.misfit - best.misfit) / 5.0, 0.0), 1.0) if sides[0] and sides[2] else 0.1
+    result.append(Sighting(best.kind, one.sure, places[0][0], places[0][1], 0.0, places[0][2], places[0][3], surely if best.across else -surely,
+                           other=places[1], box=(one.left, one.top, one.right, one.bottom), scale=best.scale, red=lamps(y, uv, one)))
+  return result
+
+
+def _covered(boxes: np.ndarray) -> np.ndarray:
+  """Which sides (n, 4) of each box are hidden behind a nearer vehicle, one that meets the road lower in the picture."""
+  hidden = np.zeros(boxes.shape, bool)
+  for number, (left, top, right, bottom) in enumerate(boxes):
+    for other, (l, t, r, b) in enumerate(boxes):
+      if other == number or b <= bottom + 0.05 * (b - t) or t >= bottom:
+        continue
+      height = min(bottom, b) - max(top, t)
+      if min(right, r) - max(left, l) > 0.35 * (right - left):
+        hidden[number, 3] = True
+      if height > 0.4 * (bottom - top):
+        hidden[number, 0] |= l < left < r
+        hidden[number, 2] |= l < right < r
+  return hidden
+
+
+def _spread(option) -> tuple[float, float, float, float]:
+  """x, y and how unsure it is along the line of sight and across it."""
+  bearing = math.atan2(option.y, option.x)
+  ray, side = np.array((math.cos(bearing), math.sin(bearing))), np.array((-math.sin(bearing), math.cos(bearing)))
+  reach = math.hypot(option.x, option.y)
+  return (option.x, option.y, math.sqrt(max(float(ray @ option.cover @ ray), 0.0)) + 0.02 * reach + 0.2,
+          math.sqrt(max(float(side @ option.cover @ side), 0.0)) + 0.004 * reach + 0.12)
+
+
+def _light(found: Found, camera, y: np.ndarray, uv: np.ndarray, rows: tuple[int, int]) -> Sighting | None:
+  wide, tall = found.right - found.left, found.bottom - found.top
+  if tall < 1.2 * wide or found.top <= rows[0] + BORDER:
+    return None
+  ray = camera.direction((found.left + found.right) / 2, (found.top + found.bottom) / 2)
+  distance = camera.focal * LIGHT_HOUSING / tall
+  point = ray * distance / max(ray[0], 0.2)
+  up = camera.up + point[2]
+  if not 6 < point[0] < 85 or abs(point[1]) > 16 or not 2.0 < up < 9.0:
+    return None
+  return Sighting("light", found.sure, float(point[0]), float(point[1]), float(up), 0.12 * distance + 0.5, 0.02 * distance + 0.2, 0.0, lamp=lit(y, uv, found))

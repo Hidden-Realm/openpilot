@@ -1,0 +1,108 @@
+"""How each lane line is painted, as the camera reader saw it, and where its dashes are right now."""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+from openpilot.starpilot.system.starport.drive_view.scene import DASHED, DOUBLE, LANES, LEFT_DASHED, MEDIAN, PAINT, RIGHT_DASHED, SOLID, TURN, YELLOW
+
+PERIOD = 12.0  # m between dashes in the shader's own measure
+DASH_MIDDLE = 2.25  # where in that measure the middle of a dash is
+# The order of the lines from left to right.
+ORDER = (5, 4, 0, 1, 2, 3, 6, 7)
+WIDE = (1.6, 6.2)  # m between two yellow lines that have a turn lane or a median between them
+FORGET = 4.0  # s without a report before the paint is unknown again
+
+
+class Markings:
+  """For the model's lines 0-3, and the further ones: 4 and 5 to the left, 6 and 7 to the right, each counted outward."""
+
+  def __init__(self):
+    self.style: list[int | None] = [None] * LANES
+    self.scale = np.ones(LANES)  # the shader's meters per real one
+    self.clock = np.zeros(LANES)  # the shader's position along the road, beside the car
+    self.base = [0, 1, 2, 3, 0, 0, 3, 3]
+    self.offset = np.zeros(LANES)
+    self.fade = np.zeros(LANES)  # further lines only
+    self._goal = np.zeros(LANES)
+    self._there = [True] * 4 + [False] * 4
+    self.age = 1e3
+    self.between: tuple[int, int, int] | None = None  # left line, right line and kind of the area between two yellow lines
+    self.between_fade = 0.0
+
+  def renumber(self, shift: int) -> None:
+    """A lane change: line n of the model is now what n - shift was."""
+    old = self.style[:4], self.scale[:4].copy(), self.clock[:4].copy()
+    for number in range(4):
+      came = number - shift
+      known = 0 <= came < 4
+      self.style[number] = old[0][came] if known else None
+      self.scale[number], self.clock[number] = (old[1][came], old[2][came]) if known else (1.0, old[2][number])
+    self._there[4:] = [False] * 4
+    self.fade[4:] = 0.0
+    self.between, self.between_fade = None, 0.0
+
+  def report(self, lines: list, moved: float) -> None:
+    """``moved`` is how far the car has driven since the picture was taken."""
+    self.age = 0.0
+    beyond: dict[int, list] = {4: [], 6: []}
+    for number, offset, style, period, middle in lines:
+      if abs(offset) < 0.9:
+        self._paint(number, style, period, middle - moved)
+      else:
+        beyond[4 if offset > 0 else 6].append((abs(offset), number, offset, style, period, middle - moved))
+    self._there[4:] = [False] * 4
+    for first, found in beyond.items():
+      for row, (_, number, offset, style, period, middle) in enumerate(sorted(found)[:2], first):
+        if self.base[row] != number or abs(self.offset[row] - offset) > 1.3 or self.fade[row] < 0.02:
+          self.base[row], self.offset[row] = number, offset
+        self._goal[row], self._there[row] = offset, True
+        self._paint(row, style, period, middle)
+
+  def _paint(self, row: int, style: int | None, period: float, middle: float) -> None:
+    self.style[row] = style
+    if style is None or not style & (LEFT_DASHED | RIGHT_DASHED):
+      return
+    before = self.scale[row]
+    self.scale[row] = PERIOD / max(period, 3.0)
+    # Turn the clock to the measured dash the short way round, all at once only when the spacing was wrong too.
+    error = (DASH_MIDDLE - middle * self.scale[row] - self.clock[row] + PERIOD / 2) % PERIOD - PERIOD / 2
+    self.clock[row] += error * (0.35 if abs(before / self.scale[row] - 1) < 0.08 else 1.0)
+
+  def move(self, meters: float, dt: float) -> None:
+    self.clock += self.scale * meters
+    self.age += dt
+    if self.age > FORGET:
+      self.style = [None] * LANES
+      self._there[4:] = [False] * 4
+    part = 1 - math.exp(-dt / 0.35)
+    self.offset += (self._goal - self.offset) * part
+    self.fade[4:] += (np.array(self._there[4:], np.float64) - self.fade[4:]) * part
+
+  def places(self, lanes: np.ndarray) -> np.ndarray:
+    """The further lines beside the model line each is counted from: (4, COLUMNS)."""
+    return lanes[self.base[4:]] + self.offset[4:, None]
+
+  def kinds(self, seen: np.ndarray) -> np.ndarray:
+    """The strip kind of every line. One whose paint is not known is dashed when there is another beyond it."""
+    guess = (SOLID, DASHED if seen[0] > 0.5 else SOLID, DASHED if seen[3] > 0.5 else SOLID, SOLID) + (SOLID,) * 4
+    return np.array([guess[row] if style is None else PAINT + style for row, style in enumerate(self.style)], np.float64)
+
+  def find_between(self, beside: np.ndarray, shown: np.ndarray, dt: float) -> None:
+    """Two neighboring yellow lines have a turn lane between them when they are dashed on the inside, else a painted median."""
+    found = None
+    order = [row for row in ORDER if shown[row] > 0.3]
+    for left, right in zip(order, order[1:], strict=False):
+      one, two = self.style[left], self.style[right]
+      if one is None or two is None or not one & two & YELLOW or not WIDE[0] < beside[left] - beside[right] < WIDE[1]:
+        continue
+      # A single yellow line says nothing about its inside, unless it is dashed itself.
+      found = left, right, TURN if one & RIGHT_DASHED or two & LEFT_DASHED else MEDIAN
+      if one & two & DOUBLE:
+        break
+    if found is not None and (self.between is None or self.between_fade < 0.05 or self.between[:2] == found[:2]):
+      self.between = found
+    same = found is not None and self.between == found
+    self.between_fade += (float(same) - self.between_fade) * (1 - math.exp(-dt / 0.4))
