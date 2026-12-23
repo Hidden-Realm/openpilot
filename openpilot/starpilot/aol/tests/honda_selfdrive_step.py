@@ -34,6 +34,9 @@ def selfdrive_step(sd, published, native, previous_controls, cp, safety, now, *,
     if service == 'pandaStates' and panda_health is not None:
       peers.append(panda_health)
       continue
+    if service == 'starpilotCarState' and service in published:
+      peers.append(published[service])
+      continue
     size = 1 if service == 'pandaStates' else None
     event = messaging.new_message(service, size, valid=True, logMonoTime=now)
     value = getattr(event, service)

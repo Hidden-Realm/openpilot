@@ -1,6 +1,6 @@
 from opendbc.car import CanBusBase
 from opendbc.car.common.conversions import Conversions as CV
-from opendbc.car.honda.values import CAR, HondaFlags, CarControllerParams
+from opendbc.car.honda.values import CAR, HondaFlags, HondaSafetyFlags, CarControllerParams
 
 # CAN bus layout with relay
 # 0 = ACC-CAN - radar side
@@ -176,6 +176,15 @@ def create_acc_hud(packer, bus, CP, enabled, pcm_speed, pcm_accel, hud_control, 
   return packer.make_can_msg("ACC_HUD", bus, acc_hud_values)
 
 
+def hands_on_warning(CP, lkas_hud) -> int:
+  """A manual Integra camera asking for hands on the wheel: 0 = no, 1 = shown, 2 = shown and beeping."""
+  if (CP.carFingerprint != CAR.ACURA_INTEGRA or CP.openpilotLongitudinalControl or not lkas_hud or
+      not any(config.safetyParam & HondaSafetyFlags.INTEGRA_MANUAL for config in CP.safetyConfigs) or
+      not lkas_hud['STEERING_REQUIRED']):
+    return 0
+  return 2 if lkas_hud['BEEP'] else 1
+
+
 def create_lkas_hud(packer, bus, CP, hud_control, lat_active, steering_available, alert_steer_required, lkas_hud):
   commands = []
   # Classic/radarless AOL can steer while normal engagement is off.
@@ -198,6 +207,11 @@ def create_lkas_hud(packer, bus, CP, hud_control, lat_active, steering_available
     # TODO: needed for Bosch CAN FD?
     if CP.flags & HondaFlags.BOSCH_RADARLESS:
       lkas_hud_values['LKAS_PROBLEM'] = lkas_hud['LKAS_PROBLEM']
+
+    # The camera turns cruise off about 15 s into this warning, so the driver has to see it
+    if warning := hands_on_warning(CP, lkas_hud):
+      lkas_hud_values['STEERING_REQUIRED'] = 1
+      lkas_hud_values['BEEP'] = lkas_hud['BEEP'] if warning == 2 else 0
 
   if not (CP.flags & HondaFlags.BOSCH_EXT_HUD):
     lkas_hud_values['RDM_OFF'] = 1

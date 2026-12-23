@@ -25,6 +25,7 @@ import math
 
 import numpy as np
 
+from openpilot.starpilot.system.starport.drive_view.nearby import real_side
 from openpilot.starpilot.system.starport.drive_view.orbit import Orbit
 from openpilot.starpilot.system.starport.drive_view.scene import (ACTIVE, COLUMNS, DASHED, DISTANCE, EDGE, IDLE, ROAD, ROW_EDGES, ROW_EDGES_BEHIND,
                                                                   ROW_LANES, ROW_LANES_BEHIND, ROW_PATH, ROW_ROAD, ROW_ROAD_BEHIND, ROW_STOPS,
@@ -404,7 +405,8 @@ class World:
     for other in self.others.values():
       other.present = False
     for vehicle in vehicles:
-      x, y = vehicle.distance + CAMERA_TO_BUMPER, vehicle.side
+      x = vehicle.distance + CAMERA_TO_BUMPER
+      y = real_side(vehicle.side, float(np.interp(x, DISTANCE, self._path)))
       if not finite(x, y) or not -12 < x < 120 or abs(y) > 20:
         continue
       if self.lead.fade > 0.3 and (vehicle.lead or abs(x - self.lead.x) < 7 and abs(y - self.lead.y) < 1.8):

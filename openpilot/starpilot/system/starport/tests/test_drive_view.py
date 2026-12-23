@@ -12,7 +12,7 @@ import pytest
 
 from openpilot.starpilot.system.starport.drive_view import settings
 from openpilot.starpilot.system.starport.drive_view.button import SIZE, ViewButton, overlaps, position
-from openpilot.starpilot.system.starport.drive_view.nearby import ADDRESS, NearbyVehicles, Vehicle, decode
+from openpilot.starpilot.system.starport.drive_view.nearby import ADDRESS, NearbyVehicles, Vehicle, decode, real_side
 from openpilot.starpilot.system.starport.drive_view.orbit import HIGHEST, LOWEST, VIEWS, Orbit
 from openpilot.starpilot.system.starport.drive_view.scene import (ACTIVE, DASHED, DISTANCE, IDLE, ROW_LANES, ROW_LANES_BEHIND, ROW_PATH,
                                                                   ROW_STOPS)
@@ -262,7 +262,7 @@ def test_cars_beside_come_from_the_blind_spot_side():
 
 
 def test_factory_camera_vehicles_fill_the_other_lanes_without_repeating_the_followed_car():
-  cars = [Vehicle(3, 28.4, 0.1, None, False, True), Vehicle(5, 20.0, 3.5, 0.0, False, False), Vehicle(9, 45.0, -3.6, 0.1, True, False)]
+  cars = [Vehicle(3, 28.4, 0.1, None, False, True), Vehicle(5, 20.0, 2.9, 0.0, False, False), Vehicle(9, 45.0, -3.0, 0.1, True, False)]
   world = World()
   scene = drive(world, 2.0, lead=(30.0, 0.0, 13.0, 0.0), others=cars)
   assert len(named(scene, "vehicle")) == 3
@@ -308,11 +308,18 @@ def test_vehicle_list_matches_the_documented_message():
   assert frame[0] == ADDRESS
   slot, vehicle = decode(bytes(frame[1]))
   assert slot == 1 and vehicle.id == 7 and vehicle.lead and vehicle.truck
-  assert vehicle.distance == pytest.approx(42.0, abs=0.15) and vehicle.side == pytest.approx(-1.2 / 0.35, abs=0.2)
+  assert vehicle.distance == pytest.approx(42.0, abs=0.15) and vehicle.side == pytest.approx(-1.2, abs=0.06)
   assert vehicle.heading == pytest.approx(math.radians(10))
   assert decode(bytes(pack(mux=3)[1])) == (2, None)
   assert decode(bytes.fromhex("cc00f080ffc7ff2d")) == (2, None)  # an empty slot recorded on an Integra
   assert decode(b"") is None
+
+
+@pytest.mark.parametrize('sent,road,real', [
+  (-3.15, 0.0, -3.6), (-2.6, 0.63, -2.96), (-2.51, 1.19, -2.44),  # right-lane cars near, further out, and round a bend
+  (1.60, 3.62, 3.7), (0.2, 0.19, 0.2)])  # the followed car, far round a bend and straight ahead
+def test_sideways_positions_recorded_on_an_integra(sent, road, real):
+  assert real_side(sent, road) == pytest.approx(real, abs=0.45)
 
 
 def test_can_traffic_without_the_list_is_never_decoded():
@@ -417,6 +424,21 @@ def test_the_angle_button_and_dragging_exist_only_in_the_3d_view(tmp_path):
   rig.view.drag("down", 900, 500)
   rig.view.cancel_touch()
   assert not rig.view.drag("move", 950, 500)
+
+
+def test_other_cars_are_found_even_when_the_view_opens_before_the_car_is_known(tmp_path):
+  asked = []
+  rig = Rig(tmp_path, shown=True)
+  reads = []
+  source = SimpleNamespace(read=lambda now: reads.append(now) or [], close=lambda: asked.append("closed"))
+  rig.view._find_nearby = lambda ui: asked.append(ui.CP) or source
+  assert rig.frame() and not asked
+  rig.view.native.ui_state.CP = "integra"
+  for _ in range(20):
+    assert rig.frame()
+  assert asked == ["integra"] and len(reads) == 20
+  rig.view.toggle()
+  assert asked == ["integra", "closed"]
 
 
 def test_setting_off_hides_the_button_and_frees_everything(tmp_path):

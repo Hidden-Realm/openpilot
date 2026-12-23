@@ -1273,6 +1273,13 @@ class Car(VehicleKeepalive):
         companion = messaging.new_message('starpilotCarState', valid=bool(cs_send.valid), logMonoTime=car_state_ns)
       companion.starpilotCarState.sourceCarStateMonoTime = car_state_ns
       companion.starpilotCarState.gmRegenGear = True
+    if brand == 'honda' and CS.canValid and not CS.canTimeout:
+      from opendbc.car.honda.hondacan import hands_on_warning
+      if warning := hands_on_warning(self.CP, getattr(self.CI.CS, 'lkas_hud', None)):
+        if companion is None:
+          companion = messaging.new_message('starpilotCarState', valid=bool(cs_send.valid), logMonoTime=car_state_ns)
+        companion.starpilotCarState.sourceCarStateMonoTime = car_state_ns
+        companion.starpilotCarState.stockHandsOnWarning = warning
     if brand == 'tesla':
       info = getattr(self.CI.CC, 'steering_limit_info', None)
       if info:

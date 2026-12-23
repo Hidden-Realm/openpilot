@@ -84,7 +84,7 @@ class TestManualIntegraCaller(unittest.TestCase):
       return Car()
 
   def frames(self, ci, *, main, button=0, cruise=0, reverse=0, brake=0, kph=70., parkbrake=0, setting=0,
-             driver=0, eps=0):
+             driver=0, eps=0, hands=0):
     if not hasattr(self, 'packers') or self.packed_ci is not ci:
       ci.update([])
       self.packed_ci, self.packers = ci, {bus: CANPacker(p.dbc.name) for bus, p in ci.can_parsers.items()}
@@ -99,12 +99,13 @@ class TestManualIntegraCaller(unittest.TestCase):
       'ACC_HUD': {'CRUISE_SPEED': 45.0},
       'CRUISE': {'CRUISE_SPEED_PCM': 45.0},
     }
+    camera = {'LKAS_HUD': {'STEERING_REQUIRED': int(hands > 0), 'BEEP': int(hands > 1)}}
     out = []
     for bus, parser in ci.can_parsers.items():
       for address in sorted(parser.addresses):
         name = parser.dbc.addr_to_msg[address].name
         self.assertNotIn(name, ('ENGINE_DATA', 'GEARBOX_AUTO', 'GEARBOX_CVT'))
-        out.append(self.packers[bus].make_can_msg(name, parser.bus, wanted.get(name, {}) if bus == Bus.pt else {}))
+        out.append(self.packers[bus].make_can_msg(name, parser.bus, wanted.get(name, {}) if bus == Bus.pt else camera.get(name, {})))
     return out
 
   def drive(self, alpha=False, extra_fault=0, script=None, ticks=220, cluster=False):
@@ -206,12 +207,14 @@ class TestManualIntegraCaller(unittest.TestCase):
                 patch.object(controls.pm, 'send', side_effect=capture)):
             controls.publish(*controls.state_control())
           latest.update(control)
-          blocked, dash = 0, []
+          blocked, dash, hands_on = 0, [], None
           if 'sendcan' in published:
             for m in published['sendcan'].sendcan:
               ok = safety.safety_tx_hook(libsafety_py.make_CANPacket(m.address, m.src, m.dat))
               if m.address in (LANE_PATH, HUD_OBJECTS, LKAS_HUD_2):
                 dash.append((m.address, bytes(m.dat), ok))
+              if m.address == 0x33D and m.src == 0:
+                hands_on = (m.dat[1] & 1, m.dat[2] & 3)
               if m.address == 0xE4:
                 blocked += not ok
                 tx.update([(now, [(m.address, bytes(m.dat), m.src)])])
@@ -222,7 +225,10 @@ class TestManualIntegraCaller(unittest.TestCase):
             controls=bool(safety.get_controls_allowed()), torque=tx.vl['STEERING_CONTROL']['STEER_TORQUE'], blocked=blocked, dash=dash,
             wheel=str(published['slcCruiseEvent'].slcCruiseEvent.wheelAction.buttonKey) if 'slcCruiseEvent' in published else '',
             events=tuple(str(e.name) for e in new['onroadEvents'].onroadEvents) if 'onroadEvents' in new else None,
-            alert=new['selfdriveState'].selfdriveState.alertText1 if 'selfdriveState' in new else ''))
+            alert=new['selfdriveState'].selfdriveState.alertText1 if 'selfdriveState' in new else '', hands_on=hands_on,
+            alert_status=str(new['selfdriveState'].selfdriveState.alertStatus) if 'selfdriveState' in new else '',
+            alert_sound=str(new['selfdriveState'].selfdriveState.alertSound) if 'selfdriveState' in new else '',
+            alert_detail=new['selfdriveState'].selfdriveState.alertText2 if 'selfdriveState' in new else ''))
       finally:
         pandad.close()
     return rows
@@ -297,6 +303,31 @@ class TestManualIntegraCaller(unittest.TestCase):
         self.assertFalse(any('controlsMismatch' in (row.events or ()) for row in rows[20:]))
     rows = self.drive(script=lambda t: takeover(t) | {'main': int(40 <= t < 250)}, ticks=400)
     self.assertFalse(any(row.lat or row.permission for row in rows[260:]), 'cruise button must still turn lane keep off')
+
+  def test_factory_hands_on_warning_is_shown_and_cruise_loss_is_not_red(self):
+    # The recorded order: the camera asks for hands, beeps, then turns cruise off while the comma keeps steering.
+    def script(tick):
+      return {'main': int(tick >= 40), 'button': 3 if tick == 100 else 0, 'cruise': int(101 <= tick < 300),
+              'hands': 2 if 240 <= tick < 330 else 1 if 180 <= tick < 240 else 0}
+    rows = self.drive(script=script, ticks=760)
+    dash = {row.tick: row.hands_on for row in rows if row.hands_on is not None}
+    self.assertEqual({dash[t] for t in dash if 100 < t < 180}, {(0, 0)})
+    self.assertEqual({dash[t] for t in dash if 190 <= t < 240}, {(1, 0)})
+    self.assertEqual({dash[t] for t in dash if 250 <= t < 330}, {(1, 1)})
+    self.assertEqual({dash[t] for t in dash if t >= 350}, {(0, 0)})
+    for tick, sound in ((200, 'prompt'), (260, 'promptRepeat')):
+      self.assertEqual((rows[tick].alert, rows[tick].alert_sound), ('Hold the Wheel', sound), rows[tick])
+    self.assertFalse([row for row in rows if row.alert == 'Hold the Wheel' and (row.tick < 180 or row.tick > 302)])
+    off = rows[320]
+    self.assertEqual((off.alert, off.alert_status, off.alert_detail), ('Cruise Is Off', 'userPrompt', 'The car felt no hands. Still steering'))
+    self.assertTrue(all(row.lat and row.torque for row in rows[200:]))
+    self.assertFalse([row for row in rows if row.alert_status == 'critical'])
+    self.assertFalse(rows[-1].alert)
+
+  def test_cruise_loss_stays_red_when_steering_ends_too(self):
+    rows = self.drive(script=lambda t: {'main': int(40 <= t < 200), 'button': 3 if t == 100 else 0, 'cruise': int(101 <= t < 200)}, ticks=240)
+    self.assertFalse(rows[230].lat)
+    self.assertFalse([row for row in rows if 'Still steering' in row.alert_detail])
 
   def test_dash_drawing(self):
     for alpha in (False, True):

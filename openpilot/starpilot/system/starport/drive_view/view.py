@@ -45,7 +45,7 @@ class DriveView:
     self.at: tuple[float, float] | None = None
     self.angle_at: tuple[float, float] | None = None
     self.notice: tuple[str, int] | None = None
-    self._renderer = self._world = self._spot = self._nearby = None
+    self._renderer = self._world = self._spot = self._nearby = self._asked = None
     self._texture = 0
     self._failed = False
     self._last: float | None = None
@@ -89,7 +89,7 @@ class DriveView:
   def unload(self) -> None:
     renderer, self._renderer, self._world = self._renderer, None, None
     spot, self._spot = self._spot, None
-    nearby, self._nearby = self._nearby, None
+    nearby, self._nearby, self._asked = self._nearby, None, None
     self._texture, self._last, self._slow_since = 0, None, None
     for resource in (renderer, spot, nearby):
       if resource is not None:
@@ -126,9 +126,10 @@ class DriveView:
       if self._renderer is None:
         self._renderer, self._world = self._load(*self.render_size)
         self._world.orbit = self.orbit
-        self._nearby = self._find_nearby(ui)
         self._started_at, self._last = now, None
         self._work = self._interval = 0.0
+      if self._nearby is None and (cp := getattr(ui, "CP", None)) is not None and cp is not self._asked:
+        self._nearby, self._asked = self._find_nearby(ui), cp  # the car is often not known yet when the view opens
       scene = self._observe(ui, state, now)
       self._texture = self._renderer.draw(scene)
     except Exception as error:

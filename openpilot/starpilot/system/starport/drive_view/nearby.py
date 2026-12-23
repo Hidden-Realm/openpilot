@@ -16,9 +16,11 @@ NEEDLE = ADDRESS.to_bytes(4, "little")  # as it is stored in a serialized CAN me
 SLOTS = 10
 EMPTY_DISTANCE = 195.0  # m, at or above this the slot is empty
 STALE_SECONDS = 1.0
-# The cluster draws sideways distances about three times too large, so the camera sends them scaled
-# down by this much (opendbc's hud_objects.LAT_SCALE, measured on a Civic).
-SIDEWAYS = 0.35
+# The cluster draws a gentler curve than the real road, so the camera shrinks the road's own sideways
+# drift much more than a vehicle's offset from the driver's lane. Measured on a 2023 Integra against the
+# model: the followed car and right-lane cars 0-130 m ahead land within 0.7 m, 95% of the time.
+OFFSET_SCALE = 0.83
+ROAD_SCALE = 0.43
 TRUCK = -7
 STRAIGHT = -128
 DEGREES_PER_STEP = 5.0
@@ -28,10 +30,15 @@ DEGREES_PER_STEP = 5.0
 class Vehicle:
   id: int
   distance: float  # m ahead
-  side: float  # m to the left
+  side: float  # to the left as the camera sends it; see real_side
   heading: float | None  # radians to the left, or None when the camera gives none
   truck: bool
   lead: bool
+
+
+def real_side(sent: float, road: float) -> float:
+  """Meters to the left, where ``road`` is how far left the driver's lane is at that distance."""
+  return road + (sent - ROAD_SCALE * road) / OFFSET_SCALE
 
 
 def signed(value: int, bits: int) -> int:
@@ -49,7 +56,7 @@ def decode(data: bytes) -> tuple[int, Vehicle | None] | None:
   distance = (data[4] << 2 | data[5] >> 6) * 0.209 - 16.9
   if number == 0 or distance >= EMPTY_DISTANCE:
     return slot, None
-  side = signed((data[5] & 0x0F) << 8 | data[6], 12) * 0.1 / SIDEWAYS
+  side = signed((data[5] & 0x0F) << 8 | data[6], 12) * 0.1
   turn = signed(data[3], 8)
   return slot, Vehicle(number, distance, side, None if turn == STRAIGHT else math.radians(-turn * DEGREES_PER_STEP),
                        signed(data[2] >> 4, 4) == TRUCK, bool(data[2] & 0x02))

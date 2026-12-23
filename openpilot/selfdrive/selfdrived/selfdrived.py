@@ -24,6 +24,7 @@ from openpilot.common.params import Params
 from openpilot.common.realtime import config_realtime_process, Priority, Ratekeeper, DT_CTRL
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.gps import get_gps_location_service
+from openpilot.starpilot.car.honda.hands_on import ALERT_TYPE as HANDS_ON_ALERT, hands_on_alert
 from openpilot.starpilot.car.honda.steer_limit import IntegraSteerLimit
 from openpilot.starpilot.gps.source import observation as gps_observation
 
@@ -1325,6 +1326,11 @@ class SelfdriveD:
     alerts = self.events.create_alerts(self.state_machine.current_alert_types, [self.CP, CS, self.sm, self.is_metric,
                                                                                 soft_disable_time, pers])
     self._append_aol_steer_limit_alert(CS, alerts)
+    hands_on = hands_on_alert(self.CP, CS, self.sm, getattr(self, 'aol_car_state_log_ns', 0))
+    if hands_on is not None:
+      alerts.append(hands_on)
+    else:
+      self.AM.alerts.pop(HANDS_ON_ALERT, None)
     if (getattr(self, 'aol_lag_takeover_alert', False) or getattr(self, 'aol_native_takeover_alert', False)) and \
        not self.events.contains(ET.IMMEDIATE_DISABLE):
       lag = Events(self.events.event_rules)
