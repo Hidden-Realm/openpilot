@@ -191,9 +191,9 @@ class CarInterface(CarInterfaceBase):
       CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning)
 
     elif candidate == CAR.ACURA_INTEGRA:
-      # gains scaled by 4096/5120 so small corrections send the same counts as before
-      ret.lateralTuning.pid.kf = 0.000048
-      ret.lateralTuning.pid.kpV, ret.lateralTuning.pid.kiV = [[0.64], [0.192]]
+      # The flat PID gain hunts on this EPS, worst at low speed. Same controller and response as mvl-boston's Integra.
+      ret.steerActuatorDelay = 0.15
+      CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning)
 
     elif candidate == CAR.ACURA_ADX:
       ret.steerActuatorDelay = 0.15

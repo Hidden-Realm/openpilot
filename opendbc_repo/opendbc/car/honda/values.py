@@ -83,7 +83,7 @@ class CarControllerParams:
       # TODO: determine if there is a dead zone at the top end (except HONDA_FREED, HONDA_HRV, HONDA_HRV_3G)
       self.STEER_MAX = 4096
     elif CP.carFingerprint == CAR.ACURA_INTEGRA:
-      # highest value run on an Integra (mvl-boston); EPS response is small above ~3000
+      # mvl-boston runs 3840; EPS response is small above ~3000
       self.STEER_MAX = 5120
     elif CP.carFingerprint == CAR.ACURA_ADX:
       self.STEER_MAX = 5000

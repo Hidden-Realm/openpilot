@@ -227,7 +227,8 @@ def default_selection(CP) -> ControllerSelection:
   if _stock_torque_default(CP) and torque_choice_cp(CP) is not None:
     return ControllerSelection(ControllerMode.STANDARD, 'generic', 'default', force_torque=True)
   policy = policy_for(CP)
-  use_starpilot = policy is not None and CP.brand != 'ford'
+  # The Integra tune was fitted with the standard torque controller.
+  use_starpilot = policy is not None and CP.brand != 'ford' and CP.carFingerprint != 'ACURA_INTEGRA'
   mode = ControllerMode.STARPILOT if use_starpilot else ControllerMode.STANDARD
   return ControllerSelection(mode, policy, 'default')
 
