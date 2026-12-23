@@ -34,6 +34,7 @@ from openpilot.starpilot.galaxy.drive_history import DriveHistory, DriveHistoryU
 from openpilot.starpilot.galaxy.drive_stats import DriveStatsOwner
 from openpilot.starpilot.galaxy.recording_media import RecordingMedia, RecordingMediaUnavailable
 from openpilot.starpilot.galaxy.recording_http import camera_video, send_recording
+from openpilot.starpilot.galaxy import saved_clips
 from openpilot.starpilot.galaxy.replay_http import ReplayHTTP, ReplayHTTPError
 from openpilot.starpilot.galaxy.route_inventory import CatalogError
 from openpilot.starpilot.galaxy.segment_summary import SegmentSummary, SegmentSummaryChanged, SegmentSummaryUnavailable
@@ -96,7 +97,7 @@ def forget_app_keys(address):
 
 # Video and files never cross the Galaxy tunnel; remote replay video uses replay_channel.py.
 LOCAL_ONLY_ROUTES = ('/api/replay/media', '/api/replay/export-', '/api/recordings/route/', '/api/recordings/media/',
-                     '/api/recordings/files/', '/api/recordings/logs/', '/api/recordings/action', '/api/recordings/delete-videos')
+                     '/api/recordings/files/', '/api/recordings/logs/', '/api/recordings/action', '/api/recordings/delete-videos', '/api/clips/media/')
 
 
 def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashes=None, software=None, maps=None, models=None, settings=None,
@@ -865,6 +866,19 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
           self.json(400, {'error': 'Unexpected media query'})
         else:
           self.camera_video(path.removeprefix('/api/recordings/route/'), combined=True)
+        return
+      if path == '/api/clips':
+        if self.require_session():
+          self.json(200, saved_clips.listing())
+        return
+      if path.startswith('/api/clips/media/'):
+        if self.require_session():
+          try:
+            lease = saved_clips.open_clip(unquote(path.removeprefix('/api/clips/media/')))
+          except (OSError, ValueError):
+            self.json(404, {'error': 'Clip unavailable'})
+          else:
+            self.send_recording(lease)
         return
       if path.startswith('/api/recordings/media/'):
         if urlsplit(self.path).query:

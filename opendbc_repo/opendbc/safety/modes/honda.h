@@ -565,6 +565,16 @@ static safety_config honda_bosch_init(uint16_t requested_param) {
   };
 
 #ifdef ALLOW_DEBUG
+  // Bosch radarless with stock ACC, drawing the lanes and vehicles on the dash
+  static const CanMsg HONDA_RADARLESS_CLUSTER_TX_MSGS[] = {
+    {0xE4, 0, 5, .check_relay = true},
+    {0x296, 2, 4, .check_relay = false},
+    {0x33D, 0, 8, .check_relay = true},
+    {0x6CD5554, 0, 8, .check_relay = true},
+    {0x6CD5557, 0, 8, .check_relay = true},
+    {0xF31AA54, 0, 8, .check_relay = true},
+  };
+
   static const CanMsg HONDA_RADARLESS_LONG_CLUSTER_TX_MSGS[] = {
     {0xE4, 0, 5, .check_relay = true},
     {0x33D, 0, 8, .check_relay = true},
@@ -674,6 +684,11 @@ static safety_config honda_bosch_init(uint16_t requested_param) {
 #endif
     } else {
       SET_TX_MSGS(HONDA_RADARLESS_TX_MSGS, ret);
+#ifdef ALLOW_DEBUG
+      if (honda_integra_manual && (param == (8192U | 8U))) {
+        SET_TX_MSGS(HONDA_RADARLESS_CLUSTER_TX_MSGS, ret);
+      }
+#endif
     }
   } else if (honda_bosch_canfd) {
     if (honda_mvl_stock) {

@@ -11,10 +11,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
+
 from opendbc.can.packer import CANPacker
 from opendbc.can.parser import CANParser
 from opendbc.car import Bus, car_helpers, gen_empty_fingerprint, structs
-from opendbc.car.honda.values import CAR
+from opendbc.car.honda.hud_objects import create_hud_object
+from opendbc.car.honda.lane_path import MUX_CYCLE
+from opendbc.car.honda.values import CAR, DBC
 from opendbc.safety.tests.libsafety import libsafety_py
 from openpilot.cereal import messaging
 from openpilot.common.params import Params
@@ -28,6 +32,29 @@ from openpilot.starpilot.aol.tests.honda_selfdrive_step import selfdrive_step
 from openpilot.starpilot.lateral.tests.test_lane_runtime import feed
 
 DIAGNOSTIC = 1 << 3
+LANE_PATH, HUD_OBJECTS, LKAS_HUD_2 = 0x6CD5554, 0x6CD5557, 0xF31AA54
+
+
+def camera_objects(packer, tick):
+  """The factory camera's vehicle list: one car beside us in slot 3, everything else empty."""
+  if tick % 2:
+    return []
+  mux = MUX_CYCLE[(tick // 2) % len(MUX_CYCLE)]
+  beside = {'d_rel': 12., 'y_rel': 3.4, 'object_id': 9, 'is_lead_car': 0, 'car_type': 7, 'rotation': 0}
+  return [create_hud_object(packer, 2, mux, beside if (mux - 1) % 16 == 3 else None)]
+
+
+def road(now):
+  event = messaging.new_message('modelV2', valid=True, logMonoTime=now)
+  model = event.modelV2
+  model.init('laneLines', 4)
+  for line, y in zip(model.laneLines, (-5.2, -1.7, 1.7, 5.2), strict=True):
+    line.x, line.y = [float(x) for x in np.linspace(0., 190., 33)], [y] * 33
+  model.laneLineProbs = [.9] * 4
+  model.init('leadsV3', 1)
+  lead = model.leadsV3[0]
+  lead.prob, lead.x, lead.y, lead.v = .9, [40.], [0.], [20.]
+  return event.as_reader()
 
 
 class TestManualIntegraCaller(unittest.TestCase):
@@ -36,13 +63,16 @@ class TestManualIntegraCaller(unittest.TestCase):
     super().setUpClass()
     cls.enterClassContext(honda_native_pair())
 
-  def make_car(self, alpha):
+  def make_car(self, alpha, cluster=False):
     saved = Params()
     for name, value in (('OpenpilotEnabledToggle', True), ('AlphaLongitudinalEnabled', alpha), ('AlwaysOnLateral', True),
-                        ('SafeMode', False), ('IsOffroad', False), ('ControlsReady', False), ('IsReleaseBranch', False)):
+                        ('SafeMode', False), ('IsOffroad', False), ('ControlsReady', False), ('IsReleaseBranch', False),
+                        ('HondaCivicCluster', cluster)):
       saved.put_bool(name, value, block=True)
     for name, value in (('LKASButtonControl', 0), ('MainCruiseButtonControl', 0), ('PauseAOLOnBrake', 0.0)):
       saved.put(name, value, block=True)
+    fingerprint = gen_empty_fingerprint()
+    fingerprint[2].update(dict.fromkeys((LANE_PATH, HUD_OBJECTS, LKAS_HUD_2), 8))
     with ExitStack() as io:
       io.enter_context(patch('openpilot.selfdrive.car.card.messaging.recv_one_retry', return_value=SimpleNamespace(can=[1])))
       io.enter_context(patch('openpilot.selfdrive.car.card.can_comm_callbacks', return_value=(lambda *a, **kw: [], lambda *a, **kw: None)))
@@ -50,7 +80,7 @@ class TestManualIntegraCaller(unittest.TestCase):
       io.enter_context(patch.object(car_helpers, 'get_vin', return_value=(-1, -1, '0' * 17)))
       io.enter_context(patch.object(car_helpers, 'get_present_ecus', return_value=set()))
       io.enter_context(patch.object(car_helpers, 'get_fw_versions_ordered', return_value=[]))
-      io.enter_context(patch.object(car_helpers, 'can_fingerprint', return_value=(None, gen_empty_fingerprint())))
+      io.enter_context(patch.object(car_helpers, 'can_fingerprint', return_value=(None, fingerprint)))
       return Car()
 
   def frames(self, ci, *, main, button=0, cruise=0, reverse=0, brake=0, kph=70., parkbrake=0, setting=0,
@@ -77,15 +107,17 @@ class TestManualIntegraCaller(unittest.TestCase):
         out.append(self.packers[bus].make_can_msg(name, parser.bus, wanted.get(name, {}) if bus == Bus.pt else {}))
     return out
 
-  def drive(self, alpha=False, extra_fault=0, script=None, ticks=220):
+  def drive(self, alpha=False, extra_fault=0, script=None, ticks=220, cluster=False):
     safety = libsafety_py.libsafety
     rows = []
     with (OpenpilotPrefix(), patch('opendbc.car.honda.interface.disable_ecu', return_value=True),
           patch.dict(os.environ, {'SIMULATION': '1', 'AOL_REPLAY_RUNTIME': '0', 'FINGERPRINT': 'ACURA_INTEGRA',
                                   'SKIP_FW_QUERY': '', 'DISABLE_FW_CACHE': '1'})):
-      card = self.make_car(alpha)
+      card = self.make_car(alpha, cluster)
+      camera = CANPacker(DBC[CAR.ACURA_INTEGRA][Bus.pt])
       cp, ci = card.CP, card.CI
-      word = 16394 if alpha else 16392
+      word = (16394 if alpha else 16392) | (8192 if cluster else 0)
+      self.assertEqual(card.civic_cluster is not None, cluster)
       self.assertEqual((cp.carFingerprint, cp.fingerprintSource, cp.transmissionType),
                        (CAR.ACURA_INTEGRA, structs.CarParams.FingerprintSource.fixed, structs.CarParams.TransmissionType.manual))
       self.assertEqual((cp.safetyConfigs[0].safetyParam, cp.alternativeExperience, cp.openpilotLongitudinalControl), (word, 32, alpha))
@@ -107,6 +139,9 @@ class TestManualIntegraCaller(unittest.TestCase):
           can = self.frames(ci, **(script(tick) if script is not None else {
             'main': int(tick >= 40), 'button': 3 if tick == 100 else 2 if tick == 140 else 0,
             'cruise': int(cruise and not alpha), 'reverse': int(180 <= tick < 200)}))
+          can += camera_objects(camera, tick)
+          if cluster:
+            card.civic_cluster.sample = road(now)
           for address, data, bus in can:
             safety.safety_rx_hook(libsafety_py.make_CANPacket(address, bus, data))
           safety.safety_tick()
@@ -171,10 +206,12 @@ class TestManualIntegraCaller(unittest.TestCase):
                 patch.object(controls.pm, 'send', side_effect=capture)):
             controls.publish(*controls.state_control())
           latest.update(control)
-          blocked = 0
+          blocked, dash = 0, []
           if 'sendcan' in published:
             for m in published['sendcan'].sendcan:
               ok = safety.safety_tx_hook(libsafety_py.make_CANPacket(m.address, m.src, m.dat))
+              if m.address in (LANE_PATH, HUD_OBJECTS, LKAS_HUD_2):
+                dash.append((m.address, bytes(m.dat), ok))
               if m.address == 0xE4:
                 blocked += not ok
                 tx.update([(now, [(m.address, bytes(m.dat), m.src)])])
@@ -182,7 +219,8 @@ class TestManualIntegraCaller(unittest.TestCase):
           rows.append(SimpleNamespace(
             tick=tick, can=cs.canValid, main=cs.cruiseState.available, cruise=cs.cruiseState.enabled, enabled=sd.enabled,
             lat=cc.latActive, long=cc.longActive, permission=int(safety.aol_get_permission_mask()),
-            controls=bool(safety.get_controls_allowed()), torque=tx.vl['STEERING_CONTROL']['STEER_TORQUE'], blocked=blocked,
+            controls=bool(safety.get_controls_allowed()), torque=tx.vl['STEERING_CONTROL']['STEER_TORQUE'], blocked=blocked, dash=dash,
+            wheel=str(published['slcCruiseEvent'].slcCruiseEvent.wheelAction.buttonKey) if 'slcCruiseEvent' in published else '',
             events=tuple(str(e.name) for e in new['onroadEvents'].onroadEvents) if 'onroadEvents' in new else None,
             alert=new['selfdriveState'].selfdriveState.alertText1 if 'selfdriveState' in new else ''))
       finally:
@@ -259,6 +297,47 @@ class TestManualIntegraCaller(unittest.TestCase):
         self.assertFalse(any('controlsMismatch' in (row.events or ()) for row in rows[20:]))
     rows = self.drive(script=lambda t: takeover(t) | {'main': int(40 <= t < 250)}, ticks=400)
     self.assertFalse(any(row.lat or row.permission for row in rows[260:]), 'cruise button must still turn lane keep off')
+
+  def test_dash_drawing(self):
+    for alpha in (False, True):
+      with self.subTest(alpha=alpha):
+        rows = self.drive(alpha=alpha, cluster=True, script=lambda t, a=alpha: {
+          'main': int(t >= 40), 'button': 3 if t == 100 else 0, 'cruise': int(t >= 101 and not a)}, ticks=420)
+        self.assertTrue(rows[90].lat and rows[90].torque and not rows[90].enabled, rows[90])
+        self.assertTrue(rows[-1].lat and rows[-1].enabled and rows[-1].controls, rows[-1])
+        self.assertFalse(any(row.blocked for row in rows[20:]))
+        self.assertFalse(any('controlsMismatch' in (row.events or ()) for row in rows[20:]))
+        sent = [frame for row in rows[60:] for frame in row.dash]
+        self.assertTrue(all(ok for _, _, ok in sent))
+        self.assertEqual([sum(a == address for a, _, _ in sent) for address in (LANE_PATH, HUD_OBJECTS, LKAS_HUD_2)], [180, 180, 18])
+        shown = CANParser(DBC[CAR.ACURA_INTEGRA][Bus.pt], [('LANE_PATH', 0), ('HUD_OBJECTS', 0), ('LKAS_HUD_2', 0)], 0)
+        cars, lanes = set(), set()
+        for i, (address, data, _) in enumerate(sent[len(sent) // 2:]):
+          shown.update([(i + 1, [(address, data, 0)])])
+          if address == HUD_OBJECTS and shown.vl['HUD_OBJECTS']['OBJECT_ID']:
+            car = shown.vl['HUD_OBJECTS']
+            cars.add(((int(car['MUX']) - 1) % 16, int(car['IS_LEAD_CAR']), round(car['LONG_DIST'])))
+          elif address == LKAS_HUD_2:
+            lanes.add((int(shown.vl['LKAS_HUD_2']['LEFT_LANE']), int(shown.vl['LKAS_HUD_2']['RIGHT_LANE'])))
+        self.assertEqual(lanes, {(3, 3)})
+        self.assertIn((3, 0, 12), cars)  # the camera's car beside us
+        self.assertNotEqual(shown.vl['LANE_PATH']['PATH_OFFSET_1'], 2047)
+        if not alpha:  # the test's planner has no lead for openpilot longitudinal
+          self.assertIn((0, 1, 40), cars)  # the model's car ahead
+
+  def test_dash_setting_off_sends_nothing(self):
+    rows = self.drive(ticks=120)
+    self.assertFalse(any(row.dash for row in rows))
+
+  def test_holding_lkas_saves_one_clip(self):
+    def holds(start, end):
+      rows = self.drive(script=lambda t: {'main': int(t >= 40), 'setting': int(start <= t < end)}, ticks=460)
+      self.assertTrue(all(row.lat and row.permission & 1 for row in rows[90:]))
+      return [row.tick for row in rows if row.wheel == 'LKASButtonControl']
+    self.assertEqual(holds(150, 190), [])
+    ticks = holds(150, 400)
+    self.assertEqual(len(ticks), 1)
+    self.assertTrue(248 <= ticks[0] <= 254, ticks)
 
   def test_stock_lkas_button_does_not_change_lane_keep(self):
     rows = self.drive(script=lambda t: {'main': int(t >= 40), 'setting': int(150 <= t < 170)}, ticks=260)

@@ -81,7 +81,7 @@ from openpilot.starpilot.ui.onroad_favorites import OnroadFavorites
 from openpilot.starpilot.ui.onroad_dm import DriverMonitorLayer
 from openpilot.starpilot.favorites.owner import FavoritesOwner
 from openpilot.starpilot.controllers.cruise_action import CruiseActionPublisher, ui_authority as cruise_action_authority
-from openpilot.starpilot.controllers.wheel_actions import SCREEN_OFF_ACTION, WheelConsumer
+from openpilot.starpilot.controllers.wheel_actions import SCREEN_OFF_ACTION, WheelConsumer, capture as wheel_mapping, lkas_hold_clips
 from openpilot.starpilot.ui.wheel_input import onroad_action_context
 from openpilot.starpilot.system.starport.projection_bookmark import BookmarkReceiver
 from openpilot.starpilot.system.starport.projection_slc_action import SlcActionReceiver
@@ -578,6 +578,13 @@ class StarShellSession(TeslaSpeedActions, ModelSettingsRuntime):
       if not isinstance(request, OnroadRequest) and self.slc_actions is not None:
         self.slc_actions.dispatch(request)
 
+  def _save_wheel_clip(self):
+    from openpilot.common.hardware.hw import Paths
+    from openpilot.starpilot.drive_clips import clip_folder, note_press
+    route = str(ui_state.params.get("CurrentRoute") or "").rpartition("|")[2]
+    if not note_press(Paths.log_root(), clip_folder(Paths.log_root()), route):
+      cloudlog.error("Unable to save the wheel clip")
+
   def _poll_wheel(self, now_ns):
     if getattr(ui_state, "replay_clock", None) is not None:
       return
@@ -618,6 +625,8 @@ class StarShellSession(TeslaSpeedActions, ModelSettingsRuntime):
           action = self._native_favorite_actions().get(key)
           if action is not None and action.available and action.invoke is not None:
             action.invoke()
+            if command.key == "LKASButtonControl" and lkas_hold_clips(ui_state.CP, wheel_mapping(ui_state.params)):
+              self._save_wheel_clip()
         elif command.action == 10 and self.slc_actions is not None:
           from openpilot.starpilot.ui.onroad_state import SlcActionKind
           state = self._live_slc_message(now_ns)

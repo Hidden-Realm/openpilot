@@ -13,7 +13,8 @@ inline bool honda_stock_aol_param(uint16_t param) {
   return (param == 0U) || (param == 1U) || (param == 8U) || (param == 9U) || (param == 10U) || (param == 8202U) || (param == 8203U) || (param == 11U) || (param == 16U) || (param == 17U) || (param == 80U) || (param == 81U) || (param == 512U) || (param == 513U) ||
          (param == 1058U) || (param == 1059U) || (param == 1570U) || (param == 1571U) || (param == 2082U) || (param == 2083U) || (param == 2211U) ||
          (param == 4096U) || (param == 4097U) || (param == 6178U) || (param == 6179U) ||
-         (param == 16392U) || (param == 16394U);  // manual Integra: RADARLESS | INTEGRA_MANUAL, with and without BOSCH_LONG
+         (param == 16392U) || (param == 16394U) ||  // manual Integra: RADARLESS | INTEGRA_MANUAL, with and without BOSCH_LONG
+         (param == 24584U) || (param == 24586U);  // and the same two drawing on the dash
 }
 
 inline bool honda_nidec_aol_param(uint16_t param) {

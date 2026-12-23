@@ -25,6 +25,7 @@ KEYS = ("LKASButtonControl", "MainCruiseButtonControl", "DistanceButtonControl",
         "LongStarButtonControl", "VeryLongStarButtonControl", "LeftPaddleButtonControl")
 PADDLE_KEY = "LeftPaddleButtonControl"
 LIFETIME_NS = 250_000_000
+LKAS_HOLD_NS = 1_000_000_000
 SESSION = re.compile(r"[0-9a-f]{32}\Z")
 DELIVERED_ACTIONS = frozenset((1, 2, 6, 7, 8, 10, 11, 12, 13, 14, SCREEN_OFF_ACTION))
 DEFAULTS = {"DistanceButtonControl": 1, "VeryLongDistanceButtonControl": 6}
@@ -126,6 +127,12 @@ def cp_fingerprint(cp):
   return _cp_fingerprint(reader.as_builder().to_bytes())
 
 
+def lkas_hold_clips(cp, mapping):
+  """Holding an unassigned LKAS button saves a clip. Only the manual Integra so far; its short press stays unassigned."""
+  from opendbc.car.honda.cluster_profile import integra_manual
+  return bool(mapping is not None and mapping.get(KEYS[0]) == 0 and integra_manual(cp))
+
+
 def capture(params):
   result = {}
   for key in KEYS:
@@ -169,6 +176,7 @@ class WheelPublisher:
     self.checked_ns = 0
     self.media_sample_state = None
     self.suppress_distance_release = False
+    self.lkas_pressed_ns = 0
     initial = capture(params) if params is not None else None
     self.axis_keys = {key for key, action in (initial or {}).items() if action in (3, 4, 9)}
     self.initial_axis_read = initial is not None
@@ -218,6 +226,7 @@ class WheelPublisher:
       self.main_tracker = ButtonTracker()
       self.mapping = None
       self.paddle_held = self.paddle_armed = False
+      self.lkas_pressed_ns = 0
       return ()
     if not self.initial_axis_read:
       self.axis_keys = {key for key, action in mapping.items() if action in (3, 4, 9)}
@@ -273,6 +282,13 @@ class WheelPublisher:
                 (key != KEYS[1] or mapping[key] == 10) and
                 (mapping[key] != 10 or factory_button_adopt_allowed(cp, key))]
     commands.extend(paddle_commands)
+    for event in buttons:
+      if event.type == structs.CarState.ButtonEvent.Type.lkas:
+        self.lkas_pressed_ns = now_ns if event.pressed else 0
+    if self.lkas_pressed_ns and now_ns - self.lkas_pressed_ns >= LKAS_HOLD_NS:
+      self.lkas_pressed_ns = 0  # once per hold
+      if lkas_hold_clips(cp, mapping):
+        commands.append((KEYS[0], 8))
     if commands and not audit:
       current = capture(params)
       self.checked_ns = now_ns
@@ -355,7 +371,8 @@ class WheelConsumer:
         return None
       else:
         mapping = capture(params)
-        if mapping is None or mapping[key] != action:
+        if mapping is None or mapping[key] != action and not (
+            key == KEYS[0] and action == 8 and lkas_hold_clips(cp, mapping)):
           return None
       if session != self.session and self.session is not None and len(self.retired) >= 8:
         return None

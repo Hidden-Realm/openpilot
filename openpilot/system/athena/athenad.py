@@ -57,6 +57,7 @@ from openpilot.system.athena.rpc import (boolean, dict_of, dispatcher, dumps_cal
 
 
 from openpilot.starpilot.connect.provider import ROUTE_MARKER, active_provider, owns_recording, cloudlog_root, mark_recording
+from openpilot.starpilot.drive_clips import BITRATE_MBPS, CAMERA, take_pending
 
 CLOUD_PROVIDER = active_provider()
 ATHENA_HOST = os.getenv('ATHENA_HOST', CLOUD_PROVIDER.athena) if CLOUD_PROVIDER.name == 'comma' else CLOUD_PROVIDER.athena
@@ -530,6 +531,9 @@ class VideoClips:
       while process.poll() is None:
         if self._request(clip.filename) != clip:  # deleted or replaced
           process.kill()  # encoderd ignores SIGTERM
+        elif self._driving():
+          process.kill()
+          raise ClipPaused  # the request stays queued until the drive ends
         time.sleep(0.5)
       if process.returncode != 0:
         raise RuntimeError(f"clip encoder exited with code {process.returncode}")
@@ -541,6 +545,21 @@ class VideoClips:
         process.kill()
         process.wait()
 
+  @staticmethod
+  def _driving() -> bool:
+    return not PC and not Params().get_bool("IsOffroad")
+
+  def _queue_wheel_clips(self) -> None:
+    try:
+      for note, start, end, filename in take_pending(Paths.log_root(), self.clip_path):
+        request = self.Clip(note.route, CAMERA, start, end, BITRATE_MBPS, 1, filename, note.pressed_at)
+        with self._locked():
+          with open(self._request_path(f".{filename}"), "w") as f:
+            json.dump(asdict(request), f)
+          os.replace(self._request_path(f".{filename}"), self._request_path(filename))
+    except Exception:
+      cloudlog.exception("athena.wheel_clip.failed")
+
   def worker(self) -> None:
     die_with_parent()
     with suppress(FileNotFoundError), os.scandir(self.clip_path) as entries:
@@ -548,6 +567,10 @@ class VideoClips:
         if entry.name.startswith(".") and not entry.name.startswith(".cloud-") and entry.name != ROUTE_MARKER and entry.is_file():
           os.unlink(entry.path)  # left over from a killed encode, including encoderd's lock that blocks the deleter
     while True:
+      if self._driving():
+        time.sleep(1)
+        continue
+      self._queue_wheel_clips()
       if not (queued := self._requests()):
         time.sleep(1)
         continue
@@ -566,6 +589,8 @@ class VideoClips:
           if self._request(clip.filename) == clip:
             os.replace(temporary_path, output_path)
             os.unlink(self._request_path(clip.filename))
+      except ClipPaused:
+        pass
       except Exception:
         with self._locked():
           if self._request(clip.filename) == clip:
@@ -689,6 +714,10 @@ class VideoClips:
       f.seek(offset)
       data = f.read(CLIP_CHUNK_SIZE)
     return {"data": base64.b64encode(data).decode(), "offset": offset, "size": size}
+
+
+class ClipPaused(Exception):
+  pass
 
 
 video_clips = VideoClips()

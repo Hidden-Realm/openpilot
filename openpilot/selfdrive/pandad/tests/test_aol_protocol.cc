@@ -639,12 +639,12 @@ int main() {
     marked_alt_honda.capability_flags = 0U;
     assert(!aol_capable(marked_alt_honda, 20U, VEHICLE_REGISTRY));
   }
-  // Manual Integra words: RADARLESS | INTEGRA_MANUAL, stock ACC and openpilot longitudinal. Neighbors stay out.
-  for (uint16_t word = 16384U; word < 16640U; ++word) {
+  // Manual Integra words: RADARLESS | INTEGRA_MANUAL, stock ACC and openpilot longitudinal, plus the dash flag 8192. Neighbors stay out.
+  for (uint16_t word = 16384U; word < 24832U; ++word) {
     auto manual_integra = status();
     manual_integra.safety_mode = 20U;
     manual_integra.safety_param = word;
-    const bool accepted = word == 16392U || word == 16394U;
+    const bool accepted = word == 16392U || word == 16394U || word == 24584U || word == 24586U;
     assert(aol_capable(manual_integra, 20U, VEHICLE_REGISTRY) == accepted);
     assert(aol_runtime_enabled(false, manual_integra, VEHICLE_REGISTRY) == accepted);
   }

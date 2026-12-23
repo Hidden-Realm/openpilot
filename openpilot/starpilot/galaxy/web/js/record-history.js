@@ -7,6 +7,7 @@ import { RecordingActions } from "./recording-actions.js"
 import { GalaxySelect } from "./galaxy-select.js"
 import { relayUsageLabel } from "./live-camera.js"
 import { RouteWorkspace } from "./route-workspace.js"
+import { SavedClips } from "./saved-clips.js"
 import { ReplayExportClient } from "./replay-export.js"
 import { replayableSegment } from "./replay.js"
 import { markRaw, shallowReactive } from "../vendor/vue/vue.esm-browser.js"
@@ -24,7 +25,7 @@ export class LocalHistoryFeed extends SnapshotFeed {
 
 export const LocalRecordingsPage = {
   name: "LocalRecordingsPage",
-  components: { WikiHelp, GxState, GxNotice, BluetoothNotice, RecordingActions, GalaxySelect, RouteWorkspace },
+  components: { WikiHelp, GxState, GxNotice, BluetoothNotice, RecordingActions, GalaxySelect, RouteWorkspace, SavedClips },
   props: { mode: { type: String, required: true }, unauthorized: { type: Function, required: true },
     routePath: { type: String, default: "/recordings" }, go: { type: Function, default: () => {} }, remote: { type: Boolean, default: false } },
   data: () => ({ bluetooth: bluetoothConnection(), sortOrder: "newest", query: "", preservedOnly: false, status: "idle", data: null, error: "", entryMode: "footage", exports: null, relay: null }),
@@ -108,6 +109,7 @@ export const LocalRecordingsPage = {
           <button class="gx-btn gx-btn--tonal" @click="openRoute({routeId: exports.job.routeId}, 'replay')">Open route</button>
           </template>
         </GxNotice>
+        <SavedClips :unauthorized="unauthorized" :remote="remote" />
         <section class="gx-card gx-recordings__library">
           <div class="gx-recordings__filters">
             <input class="gx-field" type="search" aria-label="Search routes" placeholder="Search drives, dates or IDs…" v-model="query" />

@@ -1,8 +1,9 @@
 from opendbc.car import structs
-from opendbc.car.honda.values import CAR, HondaFlags
+from opendbc.car.honda.values import CAR, HondaFlags, HondaSafetyFlags
 
 CLUSTER_KEY = 'HondaCivicCluster'
-CLUSTER_WORD = 8192 | 10
+CLUSTER_FLAG = 8192
+CLUSTER_WORD = CLUSTER_FLAG | 10
 ALT_BRAKE_CLUSTER_WORD = 8192 | 11
 CLUSTER_ADDRESSES = (0x6CD5554, 0x6CD5557, 0xF31AA54)
 
@@ -20,7 +21,14 @@ _INTEGRA_CAMERAS = (b'8S102-3S5-AA10\x00\x00', b'8S102-3S5-A020\x00\x00')
 _AUTOMATIC = (structs.CarParams.TransmissionType.automatic, structs.CarParams.TransmissionType.cvt)
 
 
+def integra_manual(cp):
+  return cp.carFingerprint == CAR.ACURA_INTEGRA and cp.transmissionType == structs.CarParams.TransmissionType.manual
+
+
 def cluster_word(cp):
+  if integra_manual(cp):
+    return (CLUSTER_FLAG | int(HondaSafetyFlags.RADARLESS | HondaSafetyFlags.INTEGRA_MANUAL) |
+            (int(HondaSafetyFlags.BOSCH_LONG) if cp.openpilotLongitudinalControl else 0))
   return ALT_BRAKE_CLUSTER_WORD if cp.flags == _ALT_BRAKE else CLUSTER_WORD
 
 
@@ -35,7 +43,19 @@ def _cluster_identity(cp):
   return cp.fingerprintSource == structs.CarParams.FingerprintSource.fw
 
 
+def _integra_manual_supported(cp):
+  # Also with stock ACC. The camera can't be identified by firmware here; configure() checks its messages instead.
+  return (integra_manual(cp) and cp.brand == 'honda' and cp.flags == _RADARLESS and not cp.fuzzyFingerprint and
+          cp.fingerprintSource in (structs.CarParams.FingerprintSource.fixed, structs.CarParams.FingerprintSource.fw) and
+          bool(cp.pcmCruise) == (not cp.openpilotLongitudinalControl) and
+          not (cp.notCar or cp.passive or cp.dashcamOnly) and len(cp.safetyConfigs) == 1 and
+          cp.safetyConfigs[0].safetyModel == structs.CarParams.SafetyModel.hondaBosch and
+          cp.safetyConfigs[0].safetyParam in (cluster_word(cp) & ~CLUSTER_FLAG, cluster_word(cp)))
+
+
 def cluster_supported(cp):
+  if cp is not None and integra_manual(cp):
+    return _integra_manual_supported(cp)
   return (cp is not None and cp.brand == 'honda' and cp.flags in _CLUSTER_PROFILES.get(cp.carFingerprint, ()) and
           cp.transmissionType in _AUTOMATIC and
           not cp.fuzzyFingerprint and _cluster_identity(cp) and

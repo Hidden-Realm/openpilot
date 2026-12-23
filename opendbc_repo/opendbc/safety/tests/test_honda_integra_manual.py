@@ -10,6 +10,7 @@ from opendbc.safety.tests.common import CANPackerSafety
 from opendbc.safety.tests.libsafety import libsafety_py
 
 STOCK = int(HondaSafetyFlags.RADARLESS | HondaSafetyFlags.INTEGRA_MANUAL)
+DASH = 8192
 
 
 class TestHondaIntegraManual(unittest.TestCase):
@@ -64,6 +65,26 @@ class TestHondaIntegraManual(unittest.TestCase):
     self.drive(pcm=True)
     self.assertTrue(self.safety.get_controls_allowed())
     self.drive(main=False)
+    self.assertEqual(self.safety.aol_get_permission_mask(), 0)
+
+  def test_dash_messages_need_the_exact_dash_param(self):
+    debug = self.safety.set_safety_hooks(structs.CarParams.SafetyModel.allOutput, 0) == 0
+    frames = [self.packer.make_can_msg_safety(name, 0, {}) for name in ("LANE_PATH", "HUD_OBJECTS", "LKAS_HUD_2")]
+    acc_control = self.packer.make_can_msg_safety("ACC_CONTROL", 0, {})
+    for param, allowed in ((STOCK, False), (STOCK | 2, False), (STOCK | DASH, debug), (STOCK | DASH | 2, debug),
+                           (int(HondaSafetyFlags.RADARLESS) | DASH, False)):
+      with self.subTest(param=param):
+        self.configure(param=param)
+        self.assertEqual([bool(self.safety.safety_tx_hook(frame)) for frame in frames], [allowed] * 3)
+        if not param & 2:
+          self.assertFalse(self.safety.safety_tx_hook(acc_control))  # stock ACC keeps its own cruise commands
+
+  def test_dash_param_keeps_lane_keep(self):
+    self.configure(param=STOCK | DASH)
+    self.drive(main=False)
+    self.drive()
+    self.assertEqual(self.safety.aol_get_permission_mask(), 1)
+    self.drive(reverse=True)
     self.assertEqual(self.safety.aol_get_permission_mask(), 0)
 
   def test_reverse_blocks_lateral(self):

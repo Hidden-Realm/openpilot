@@ -607,6 +607,8 @@ class Car(VehicleKeepalive):
     if (interceptor := getattr(self.CI.CC, 'interceptor', None)) is not None:
       interceptor.observe(can_list)
     observe_controller_can(self.CI, can_list)
+    if (cluster := getattr(self, 'civic_cluster', None)) is not None:
+      cluster.observe(can_list)
     preap_card.observe_can(self, can_list)
     CS = self.CI.update(can_list)
     if interceptor is not None:

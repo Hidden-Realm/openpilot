@@ -1,5 +1,5 @@
 from opendbc.car import structs
-from opendbc.car.honda.cluster_profile import ALT_BRAKE_CLUSTER_WORD, CLUSTER_WORD, cluster_supported, cluster_word
+from opendbc.car.honda.cluster_profile import ALT_BRAKE_CLUSTER_WORD, CLUSTER_FLAG, CLUSTER_WORD, cluster_supported, cluster_word
 from opendbc.car.honda.values import CAR, HondaFlags, HondaSafetyFlags
 
 CLASSIC_BOSCH = frozenset((CAR.HONDA_NBOX_2G, CAR.HONDA_ACCORD, CAR.HONDA_CIVIC_BOSCH,
@@ -33,7 +33,9 @@ ALT_RADAR_STOCK = frozenset((CAR.ACURA_RDX_3G_MMR, CAR.HONDA_ODYSSEY_5G_MMR,
   CAR.ACURA_TLX_2G, CAR.ACURA_MDX_4G))
 BOSCH_WORDS = frozenset((CLUSTER_WORD, ALT_BRAKE_CLUSTER_WORD, 0, 1, 8, 9, 10, 11, 16, 17, 80, 81, 512, 513, 1058, 1059, 1570, 1571, 2082, 2083, 2211,
   int(HondaSafetyFlags.RADARLESS | HondaSafetyFlags.INTEGRA_MANUAL),
-  int(HondaSafetyFlags.RADARLESS | HondaSafetyFlags.BOSCH_LONG | HondaSafetyFlags.INTEGRA_MANUAL)))
+  int(HondaSafetyFlags.RADARLESS | HondaSafetyFlags.BOSCH_LONG | HondaSafetyFlags.INTEGRA_MANUAL),
+  CLUSTER_FLAG | int(HondaSafetyFlags.RADARLESS | HondaSafetyFlags.INTEGRA_MANUAL),
+  CLUSTER_FLAG | int(HondaSafetyFlags.RADARLESS | HondaSafetyFlags.BOSCH_LONG | HondaSafetyFlags.INTEGRA_MANUAL)))
 NIDEC_WORDS = frozenset((0, 4, 260, 544, 548, 804))
 MANUAL_SELECTION_PORTS = CLASSIC_BOSCH | NIDEC | RADARLESS | CANFD_STOCK | ALT_RADAR_STOCK | {CAR.HONDA_ACCORD_11G}
 
@@ -128,6 +130,8 @@ def qualified(cp, *, marked_only=False):
       expected = cluster_word(cp)
     if _integra_manual(cp):
       expected |= int(HondaSafetyFlags.INTEGRA_MANUAL)
+      if safety.safetyParam == expected | CLUSTER_FLAG and cluster_supported(cp):
+        expected |= CLUSTER_FLAG
     return (bool(cp.pcmCruise) == (not cp.openpilotLongitudinalControl) and
             safety.safetyModel == _HONDA_BOSCH and safety.safetyParam == expected)
   return False
