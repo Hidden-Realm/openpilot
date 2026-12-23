@@ -59,14 +59,14 @@ void main() {
   float across = abs(cell.x);
   float soft = max(fwidth(cell.x), 1e-4);
   if (kind == 0) {
-    a *= smoothstep(1.0, 0.985 - soft, across);
+    a *= 1.0 - smoothstep(0.985 - soft, 1.0, across);
   } else if (kind == 7) {
     // A soft contact shadow: cell is the position inside the quad, -1 to 1 both ways.
     vec2 d = max(abs(cell) - vec2(0.62, 0.80), 0.0) / vec2(0.38, 0.20);
     float s = clamp(1.0 - length(d), 0.0, 1.0);
     a *= s * s * (3.0 - 2.0 * s);
   } else {
-    a *= smoothstep(1.0, 1.0 - 1.6 * soft, across);
+    a *= 1.0 - smoothstep(1.0 - 1.6 * soft, 1.0, across);
     if (kind == 2) {
       float phase = fract(cell.y / 12.0) * 12.0;
       float edge = max(fwidth(cell.y), 0.05);
@@ -161,7 +161,7 @@ uniform vec3 back;
 uniform float horizon;
 out vec4 color;
 void main() {
-  float ground = smoothstep(horizon + 0.10, horizon - 1.25, at.y);
+  float ground = 1.0 - smoothstep(horizon - 1.25, horizon + 0.10, at.y);
   float glow = exp(-pow((at.y - horizon) / 0.34, 2.0)) * (1.0 - 0.45 * at.x * at.x);
   vec3 c = back * (0.80 + 0.95 * ground) + vec3(0.030, 0.034, 0.043) * glow;
   // One level of noise hides banding on a dark gradient.
@@ -203,12 +203,16 @@ def strip_indices(rows: int, columns: int, quads: int):
 
 
 class Renderer:
-  def __init__(self, width: int, height: int, samples: int = 4):
+  def __init__(self, width: int, height: int, samples: int = 4, report=print):
     self.gl = gl = api.load()
-    self.width, self.height = width, height
+    self.width, self.height, self._report = width, height, report
     self._closers = []
+    self._checked = False
+    # Errors the rest of the screen left behind are not ours and must not stop the view.
+    if errors := api.take_errors(gl):
+      report(f"drive view: earlier graphics errors ignored: {self._codes(errors)}")
     try:
-      self.target = self._own(api.Target(gl, width, height, samples))
+      self.target = self._own(self._make_target(samples))
       self.sky = self._own(api.Program(gl, SKY_VERTEX, SKY_FRAGMENT))
       self.strips = self._own(api.Program(gl, STRIP_VERTEX, STRIP_FRAGMENT))
       self.models = self._own(api.Program(gl, MODEL_VERTEX, MODEL_FRAGMENT))
@@ -230,13 +234,34 @@ class Renderer:
       gl.Uniform2f(self.models["fog"], *FOG)
       gl.UseProgram(self.sky.id)
       gl.Uniform3f(self.sky["back"], *BACKGROUND)
-      if error := gl.GetError():
-        raise RuntimeError(f"Drive view setup failed ({error:#x})")
+      if errors := api.take_errors(gl):
+        # The first picture decides whether this matters.
+        report(f"drive view: graphics errors during setup: {self._codes(errors)}")
     except BaseException:
       self.close()
       raise
     finally:
       api.restore(gl)
+
+  @staticmethod
+  def _codes(errors) -> str:
+    return " ".join(f"{error:#x}" for error in errors)
+
+  def _make_target(self, samples: int):
+    """Smooth edges when the GPU can give them, plain ones when it can't."""
+    try:
+      target = api.Target(self.gl, self.width, self.height, samples)
+    except RuntimeError as error:
+      errors, reason = api.take_errors(self.gl), str(error)
+    else:
+      errors, reason = api.take_errors(self.gl), "graphics error"
+      if not errors:
+        return target
+      target.close()
+    if not samples:
+      raise RuntimeError(f"No render target: {reason} {self._codes(errors)}".strip())
+    self._report(f"drive view: no smooth edges: {reason} {self._codes(errors)}".strip())
+    return self._make_target(0)
 
   def _own(self, resource):
     self._closers.append(resource.close)
@@ -315,6 +340,13 @@ class Renderer:
         self._number(program, thing)
       gl.BindVertexArray(0)
       self.target.resolve()
+      if not self._checked:
+        self._checked = True
+        errors = api.take_errors(gl)
+        if self.target.blank():
+          raise RuntimeError(f"Nothing was drawn {self._codes(errors)}".strip())
+        if errors:
+          self._report(f"drive view: graphics errors in the first picture: {self._codes(errors)}")
       return self.target.texture
     finally:
       api.restore(gl)

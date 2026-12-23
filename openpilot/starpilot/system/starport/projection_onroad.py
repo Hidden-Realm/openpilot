@@ -516,7 +516,7 @@ class ProjectionOnroad:
     sizes = self.native.alert_size
     if state.alert.size != sizes.NONE:
       return state
-    return replace(state, alert=self.native.alert(size=sizes.SMALL, text1=notice[0], alert_type='androidAutoDriveView/off'))
+    return replace(state, alert=self.native.alert(size=sizes.MID, text1=notice[0], text2=notice[2], alert_type='androidAutoDriveView/off'))
 
   def _with_mode_notice(self, state, now_ns):
     """Show the new driving mode briefly when it changes during a drive; a real alert always wins."""

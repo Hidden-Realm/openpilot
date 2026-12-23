@@ -12,7 +12,7 @@ import numpy as np
 
 VERSION = "#version 300 es\nprecision highp float;\nprecision highp int;\n"
 
-ARRAY_BUFFER, ELEMENT_ARRAY_BUFFER = 0x8892, 0x8893
+ARRAY_BUFFER, ELEMENT_ARRAY_BUFFER, PIXEL_PACK_BUFFER = 0x8892, 0x8893, 0x88EB
 STATIC_DRAW, STREAM_DRAW = 0x88E4, 0x88E0
 FLOAT, BYTE, UNSIGNED_BYTE, UNSIGNED_SHORT = 0x1406, 0x1400, 0x1401, 0x1403
 TRIANGLES = 0x0004
@@ -58,6 +58,7 @@ _CALLS = {
   "glViewport": (None, [_I] * 4), "glClearColor": (None, [_F] * 4), "glClear": (None, [_U]),
   "glEnable": (None, [_U]), "glDisable": (None, [_U]), "glDepthMask": (None, [C.c_ubyte]),
   "glBlendFunc": (None, [_U, _U]), "glBlendFuncSeparate": (None, [_U] * 4), "glGetIntegerv": (None, [_U, C.POINTER(_I)]), "glGetError": (_U, []),
+  "glReadPixels": (None, [_I] * 4 + [_U, _U, _P]),
 }
 
 
@@ -78,6 +79,14 @@ def load():
     function.restype, function.argtypes = result, arguments
     setattr(functions, name[2:], function)
   return functions
+
+
+def take_errors(gl) -> list[int]:
+  """Every error the driver is holding. It keeps them until someone asks, so ones raised elsewhere stay for hours."""
+  errors: list[int] = []
+  while len(errors) < 16 and (error := gl.GetError()):
+    errors.append(error)
+  return errors
 
 
 def _new(generate) -> int:
@@ -230,6 +239,15 @@ class Target:
     # Tile-based GPUs then never write the large multisampled buffers to memory.
     gl.InvalidateFramebuffer(READ_FRAMEBUFFER, 2, (C.c_uint * 2)(COLOR_ATTACHMENT0, DEPTH_ATTACHMENT))
     gl.BindFramebuffer(FRAMEBUFFER, 0)
+
+  def blank(self) -> bool:
+    """Whether the finished picture has nothing in it. Waits for the GPU, so only for the first frame."""
+    gl, pixel = self.gl, (C.c_ubyte * 4)()
+    gl.BindBuffer(PIXEL_PACK_BUFFER, 0)
+    gl.BindFramebuffer(FRAMEBUFFER, self.resolved)
+    gl.ReadPixels(self.width // 2, self.height // 2, 1, 1, RGBA, UNSIGNED_BYTE, pixel)
+    gl.BindFramebuffer(FRAMEBUFFER, 0)
+    return not any(pixel[:3])
 
   def close(self) -> None:
     gl = self.gl

@@ -10,14 +10,16 @@ cannot keep up, returns the screen to the normal camera view and says so.
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 import time
 
 from openpilot.starpilot.drive_state.forward import FORWARD_GEARS
 from openpilot.starpilot.system.starport.drive_view import settings
 from openpilot.starpilot.system.starport.drive_view.button import SIZE, ViewButton, position
 from openpilot.starpilot.system.starport.drive_view.orbit import Orbit
+from openpilot.starpilot.system.starport.identity import LOG_DIR
 
-NOTICE_NS = 4_000_000_000
+NOTICE_NS = 8_000_000_000
 # Switching back to the camera: this many seconds in a row slower than either limit.
 SLOW_SECONDS = 6.0
 SLOW_FRAME = 0.030  # s of work for one 3D frame
@@ -26,6 +28,21 @@ SETTLE_SECONDS = 3.0  # the first seconds include loading
 
 FAILED = "3D View Off: It Could Not Start"
 SLOW = "3D View Off: The comma Is Busy"
+REASON_LENGTH = 60  # shown under the notice, so a photo of the screen is enough to find the cause
+LOG_NAME = "drive_view.txt"
+LOG_BYTES = 64 << 10
+
+
+def keep(text: str, path: Path | None = None) -> None:
+  """To the renderer's log, which every reconnect replaces, and to a small one that stays. Both are in the Android Auto logs download."""
+  print(text, flush=True)
+  path = path or LOG_DIR / LOG_NAME
+  try:
+    old = path.stat().st_size if path.exists() else 0
+    with open(path, "a" if old < LOG_BYTES else "w") as handle:
+      handle.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {text}\n")
+  except OSError:
+    pass
 
 
 class DriveView:
@@ -34,7 +51,7 @@ class DriveView:
     self.native, self.viewport = native, viewport
     self.render_size = render_size or viewport
     self.path, self.clock = path, clock
-    self.report = report or (lambda text: print(text, flush=True))
+    self.report = report or keep
     self._load = load or self._load_renderer
     self._watcher = settings.Watcher(path)
     self.shown = bool(self._watcher.choices["shown"])
@@ -44,7 +61,7 @@ class DriveView:
     # Where each button was last drawn, or None while hidden.
     self.at: tuple[float, float] | None = None
     self.angle_at: tuple[float, float] | None = None
-    self.notice: tuple[str, int] | None = None
+    self.notice: tuple[str, int, str] | None = None
     self._renderer = self._world = self._spot = self._nearby = self._asked = None
     self._texture = 0
     self._failed = False
@@ -82,7 +99,7 @@ class DriveView:
     """Back to the camera until the driver presses the button again."""
     self.report(f"drive view: {reason}")
     self._failed, self.shown = True, False
-    self.notice = notice, int(self.clock() * 1e9) + NOTICE_NS
+    self.notice = notice, int(self.clock() * 1e9) + NOTICE_NS, reason[:REASON_LENGTH]
     settings.write(self.path, shown=False)
     self.unload()
 
@@ -100,11 +117,10 @@ class DriveView:
 
   close = unload
 
-  @staticmethod
-  def _load_renderer(width: int, height: int):
+  def _load_renderer(self, width: int, height: int):
     from openpilot.starpilot.system.starport.drive_view.renderer import Renderer
     from openpilot.starpilot.system.starport.drive_view.world import World
-    return Renderer(width, height), World()
+    return Renderer(width, height, report=self.report), World()
 
   @staticmethod
   def _find_nearby(ui):

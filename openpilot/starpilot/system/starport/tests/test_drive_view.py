@@ -16,7 +16,7 @@ from openpilot.starpilot.system.starport.drive_view.nearby import ADDRESS, Nearb
 from openpilot.starpilot.system.starport.drive_view.orbit import HIGHEST, LOWEST, VIEWS, Orbit
 from openpilot.starpilot.system.starport.drive_view.scene import (ACTIVE, DASHED, DISTANCE, IDLE, ROW_LANES, ROW_LANES_BEHIND, ROW_PATH,
                                                                   ROW_STOPS)
-from openpilot.starpilot.system.starport.drive_view.view import FAILED, SLOW, DriveView
+from openpilot.starpilot.system.starport.drive_view.view import FAILED, LOG_BYTES, LOG_NAME, SLOW, DriveView, keep
 from openpilot.starpilot.system.starport.drive_view.world import MODEL_X, World
 
 VIEWPORT = (1920, 1080)
@@ -474,7 +474,7 @@ def test_any_error_returns_to_the_camera_and_says_so(tmp_path, where):
   error = RuntimeError("no GPU")
   rig = Rig(tmp_path, shown=True, **({"load_error": error} if where == "load" else {"error": error}))
   assert not rig.frame()
-  assert rig.view.notice[0] == FAILED and "no GPU" in rig.reports[0]
+  assert rig.view.notice[0] == FAILED and "no GPU" in rig.view.notice[2] and "no GPU" in rig.reports[0]
   assert not rig.frame() and rig.loads == 1  # not tried again on every frame
   assert not settings.read(rig.path)["shown"]
   rig.tap()
@@ -592,6 +592,58 @@ def gles():
   yield library
   egl.eglMakeCurrent(display, None, None, None)
   egl.eglDestroyContext(display, context)
+
+
+def test_the_reason_is_kept_where_the_logs_download_finds_it(tmp_path):
+  from openpilot.starpilot.system.starport.compat_report import EXTRA_LOGS
+  assert LOG_NAME in EXTRA_LOGS
+  path = tmp_path / LOG_NAME
+  keep("drive view: first", path)
+  keep("drive view: second", path)
+  assert [line.split(" ", 2)[2] for line in path.read_text().splitlines()] == ["drive view: first", "drive view: second"]
+  path.write_text("x" * LOG_BYTES)
+  keep("drive view: third", path)
+  assert path.read_text().endswith("drive view: third\n") and path.stat().st_size < 100
+  keep("no folder is fine", tmp_path / "missing" / LOG_NAME)
+
+
+def test_an_error_left_by_something_else_does_not_stop_the_view(gles):
+  # What kept it from starting on the car: one check read an error the rest of the screen had left behind.
+  from openpilot.starpilot.system.starport.drive_view.renderer import Renderer
+  reports = []
+  gles.Enable(0x1234)
+  renderer = Renderer(320, 180, report=reports.append)
+  try:
+    assert renderer.draw(drive(World(), 0.5)) and reports == ["drive view: earlier graphics errors ignored: 0x500"]
+  finally:
+    renderer.close()
+
+
+def test_without_smooth_edges_it_still_draws(gles, monkeypatch):
+  from openpilot.starpilot.system.starport.drive_view import gl, renderer as module
+  target, reports = gl.Target, []
+
+  def refuse(library, width, height, samples):
+    if samples:
+      raise RuntimeError("Drive view render target unavailable")
+    return target(library, width, height, samples)
+  monkeypatch.setattr(gl, "Target", refuse)
+  renderer = module.Renderer(320, 180, report=reports.append)
+  try:
+    assert renderer.target.samples == 0 and renderer.draw(drive(World(), 0.5)) and "no smooth edges" in reports[0]
+  finally:
+    renderer.close()
+
+
+def test_a_blank_first_picture_is_an_error(gles, monkeypatch):
+  from openpilot.starpilot.system.starport.drive_view.renderer import Renderer
+  renderer = Renderer(320, 180, report=lambda text: None)
+  monkeypatch.setattr(renderer.target, "resolve", lambda: None)
+  try:
+    with pytest.raises(RuntimeError, match="Nothing was drawn"):
+      renderer.draw(drive(World(), 0.5))
+  finally:
+    renderer.close()
 
 
 def test_renderer_draws_the_scene_and_leaves_raylibs_state(gles):
