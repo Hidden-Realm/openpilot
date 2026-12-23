@@ -1,0 +1,268 @@
+"""The drive server: when the car counts as parked, who may ask, what they get, and when videos are made."""
+import http.client
+import io
+import json
+import signal
+from types import SimpleNamespace
+import threading
+import zipfile
+
+import pytest
+
+from openpilot.starpilot.drive_server import compare, places, server
+from openpilot.starpilot.drive_server.parked import HOME_WIFI, STILL_SECONDS, Parked
+
+NEW, OLD = "0000000d--ab12cd34ef", "0000000c--ab12cd34ef"
+
+
+# Parked
+
+class Messages(dict):
+  def __init__(self, started=True, speed=0.0, brake=False, **car):
+    super().__init__(deviceState=SimpleNamespace(started=started), carState=SimpleNamespace(vEgo=speed, parkingBrake=brake, gearShifter="park", **car))
+    self.seen = self.alive = {"deviceState": True, "carState": True}
+
+  def update(self, _timeout):
+    pass
+
+
+def after(messages, wifi="", seconds=STILL_SECONDS + 1):
+  clock = [0.0]
+  parked = Parked(sm=messages, wifi=lambda: wifi, clock=lambda: clock[0])
+  parked()
+  clock[0] = seconds
+  return parked()
+
+
+def test_parked_means_off_or_the_parking_brake_or_standing_at_home_and_never_the_gear():
+  assert after(Messages(started=False))
+  assert after(Messages(brake=True))
+  assert after(Messages(), wifi=HOME_WIFI)
+  assert not after(Messages())  # its gear says park
+  assert not after(Messages(), wifi="somewhere else")
+  assert not after(Messages(speed=2.0, brake=True)) and not after(Messages(speed=2.0), wifi=HOME_WIFI)
+  assert not after(Messages(brake=True), seconds=STILL_SECONDS - 1)  # a moment at a light
+
+
+def test_a_silent_comma_is_not_parked():
+  messages = Messages(brake=True)
+  messages.alive = {"deviceState": False, "carState": False}
+  assert not after(messages)
+
+
+# The page and its files
+
+@pytest.fixture
+def disk(tmp_path, monkeypatch):
+  monkeypatch.setenv("LOG_ROOT", str(tmp_path / "realdata"))
+  monkeypatch.setenv("DRIVE_SERVER_DIR", str(tmp_path / "server"))
+  for route, count in ((OLD, 1), (NEW, 3)):
+    for number in range(count):
+      folder = tmp_path / "realdata" / f"{route}--{number}"
+      folder.mkdir(parents=True)
+      for name in ("rlog.zst", "qlog.zst", "fcamera.hevc", "dcamera.hevc"):
+        (folder / name).write_bytes(f"{route} {number} {name}".encode() * 50)
+  (tmp_path / "realdata" / "clips").mkdir()
+  live = places.live(NEW)
+  live.parent.mkdir(parents=True)
+  live.write_text('{"t":1}\n')
+  return tmp_path
+
+
+class FakeMaker:
+  def __init__(self, is_parked=True):
+    self.is_parked, self.why, self.working, self.asked = is_parked, "The car is off", None, []
+
+  def waiting(self):
+    return self.asked
+
+  def ask(self, route):
+    self.asked.append(route)
+
+
+@pytest.fixture
+def ask(disk):
+  running = server.Server(FakeMaker(), port=0, addresses=("127.0.0.1",), bind="127.0.0.1")
+  threading.Thread(target=running.serve_forever, daemon=True).start()
+
+  def request(path, method="GET", **headers):
+    connection = http.client.HTTPConnection("127.0.0.1", running.server_port, timeout=10)
+    connection.request(method, path, headers=headers)
+    answer = connection.getresponse()
+    body = answer.read()
+    connection.close()
+    return answer, body
+  request.server = running
+  yield request
+  running.shutdown()
+  running.server_close()
+
+
+def test_every_drive_is_listed_newest_first(ask):
+  answer, body = ask("/drives")
+  listed = json.loads(body)
+  assert answer.status == 200 and [drive["route"] for drive in listed["drives"]] == [NEW, OLD]
+  assert listed["drives"][0]["minutes"] == 3 and listed["drives"][0]["bytes"]["road"] > 0 and listed["drives"][0]["video"] == {"state": "none"}
+  page, body = ask("/")
+  assert page.status == 200 and b"<title>Drives</title>" in body and "default-src 'none'" in page.headers["Content-Security-Policy"]
+
+
+def test_logs_and_everything_come_as_one_file(ask):
+  answer, body = ask(f"/logs/{NEW}")
+  names = zipfile.ZipFile(io.BytesIO(body)).namelist()
+  assert answer.headers["Content-Disposition"].endswith('_logs.zip"') and f"{NEW}/{NEW}--2/rlog.zst" in names and f"{NEW}/3d_view/camera_reports.jsonl" in names
+  assert not any("camera.hevc" in name for name in names)
+  everything = zipfile.ZipFile(io.BytesIO(ask(f"/all/{NEW}")[1]))
+  assert everything.testzip() is None and f"{NEW}/{NEW}--0/fcamera.hevc" in everything.namelist()
+  assert not any(OLD in name for name in everything.namelist())
+
+
+def test_videos_can_be_asked_for_in_pieces(ask):
+  folder = places.made(NEW)
+  folder.mkdir(parents=True)
+  (folder / compare.RESULT).write_bytes(bytes(range(200)))
+  answer, body = ask(f"/watch/{NEW}", Range="bytes=10-19")
+  assert answer.status == 206 and body == bytes(range(10, 20)) and answer.headers["Content-Range"] == "bytes 10-19/200"
+  assert ask(f"/watch/{NEW}", Range="bytes=-5")[1] == bytes(range(195, 200)) and len(ask(f"/watch/{NEW}")[1]) == 200
+  assert ask(f"/watch/{NEW}", Range="bytes=500-")[0].status == 416
+  assert "attachment" in ask(f"/side_by_side/{NEW}")[0].headers["Content-Disposition"]
+
+
+@pytest.mark.parametrize("path", ["/file/x/0/rlog.zst", f"/file/{NEW}/0/..%2f..%2fsecret", f"/file/{NEW}/9/rlog.zst",
+                                  f"/file/{NEW}/0/../../secret", "/all/../../etc", f"/watch/{OLD}", f"/wide/{NEW}", "/drives/../x"])
+def test_nothing_else_can_be_read(ask, disk, path):
+  (disk / "secret").write_text("no")
+  assert ask(path)[0].status == 404
+
+
+def test_only_a_page_opened_on_the_hotspot_may_ask(ask):
+  assert ask("/drives", Host="evil.example:80")[0].status == 403
+  assert ask(f"/make/{NEW}", "POST")[0].status == 403 and not ask.server.maker.asked  # another site cannot send this header
+  assert ask(f"/make/{NEW}", "POST", **{"X-Drive-Server": "1"})[0].status == 202 and ask.server.maker.asked == [NEW]
+  ask.server.addresses = server.ADDRESSES
+  assert ask("/drives")[0].status == 403  # the home network
+  from openpilot.starpilot.galaxy.hotspot import ADDRESS
+  from openpilot.system.ui.lib.wifi_manager import TETHERING_IP_ADDRESS
+  assert set(server.ADDRESSES) == {ADDRESS, TETHERING_IP_ADDRESS}
+
+
+def test_large_downloads_wait_until_parked(ask):
+  ask.server.maker.is_parked = False
+  assert ask(f"/all/{NEW}")[0].status == 409 and ask("/drives")[0].status == 200
+
+
+# Making videos
+
+class Process:
+  pid = 0
+
+  def __init__(self, seconds):
+    self.left, self.returncode, self.signals = seconds, None, []
+
+  def poll(self):
+    if self.returncode is None and signal.SIGKILL in self.signals:
+      self.returncode = -9
+    if self.returncode is None and self.left <= 0:
+      self.returncode = 0
+    return self.returncode
+
+  def wait(self):
+    return self.poll()
+
+
+def maker(process, parked):
+  clock, state = [0.0], SimpleNamespace(why="", at=parked)
+
+  def is_parked():
+    return state.at(clock[0])
+  is_parked.why = "x"
+
+  def sleep(seconds):
+    clock[0] += seconds
+    if process.signals[-1:] != [signal.SIGSTOP]:
+      process.left -= seconds
+  made, started = server.Maker(is_parked, start=lambda route: started.append(route) or process, clock=lambda: clock[0], sleep=sleep), []
+  made._signal = lambda item, number: item.signals.append(number)
+  return made, started, clock
+
+
+def test_the_newest_drive_is_made_while_parked_and_paused_when_not(disk):
+  process = Process(20)
+  made, started, _ = maker(process, lambda now: not 5 <= now < 15)
+  made.step()
+  assert started == [NEW] and process.signals == [signal.SIGSTOP, signal.SIGCONT] and process.returncode == 0 and made.working is None
+
+
+def test_driving_off_stops_it_and_it_is_tried_again_later(disk):
+  process = Process(1000)
+  made, started, clock = maker(process, lambda now: now < 5)
+  made.step()
+  assert process.signals == [signal.SIGSTOP, signal.SIGKILL] and clock[0] < 5 + server.GIVE_UP + 5
+  assert made._next() == NEW
+
+
+def test_nothing_is_made_while_driving_or_of_the_drive_being_recorded(disk):
+  made, started, _ = maker(Process(1), lambda now: False)
+  made.step()
+  assert not started
+  (disk / "realdata" / f"{NEW}--2" / "rlog.lock").touch()
+  made, started, _ = maker(Process(1), lambda now: True)
+  made.step()
+  assert started == [OLD]
+
+
+def test_a_video_that_failed_is_only_tried_again_when_asked(disk):
+  process = Process(1)
+  process.returncode = 1
+  made, started, _ = maker(process, lambda now: True)
+  for _ in range(4):
+    made.step()
+  assert started == [NEW, OLD]
+  made.ask(OLD)
+  made.step()
+  assert started == [NEW, OLD, OLD]
+
+
+def test_old_videos_make_room_and_reports_of_deleted_drives_go(disk, monkeypatch):
+  free = [5]
+  monkeypatch.setattr(server.shutil, "disk_usage", lambda _path: SimpleNamespace(free=free[0], total=100))
+  for route in (OLD, NEW):
+    places.made(route).mkdir(parents=True)
+  places.live("0000000a--ab12cd34ef").touch()
+  assert not server.Maker.make_room()
+  assert not places.made(OLD).exists() and places.made(NEW).exists() and not places.live("0000000a--ab12cd34ef").exists() and places.live(NEW).exists()
+  assert (disk / "realdata" / f"{OLD}--0" / "fcamera.hevc").exists()
+  free[0] = 50
+  assert server.Maker.make_room()
+
+
+# Playing a drive back
+
+def test_reports_are_given_back_when_they_arrived(disk):
+  path = places.live(NEW)
+  lines = [{"t": int(t * 1e9), "view": view, "turn": 0, "report": {"age": 0.2, "lines": [], "things": []}} for t, view in ((10.0, 0), (10.5, 2), (20.0, 2))]
+  path.write_text("\n".join(json.dumps(line) for line in lines) + '\n{"t": 21')
+  live = compare.LiveReports(path)
+  assert live.read(9.9) is None
+  report = live.read(10.6)
+  assert report["at"] == pytest.approx(10.3) and live.view == 2 and live.read(10.7) is None
+  assert live.read(30.0) is None  # too old to have been shown
+  assert compare.LiveReports(path).covers(int(9e9), int(21e9)) == pytest.approx(2 / 12)
+  assert compare.LiveReports(disk / "missing").covers(0, int(1e9)) == 0
+
+
+def test_the_view_keeps_its_reports_for_the_drive(disk, monkeypatch):
+  from openpilot.starpilot.system.starport.drive_view.record import Recorder
+  recorder = Recorder(route=lambda: OLD, clock=lambda: 123)
+  recorder.keep({"age": 0.1, "lines": [], "things": []}, 1, 0.5)
+  recorder.close()
+  recorder.keep({}, 0, 0.0)
+  assert json.loads(places.live(OLD).read_text()) == {"t": 123, "view": 1, "turn": 0.5, "report": {"age": 0.1, "lines": [], "things": []}}
+  Recorder(route=lambda: "../../x").keep({}, 0, 0.0)
+  assert sorted(path.name for path in places.live(OLD).parent.iterdir()) == [f"{OLD}.jsonl", f"{NEW}.jsonl"]
+
+
+def test_the_manager_runs_it_on_and_off_the_road():
+  from openpilot.system.manager.process_config import managed_processes
+  process = managed_processes["drive_server"]
+  assert process.module == "openpilot.starpilot.drive_server.server" and process.should_run(True, None, None) and process.should_run(False, None, None)

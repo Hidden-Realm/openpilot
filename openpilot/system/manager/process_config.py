@@ -192,6 +192,9 @@ procs = [
     enabled=COMMA_HARDWARE and not os.environ.get('OPENPILOT_PREFIX'),
     restart_on_exit=True,
   ),
+  # Drives to watch and download over the comma's own hotspot, and the videos with the 3D view beside the road.
+  PythonProcess("drive_server", "openpilot.starpilot.drive_server.server", always_run,
+                enabled=COMMA_HARDWARE and not os.environ.get('OPENPILOT_PREFIX'), restart_on_exit=True),
   PythonProcess("netwatchd", "openpilot.starpilot.system.netwatch", galaxy_local,
                 enabled=COMMA_HARDWARE and not os.environ.get('OPENPILOT_PREFIX'), restart_on_exit=True),
   PythonProcess(

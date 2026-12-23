@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Drives</title>
+<style>
+  :root { color-scheme: dark; --back: #0d1116; --card: #171d25; --line: #2a333f; --text: #e8edf3; --soft: #9aa7b6; --blue: #4d8dff; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--back); color: var(--text); font: 16px/1.45 system-ui, sans-serif; }
+  main { max-width: 860px; margin: 0 auto; padding: 20px 16px 60px; }
+  h1 { font-size: 26px; margin: 0 0 4px; }
+  p { margin: 0; }
+  .soft { color: var(--soft); font-size: 14px; }
+  article { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 16px; margin-top: 16px; }
+  h2 { font-size: 18px; margin: 0; }
+  video { width: 100%; border-radius: 10px; margin-top: 12px; background: #000; display: block; }
+  .row { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; margin-top: 12px; }
+  a.button, button { display: block; width: 100%; padding: 11px 12px; border-radius: 10px; border: 1px solid var(--line); background: #1e2631;
+    color: var(--text); font: inherit; font-size: 15px; text-align: left; text-decoration: none; }
+  a.button span, button span { display: block; color: var(--soft); font-size: 13px; }
+  a.main { background: var(--blue); border-color: var(--blue); color: #fff; }
+  a.main span { color: #dfe9ff; }
+  .driving .row a:not(.main), .driving li a { opacity: 0.4; pointer-events: none; }
+  .state { margin-top: 12px; padding: 10px 12px; border-radius: 10px; background: #111820; font-size: 14px; }
+  progress { width: 100%; height: 8px; margin-top: 8px; accent-color: var(--blue); }
+  summary { margin-top: 14px; color: var(--soft); font-size: 14px; cursor: pointer; }
+  ul { list-style: none; margin: 8px 0 0; padding: 0; font-size: 14px; }
+  li { padding: 6px 0; border-top: 1px solid var(--line); }
+  li a { color: var(--blue); margin-right: 12px; display: inline-block; padding: 3px 0; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Drives</h1>
+  <p class="soft" id="status">Loading…</p>
+  <div id="drives"></div>
+</main>
+<script>
+"use strict";
+const size = bytes => bytes >= 1e9 ? (bytes / 1e9).toFixed(1) + " GB" : bytes >= 1e6 ? Math.round(bytes / 1e6) + " MB" : Math.max(1, Math.round(bytes / 1e3)) + " KB";
+const make = (tag, props = {}, ...inside) => { const node = Object.assign(document.createElement(tag), props); node.append(...inside); return node; };
+const link = (text, note, href, main) => make("a", { className: "button" + (main ? " main" : ""), href }, text, make("span", {}, note));
+const shown = new Map();
+let failed = 0;
+
+function video(drive, all) {
+  const state = drive.video, box = make("div", { className: "state" });
+  if (state.state === "done") {
+    const from = state.source === "live" ? "The 3D view exactly as it ran on this drive." : "The 3D view was not open on this drive, so it was worked out from the recording.";
+    const lost = (state.problems || []).length;
+    return [make("video", { controls: true, playsInline: true, preload: "metadata", src: "/watch/" + drive.route }),
+            make("p", { className: "soft", style: "margin-top:8px" }, from + (lost ? " " + lost + (lost === 1 ? " minute" : " minutes") + " could not be used." : ""))];
+  }
+  if (drive.recording) { box.append("Recording now. Its video is made after the drive."); return [box]; }
+  if (all.working === drive.route) {
+    const done = state.done || 0, of = state.of || drive.minutes;
+    box.append(all.parked ? `Making the side-by-side video: minute ${Math.min(done + 1, of)} of ${of}` : "The side-by-side video continues once the car is parked.");
+    box.append(make("progress", { max: of, value: done }));
+    return [box];
+  }
+  if (all.waiting.includes(drive.route)) { box.append("The side-by-side video is waiting its turn."); return [box]; }
+  if (state.state === "failed") box.append("The side-by-side video could not be made: " + (state.why || "unknown reason") + ".");
+  const button = make("button", {}, state.state === "failed" ? "Try again" : "Make side-by-side video", make("span", {}, "3D view next to the road camera"));
+  button.onclick = async () => { button.disabled = true; await fetch("/make/" + drive.route, { method: "POST", headers: { "X-Drive-Server": "1" } }); load(); };
+  const row = make("div", { className: "row" }, button);
+  return state.state === "failed" ? [box, row] : [row];
+}
+
+function card(drive, all) {
+  const when = drive.started ? new Date(drive.started * 1000).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "Drive";
+  const b = drive.bytes, row = make("div", { className: "row" });
+  if (drive.video.state === "done") row.append(link("Side by side", size(drive.video.bytes), "/side_by_side/" + drive.route, true));
+  if (b.road) row.append(link("Road video", "Full quality, " + size(b.road), "/road/" + drive.route));
+  if (b.wide) row.append(link("Wide video", "Full quality, " + size(b.wide), "/wide/" + drive.route));
+  if (b.cabin) row.append(link("Cabin video", "Full quality, " + size(b.cabin), "/cabin/" + drive.route));
+  row.append(link("All logs", "About " + size(b.logs), "/logs/" + drive.route), link("Everything", "One file, about " + size(b.all), "/all/" + drive.route));
+  const list = make("ul");
+  for (const part of drive.parts) {
+    const item = make("li", {}, make("div", { className: "soft" }, "Minute " + (part.number + 1)));
+    for (const file of part.files) item.append(make("a", { href: `/file/${drive.route}/${part.number}/${file.name}` }, `${file.name} (${size(file.bytes)})`));
+    list.append(item);
+  }
+  const lost = drive.missing ? `, ${drive.missing} already deleted to make room` : "";
+  return make("article", {}, make("h2", {}, when), make("p", { className: "soft" }, `${drive.minutes} ${drive.minutes === 1 ? "minute" : "minutes"}${lost}. ${drive.route}`),
+              ...video(drive, all), row, make("details", {}, make("summary", {}, "Single files, minute by minute"), list));
+}
+
+async function load() {
+  let all;
+  try {
+    const answer = await fetch("/drives");
+    if (!answer.ok) throw new Error();
+    all = await answer.json();
+    failed = 0;
+  } catch {
+    if (++failed > 1) document.getElementById("status").textContent = "The comma does not answer. Check that this phone is still on its hotspot.";
+    return;
+  }
+  document.getElementById("status").textContent = all.parked ? all.why + ": everything can be downloaded." : "Not parked: videos and downloads wait until the car is parked.";
+  const root = document.getElementById("drives");
+  root.className = all.parked ? "" : "driving";
+  if (!all.drives.length) { root.textContent = "No drives are recorded yet."; return; }
+  if (root.childNodes.length && !root.firstElementChild) root.textContent = "";
+  let before = null;
+  for (const drive of all.drives) {
+    // A card is only drawn again when something in it changed, so a playing video is left alone.
+    const key = JSON.stringify([drive.video, drive.minutes, drive.recording, drive.bytes, all.working === drive.route && all.parked, all.waiting.includes(drive.route)]);
+    const old = shown.get(drive.route);
+    let node = old && old.node;
+    if (!old || old.key !== key) {
+      node = card(drive, all);
+      if (old) old.node.replaceWith(node);
+      shown.set(drive.route, { key, node });
+    }
+    if (before ? before.nextSibling !== node : root.firstChild !== node) root.insertBefore(node, before ? before.nextSibling : root.firstChild);
+    before = node;
+  }
+  for (const [route, old] of shown) if (!all.drives.some(drive => drive.route === route)) { old.node.remove(); shown.delete(route); }
+}
+load();
+setInterval(() => { if (!document.hidden) load(); }, 5000);
+</script>
+</body>
+</html>
