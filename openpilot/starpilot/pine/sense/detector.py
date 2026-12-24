@@ -114,7 +114,7 @@ def read_boxes(output: np.ndarray, grid, parts: list[Part], least: float, vehicl
   score = kinds * output[:, 4:5]
   kind = score.argmax(axis=1)
   best = score[np.arange(len(score)), kind]
-  keep = np.flatnonzero(best > np.where(IS_VEHICLE[kind], max(least, vehicle), least))
+  keep = np.flatnonzero(best > least)
   if not len(keep) or not np.isfinite(output[keep]).all():
     return []
   center = (output[keep, :2] + cells[keep]) * scales[keep]
@@ -124,6 +124,8 @@ def read_boxes(output: np.ndarray, grid, parts: list[Part], least: float, vehicl
     first, last, kind, best = _join(first, last, kind, best, center[:, 1], parts)
   else:
     first, last = _full(first, parts[0]), _full(last, parts[0])
+  sure = np.flatnonzero(~IS_VEHICLE[kind] | (best > vehicle))
+  first, last, kind, best = first[sure], last[sure], kind[sure], best[sure]
   # A pickup is found as a car and as a truck: one box per place, whatever it is called. Lights and people stay apart.
   group = np.array([{"light": 1, "person": 2, "bicycle": 2}.get(NAMES[k], 0) for k in kind], np.int64)
   found = []
