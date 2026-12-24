@@ -406,3 +406,11 @@ def test_the_reader_describes_our_road_from_what_it_sees():
   assert view.path_x[-1] <= 95 and len(x) == 33
   eyes.model(lines, sure, lines[:2], np.array([0.3, 2.0]), np.linspace(0, 40, 33), -np.linspace(0, 25, 33))
   assert eyes._our_road().turning and eyes._our_road().edges[1] is None
+
+
+def test_behind_us_the_map_shows_the_road_until_we_have_driven_it():
+  world = view_with(shown())
+  assert world.scene.mapped.back < 10  # just opened: only a little of the road behind is known
+  for step in range(200):
+    drive(world, 0.05, speed=15.0, sense={"map": shown()} if step % 4 == 0 else None)
+  assert world.scene.mapped.back > 60

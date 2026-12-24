@@ -52,7 +52,7 @@ in vec2 cell;
 flat in int kind;
 in float alpha;
 uniform vec4 tint[12];
-uniform vec3 part;  // how clearly all of it is drawn, and from where to where our own mapped road begins
+uniform vec4 part;  // how clearly all of it is drawn, from where to where our own mapped road begins, and from where on behind us
 out vec4 color;
 float dash(float along) {
   float phase = fract(along / 12.0) * 12.0;
@@ -64,8 +64,8 @@ void main() {
   int kind = from & 31;
   vec4 c = tint[kind < 16 ? kind : (kind & 8) != 0 ? 10 : 1];
   float a = alpha * c.a * clearness(world.xy) * part.x;
-  if ((from & 32) != 0) c = vec4(c.rgb * 1.22, c.a);
-  if ((from & 64) != 0) a *= smoothstep(part.y, part.z, world.x);
+  if ((from & 96) == 32) c = vec4(c.rgb * 1.22, c.a);  // our own road looks the same wherever it is from
+  if ((from & 64) != 0) a *= max(smoothstep(part.y, part.z, world.x), smoothstep(part.w, part.w + 8.0, -world.x));
   float across = abs(cell.x);
   float soft = max(fwidth(cell.x), 1e-4);
   if (kind >= 16) {
@@ -408,7 +408,7 @@ class Renderer:
 
   def _here(self) -> None:
     self.gl.Uniform4f(self.strips["place"], 1.0, 0.0, 0.0, 0.0)
-    self.gl.Uniform3f(self.strips["part"], 1.0, 0.0, 1.0)
+    self.gl.Uniform4f(self.strips["part"], 1.0, 0.0, 1.0, 1e3)
 
   def _remembered(self, old, paint: float) -> None:
     """The painted lines of a road drawn before, neighbors that are equally clear in one go."""
@@ -426,7 +426,7 @@ class Renderer:
     last = min(last, mesh.count)
     if last > first:
       self.gl.Uniform4f(self.strips["place"], *layer.place)
-      self.gl.Uniform3f(self.strips["part"], alpha, layer.near, layer.far)
+      self.gl.Uniform4f(self.strips["part"], alpha, layer.near, layer.far, layer.back)
       mesh.draw(last - first, first=first)
 
   def _drop_layers(self, keep=()) -> None:

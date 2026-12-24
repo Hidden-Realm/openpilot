@@ -13,10 +13,10 @@ from openpilot.starpilot.pine.scene import (DASHED, DISTANCE, DOUBLE, LEFT_DASHE
                                                                   ROW_LANES_BEHIND, ROW_MEDIAN, ROW_ROAD, TURN, YELLOW)
 from openpilot.starpilot.pine.sense import client as client_module, paint
 from openpilot.starpilot.pine.sense.client import CameraReader
-from openpilot.starpilot.pine.sense.detector import ASSETS, Found, YoloCpu, layout, read_boxes
+from openpilot.starpilot.pine.sense.detector import ASSETS, Found, YoloCpu, layout, read_boxes, shrink
 from openpilot.starpilot.pine.sense.paint import AHEAD, PaintReader, Picture
 from openpilot.starpilot.pine.sense.faces import Faces, cut
-from openpilot.starpilot.pine.sense.fit import SIZES
+from openpilot.starpilot.pine.sense.fit import BODIES, BRICK, SIZES, Outlines
 from openpilot.starpilot.pine.sense.place import Level, _on_road, lit, place
 from openpilot.starpilot.pine.sense.tracks import Sighting, Tracker, Window
 from openpilot.starpilot.pine.sense.view_from import Camera
@@ -182,6 +182,49 @@ def test_a_wrong_horizon_is_learned_from_the_cars_themselves():
     x = 40.0 - 0.3 * look
     seen, = place([box("car", x, 3.5, camera=tilted)], CAMERA, *GRAY, (0, HEIGHT), ahead, None, level)
   assert seen.x == pytest.approx(x, rel=0.06)
+
+
+def test_an_outlines_slopes_are_how_it_really_moves():
+  kinds, yaw = ["car", "truck", "bus"], np.array([0.1, math.pi / 2, -0.7])
+  shape = Outlines(CAMERA, yaw, np.array([SIZES[kind] for kind in kinds]), np.stack([BODIES.get(kind, BRICK) for kind in kinds]), 3.0)
+  at = np.array([12.0, 30.0, 45.0]), np.array([3.0, -6.0, 1.0]), np.array([1.0, 1.05, 0.9])
+  here, slopes = shape.slopes(*at)
+  np.testing.assert_allclose(here, shape(*at))
+  for number in range(3):
+    moved = [value + 1e-5 * (index == number) for index, value in enumerate(at)]
+    np.testing.assert_allclose((shape(*moved) - here) / 1e-5, slopes[..., number], rtol=1e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("width, height", [(1344, 760), (1928, 1208), (1164, 874)])
+def test_a_picture_is_the_same_shrunk_in_two_steps(width, height):
+  rows, columns = np.mgrid[:height, :width]
+  y = (128 + 60 * np.sin(columns / 40) * np.cos(rows / 30)).astype(np.uint8)
+  uv = np.stack((y[::2, ::2], 255 - y[::2, ::2]), axis=-1)
+  shape = (256, 640)
+  parts = layout(width, height, (width / 2, height / 2), shape, True)
+  small = shrink(y, uv, parts, shape).astype(float).mean(axis=2)
+  for part in parts:
+    (left, top, wide, tall), (_, at, across, down) = part.source, part.target
+    wanted = 128 + 60 * np.sin((left + (np.arange(across) + 0.5) * wide / across) / 40) * np.cos((top + (np.arange(down)[:, None] + 0.5) * tall / down) / 30)
+    gray = small[at:at + down]
+    assert np.corrcoef(gray.ravel(), wanted.ravel())[0, 1] > 0.97
+
+
+def test_a_very_sure_first_look_is_enough_and_a_lost_vehicle_is_let_go_before_its_place_is_a_guess():
+  tracker = Tracker()
+
+  def look(sure, dt=0.2):
+    tracker.move(10.0, 0.0, dt)
+    seen = [Sighting("car", sure, 30.0, 3.6, 0.0, 1.0, 0.3, looks=np.array([0.0] + [-4.0] * 7), way=(0.0, 1))] if sure else []
+    tracker.update(seen, lambda x, y: True, dt)
+    return tracker.result()
+  assert not look(0.5)
+  tracker = Tracker()
+  assert look(0.9)
+  for _ in range(6):
+    assert look(0.9)
+  shown = [bool(look(0.0)) for _ in range(6)]
+  assert shown[0] and not any(shown[3:])
 
 
 def test_oncoming_traffic_faces_us():

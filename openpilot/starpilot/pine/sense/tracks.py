@@ -20,7 +20,8 @@ VEHICLES = ("car", "pickup", "van", "truck", "bus")
 NEAR, FAR = 1.5, 95.0  # m from the camera within which anything is placed
 WOBBLE = 0.0045  # radians the camera nods over bumps
 FOUND_TWICE = 2
-SURE_AFTER = 0.7  # s before a vehicle that does not seem to move is reported, unless it is clear which way it faces
+AT_ONCE = 0.75  # how sure a first look must be for a vehicle to be drawn without a second one
+SURE_AFTER = 0.35  # s before a vehicle that does not seem to move is reported, unless it is clear which way it faces
 # How a vehicle is turned is one of eight directions, counted to the left from the road's own: 0 the road's way, 2 across it, 4 against it.
 USUAL = np.array((0.0, -3.0, -1.4, -3.6, -0.6, -3.6, -1.4, -3.0))  # how likely each is before looking, as logarithms
 AGAINST, WITH = np.array((-3.0, -0.6, 0.0, 0.6, 0.6, 0.6, 0.0, -0.6)), np.array((0.4, 0.2, 0.0, -1.0, -2.2, -1.0, 0.0, 0.2))  # known one-way traffic
@@ -30,12 +31,12 @@ STAY = 0.8  # how much likelier another direction must be to turn a vehicle arou
 CLEARLY = 1.5
 SHAKE = 4.0  # m/s^2, how hard other traffic is expected to brake or speed up
 MOVES = 2.0, 0.16  # m/s and share of our own speed something must seem to move with: a wrong distance makes parked cars drift too
-WANDERS = 0.45  # how much of a distance's doubt changes from look to look; the rest is a lasting error that no waiting averages out
+WANDERS = 0.85  # how much of a distance's doubt changes from look to look; the rest is a lasting error that no waiting averages out
 SIDEWAYS = 0.5  # m/s, how fast a vehicle may slip sideways
 SPARE = 0.1  # m that two outlines may touch, all around
 CLEAR = 62.0  # m
 BEHIND = -45.0  # m, what was passed this long ago is forgotten
-ALIKE = 0.22  # overlap of an expected and a found box that makes them one thing
+ALIKE = 0.26  # overlap of an expected and a found box that makes them one thing
 SMALL = ("person", "bicycle", "motorcycle")
 FORGET_SEEN, FORGET_UNSEEN = 0.45, 1.2  # s without a sighting where it should be visible, and for a moving one out of view
 MISSES = 2  # looks that must have missed it, and one more for something well known
@@ -47,6 +48,7 @@ CLOSE = 22.0  # m, a vehicle first seen nearer than this in moving traffic came 
 SLOW = 12.0  # m/s, faster than this nobody around us turns
 OWN = (-0.83, 0.0, 0.0, 4.7, 1.83)  # our own car
 FAST = 11.0  # m/s, our own speed from which what comes toward us on the other side is taken to drive
+DOUBTED, TRUSTED, CLOSE_BY = 3.0, 4.0, 8.0  # looks' time without a sighting after which a vehicle farther than this, m, is not drawn: missed by one, or only out of sight
 SAME = 8.5  # largest accepted mismatch between a sighting and a track
 
 
@@ -130,6 +132,7 @@ class Tracker:
     self.speed = 0.0
     self._next = 1
     self._monitored = False  # the car has a blind-spot monitor
+    self._between = 0.2  # s from one look to the next
     self._clear_for = [0.0, 0.0]  # s it has said that nothing is there, left and right
 
   # Our own motion
@@ -171,17 +174,25 @@ class Tracker:
 
   # Sightings
 
-  def _outline(self, track: Track, window: Window) -> tuple[np.ndarray, np.ndarray] | None:
-    """Where a track should be in this picture, cut off at its edges, and the same as if it had none."""
-    x, y = self._to_car(track.state[:2])
-    length, _, _ = size = SIZES[track.kind]
-    if x + length / 2 < 2.5:
-      return None
-    one = np.ones(1)
-    whole = outlines(window.camera, x * one, y * one, track.scale * one, (track.yaw - self.heading) * one, np.array([size]),
-                     BODIES.get(track.kind, BRICK)[None], window.shift)[0]
-    box = np.array((max(whole[0], 0.0), max(whole[1], window.top), min(whole[2], window.camera.width), min(whole[3], window.bottom)))
-    return (box, whole) if box[2] - box[0] > 3 and box[3] - box[1] > 3 else None
+  def _outlines(self, window: Window) -> dict[int, tuple[list[float], list[float]] | None]:
+    """Where each track should be in this picture, cut off at its edges, and the same as if it had none; None out of its sight."""
+    found: dict[int, tuple[list[float], list[float]] | None] = {track.id: None for track in self.tracks if "light" not in track.kinds}
+    ahead, there = [], []
+    for track in self.tracks:
+      x, y = self._to_car(track.state[:2])
+      if track.id in found and x + SIZES[track.kind][0] / 2 >= 2.5:
+        ahead.append(track)
+        there.append((x, y, track.scale, track.yaw - self.heading))
+    if ahead:
+      x, y, scale, yaw = np.array(there).T
+      kinds = [track.kind for track in ahead]
+      every = outlines(window.camera, x, y, scale, yaw, np.array([SIZES[kind] for kind in kinds]), np.stack([BODIES.get(kind, BRICK) for kind in kinds]),
+                       window.shift).tolist()
+      for track, whole in zip(ahead, every, strict=True):
+        box = [max(whole[0], 0.0), max(whole[1], window.top), min(whole[2], window.camera.width), min(whole[3], window.bottom)]
+        if box[2] - box[0] > 3 and box[3] - box[1] > 3:
+          found[track.id] = box, whole
+    return found
 
   @staticmethod
   def _alike(seen, expected) -> float:
@@ -199,8 +210,9 @@ class Tracker:
 
   def update(self, sightings: list[Sighting], in_view, dt: float = 0.2, window: Window | None = None) -> None:
     """``in_view(x, y)`` tells whether this picture shows a place well enough to find something of a person's size there."""
+    self._between += (min(max(dt, 0.1), 0.6) - self._between) * 0.2
     pairs = []
-    expected = {track.id: self._outline(track, window) for track in self.tracks if "light" not in track.kinds} if window is not None else {}
+    expected = self._outlines(window) if window is not None else {}
     for number, seen in enumerate(sightings):
       point, spread = self._measured(seen)
       for track in self.tracks:
@@ -427,12 +439,14 @@ class Tracker:
 
   def _part(self) -> None:
     """Two tracks of one vehicle, or two vehicles drawn into each other: keep the better known one."""
-    order = sorted(self.tracks, key=lambda track: -track.hits)
-    kept: list[Track] = []
-    for track in order:
-      if not any(self._same_place(track, other) for other in kept):
-        kept.append(track)
-    self.tracks = kept
+    kept: list[tuple[Track, tuple]] = []
+    for track in sorted(self.tracks, key=lambda track: -track.hits):
+      x, y = self._to_car(track.state[:2])
+      sort = 2 if "light" in track.kinds else 1 if track.kinds.keys() & set(SMALL) or "person" in track.kinds else 0
+      what = sort, x, y, math.hypot(x, y), math.atan2(y, x)
+      if not any(self._same_place(what, other) for _, other in kept):
+        kept.append((track, what))
+    self.tracks = [track for track, _ in kept]
     self._make_room()
 
   def _box(self, track: Track) -> tuple[float, float, float, float, float]:
@@ -474,17 +488,16 @@ class Tracker:
         break
     track.state[:2] = self._to_map(x, y)
 
-  def _same_place(self, one: Track, other: Track) -> bool:
-    small = [any(kind in track.kinds for kind in ("person", "light", "bicycle", "motorcycle")) for track in (one, other)]
-    if small[0] != small[1] or ("light" in one.kinds) != ("light" in other.kinds):
+  @staticmethod
+  def _same_place(one: tuple, other: tuple) -> bool:
+    """Of each the sort of thing it is, x, y, its distance and its direction."""
+    if one[0] != other[0]:
       return False
-    (ax, ay), (bx, by) = self._to_car(one.state[:2]), self._to_car(other.state[:2])
-    if small[0]:
+    (sort, ax, ay, reach, way), (_, bx, by, farther, there) = one, other
+    if sort:
       return math.hypot(ax - bx, ay - by) < 0.8
     # Distance is the rough part: two boxes in one direction, one just behind the other, are one vehicle.
-    reach = math.hypot(ax, ay)
-    aside = abs(turned(math.atan2(ay, ax) - math.atan2(by, bx))) * reach
-    return aside < 1.1 and abs(reach - math.hypot(bx, by)) < 3.4 + 0.03 * reach
+    return abs(reach - farther) < 3.4 + 0.03 * reach and abs(turned(way - there)) * reach < 1.1
 
   def result(self, path=None) -> list[dict]:
     """What is known well enough to draw, relative to the car now. ``path(x)`` is where the driving model means to
@@ -492,7 +505,7 @@ class Tracker:
     shown = []
     c, s = math.cos(self.heading), math.sin(self.heading)
     for track in self.tracks:
-      if track.proof < 0.9 or track.hits < FOUND_TWICE or "light" in track.kinds and (track.hits < 3 or not track.lamp):
+      if track.proof < (0.9 if track.hits >= FOUND_TWICE else AT_ONCE) or "light" in track.kinds and (track.hits < 3 or not track.lamp):
         continue
       if track.kinds.keys() & set(VEHICLES) and not track.moving and not track.clear and self.clock - track.born < SURE_AFTER:
         continue  # which way it faces shows from how it moves
@@ -502,6 +515,8 @@ class Tracker:
       hidden = self.clock - track.seen
       if not track.moving and track.hits < 4 and hidden > 0.3:
         continue  # not in the latest picture and hardly known
+      if "light" not in track.kinds and x > CLOSE_BY and hidden > (DOUBTED if track.missed else TRUSTED) * self._between:
+        continue  # where something is by now that was not found for so long is wrong as often as right
       if x < BEHIND or (track.moving or "light" in track.kinds) and hidden > FORGET_UNSEEN + 0.3 and not self._alongside(track, x, y, hidden):
         continue  # also while the detector rests and nothing is cleared away
       if path is not None and not track.moving and "light" not in track.kinds and x > 2 and (through := path(x + 6.0)) is not None and abs(y - through) < 1.2:

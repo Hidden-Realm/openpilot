@@ -54,6 +54,7 @@ class Maker(threading.Thread):
     self._wanted: list[str] = []
     self._lock = threading.Lock()
     self._failed: set[str] = set()
+    self._told: str | None = None  # the drive whose small log was made ready
     self.working: str | None = None
     self.is_parked = False
     self.why = ""
@@ -121,8 +122,18 @@ class Maker(threading.Thread):
         print(f"drive server: {type(error).__name__}: {error}", flush=True)
       self._sleep(LOOK_EVERY)
 
+  def _make_ready(self) -> None:
+    """The newest drive's small log: cleaning an hour's logs takes a while, and it is what is asked for first."""
+    newest = next((drive for drive in drives.drives() if not drive.recording), None)
+    if newest is not None and newest.route != self._told:
+      self._told = newest.route
+      bundle.quick(newest)
+
   def step(self) -> None:
-    if not self._look() or self.busy() or not self.make_room() or (route := self._next()) is None:
+    if not self._look() or self.busy() or not self.make_room():
+      return
+    self._make_ready()
+    if (route := self._next()) is None:
       return
     self.working = route
     process, left, held = self._start(route), None, False

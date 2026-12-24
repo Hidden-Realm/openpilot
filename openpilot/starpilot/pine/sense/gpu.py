@@ -56,7 +56,6 @@ class YoloGpu:
     theirs.close()
     self._started = time.monotonic()
     self._grid = anchors(SHAPE)
-    self._full = np.zeros((len(self._grid[0]), 85), np.float32)
     self.ready = False
 
   def poll(self) -> bool:
@@ -77,8 +76,7 @@ class YoloGpu:
     self._socket.sendall(shrink(y, uv, parts, SHAPE).tobytes())
     count = len(self._grid[0])
     output = np.frombuffer(_take(self._socket, count * len(WANTED) * 4, ANSWER_SECONDS), np.float32).reshape(count, len(WANTED))
-    self._full[:, WANTED] = output
-    return read_boxes(self._full, self._grid, parts, self.LEAST), looked(parts)
+    return read_boxes(output, self._grid, parts, self.LEAST), looked(parts)
 
   def close(self) -> None:
     self._process.kill()  # at once: the driving model may be waiting for the chip

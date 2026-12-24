@@ -192,6 +192,7 @@ class PlannedStop:
 
 class Trail:
   """The road already driven: its sides, edges, lane lines and what lies between two yellow ones, every TRAIL_STEP meters, fixed to the ground."""
+  BEFORE = 5  # points put behind us when the view opens
   LINES = 4 + LANES + 2  # the road's left and right side, two edges, the lane lines, both sides of a turn lane or median
 
   def __init__(self):
@@ -238,7 +239,8 @@ class Trail:
 
   def record(self, sides: np.ndarray, slopes: np.ndarray, alpha: np.ndarray, kind: np.ndarray, along: np.ndarray) -> None:
     """``sides`` is where each line is beside the car now, in meters to the left; ``along`` where its dashes are."""
-    if self.filled == 0:
+    if self.filled == 0 or self.filled == self.BEFORE and self.travel - self._last < 0.05:
+      self.filled = 0  # not moved yet: what is seen gets clearer all the time
       for back in (15.0, 12.0, 9.0, 6.0, 3.0):  # the picture starts just ahead of the car; continue it a little
         self._push(*self._ground(np.full(self.LINES, -back), sides - slopes * back), alpha, kind, along - back)
       self._last = self.travel
@@ -698,6 +700,8 @@ class World:
     bend = float(np.clip(self.turn / max(self.speed, 2.0), -0.15, 0.15))
     past_x, past_y, alpha, kind, along = self.trail.behind(lines[:, 0], slopes, bend, now, kinds, clocks)
     along = along - whole[:, None]
+    driven = past_x[0][alpha[0] > 0.3]
+    self.mapped.end(float(-driven.min()) - 8.0 if len(driven) else 4.0)
     band(strips, ROW_ROAD_BEHIND, (past_x[0], past_y[0]), (past_x[1], past_y[1]), ROAD, np.minimum(alpha[0], alpha[1]), 0.0)
     band(strips, ROW_MEDIAN_BEHIND, (past_x[12], past_y[12]), (past_x[13], past_y[13]), kind[12], np.minimum(alpha[12], alpha[13]), along[12])
     ribbon(strips, ROW_EDGES_BEHIND, past_x[2:4], past_y[2:4], EDGE_HALF, EDGE, alpha[2:4], 0.0)

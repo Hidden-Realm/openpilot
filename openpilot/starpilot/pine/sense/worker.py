@@ -31,6 +31,7 @@ SLOWER_REMOTE = 1.25  # the same with a Chestnut or Jetlink, whose cable and own
 RESTS = 3  # after this many that helped the detector stays off until the view is opened again
 BIG_SETTLED = 10.0  # s a chestnut or Jetlink must have been driving before the graphics chip is used
 OPEN_ROAD = 8.0  # m/s from which what is far away matters more than what hangs high above a junction
+WIDE_SLOW, WIDE_FAST = 2, 3  # every how manieth look is through the wide camera: cars beside us, and what is close at a junction
 NARROW = 0.6  # focal length in picture widths from which a camera sees far
 MAX_AGE = 0.35  # s, the oldest picture worth reading
 
@@ -150,7 +151,8 @@ class Eyes:
       return 0.0
     b = min(b, path_x[-1])
     a = min(a, b - 6.0)
-    return math.atan2(float(np.interp(b, path_x, path_y) - np.interp(a, path_x, path_y)), b - a)
+    from_y, to_y = np.interp((a, b), path_x, path_y).tolist()
+    return math.atan2(to_y - from_y, b - a)
 
   def _yellow(self, x: float) -> float | None:
     """How far left the yellow line is that divides us from oncoming traffic, or None when there is none."""
@@ -168,15 +170,16 @@ class Eyes:
     if self._model is None:
       return heading, 0
     lines, sure = self._model[0], self._model[1]
-    left, right = (float(np.interp(max(x, 0.0), MODEL_X, lines[number])) for number in (1, 2))
-    if right - 0.3 < y < left + 0.3 and x < 60 and max(sure[1], sure[2]) > 0.4:
-      return heading, 1
+    if x < 60 and max(sure[1], sure[2]) > 0.4:
+      left, right = (float(np.interp(max(x, 0.0), MODEL_X, lines[number])) for number in (1, 2))
+      if right - 0.3 < y < left + 0.3:
+        return heading, 1
     if self.roads is not None and (mapped := self.roads.way(x, y)) is not None:
       return mapped
     line = self._yellow(x)
     if line is not None and y > line + 0.6:
       return heading, -1
-    return heading, int(line is not None and right - 6.0 < y < line)
+    return heading, int(line is not None and float(np.interp(max(x, 0.0), MODEL_X, lines[2])) - 6.0 < y < line)
 
   def _path(self, x: float) -> float | None:
     if self._model is None or x > self._model[4][-1]:
@@ -296,7 +299,7 @@ def run(sock: socket.socket, *, cameras_on: bool = True, boost: bool = False, ro
   turn, big_since = 0.0, None
   last_eof = 0
   next_paint = next_look = last_look = last_paint = 0.0
-  use_wide = False
+  looks = 0
   spent: dict[str, list[float]] = {"paint": [], "look": []}
   told = time.monotonic()
 
@@ -374,9 +377,9 @@ def run(sock: socket.socket, *, cameras_on: bool = True, boost: bool = False, ro
       say(note=f"detector resting: {throttle.reason}")
     if cameras_on and wait is not None and now >= next_look:
       view = picture
-      if use_wide and wide.is_connected():
+      looks += 1
+      if looks % (WIDE_FAST if speed > OPEN_ROAD else WIDE_SLOW) == 0 and wide.is_connected():
         view = _picture(wide, cameras["wide"]) or picture
-      use_wide = not use_wide
       leads = sm["modelV2"].leadsV3
       lead = (float(leads[0].x[0]), -float(leads[0].y[0]), float(leads[0].prob)) if len(leads) and len(leads[0].x) else None
       began = time.monotonic()

@@ -20,6 +20,7 @@ OUR_ROAD, OPPOSITE, ONE_WAY, RAMP, SMALL, LANE = 1, 2, 4, 8, 16, 32  # a road's 
 SURFACE, LEFT, MIDDLE, RIGHT = 8, 4, 2, 1  # what of it is there at a point
 LANE_WIDTH = 3.6
 EDGE_HALF, DASH_HALF, DOUBLE_HALF, WALK_HALF = 0.15, 0.13, 0.24, 1.3  # wider than real: they are far off to the side
+OWN_EDGE_HALF, OWN_DASH_HALF, OWN_DOUBLE_HALF = 0.09, 0.075, 0.20  # and these go on where the lines of the road that is seen end
 MOST_VERTICES = 60_000
 SETTLE, JUMP = 0.5, 6.0  # s over which a new place is taken on; m from which it is another place
 KEEP = 2.0  # s without a report before the map fades
@@ -77,24 +78,25 @@ def _where(there: np.ndarray) -> np.ndarray:
 
 def _markings(builder: _Builder, points, side, half, alpha, along, flags: int, mark: int, lanes: int) -> None:
   """The lines between a road's lanes, where it has ``lanes`` of them; 0 when nobody has counted."""
+  dash, double = (OWN_DASH_HALF, OWN_DOUBLE_HALF) if flags & OUR_ROAD else (DASH_HALF, DOUBLE_HALF)
   def line(offset: float, width: float, kind: int) -> None:
     builder.ribbon(points + side * offset, side, width, PAINT | kind | mark, alpha * (half - abs(offset) > 0.8), along)
   if flags & ONE_WAY:
     for number in range(1, lanes):
-      line((number - lanes / 2) * LANE_WIDTH, DASH_HALF, LEFT_DASHED | RIGHT_DASHED)
+      line((number - lanes / 2) * LANE_WIDTH, dash, LEFT_DASHED | RIGHT_DASHED)
     return
   if flags & RAMP or lanes == 1 or flags & LANE and lanes < 3:
     return  # a small street has no line in its middle
   # The files count both directions together. An odd one is a lane in the middle for turning left, as is usual in the US.
   turn = lanes >= 3 and lanes % 2
   if turn:
-    line(LANE_WIDTH / 2, DOUBLE_HALF, DOUBLE | YELLOW | RIGHT_DASHED)
-    line(-LANE_WIDTH / 2, DOUBLE_HALF, DOUBLE | YELLOW | LEFT_DASHED)
+    line(LANE_WIDTH / 2, double, DOUBLE | YELLOW | RIGHT_DASHED)
+    line(-LANE_WIDTH / 2, double, DOUBLE | YELLOW | LEFT_DASHED)
   else:
-    line(0.0, DOUBLE_HALF, DOUBLE | YELLOW)
+    line(0.0, double, DOUBLE | YELLOW)
   for number in range(1, lanes // 2):
     for sign in (1, -1):
-      line(sign * (number + turn / 2) * LANE_WIDTH, DASH_HALF, LEFT_DASHED | RIGHT_DASHED)
+      line(sign * (number + turn / 2) * LANE_WIDTH, dash, LEFT_DASHED | RIGHT_DASHED)
 
 
 def build(drawing: dict) -> Triangles | None:
@@ -118,8 +120,9 @@ def build(drawing: dict) -> Triangles | None:
                     np.broadcast_to(np.array(road.get("n", 0), int), len(points))))
   for points, side, half, there, surface, along, flags, mark, counted in painted:
     clear = 0.35 if flags & SMALL else 1.0
+    edge = OWN_EDGE_HALF if flags & OUR_ROAD else EDGE_HALF
     for bit, sign in ((LEFT, 1.0), (RIGHT, -1.0)):
-      builder.ribbon(points + side * (sign * (half - EDGE_HALF))[:, None], side, EDGE_HALF, EDGE | mark, surface * clear * (there & bit > 0), along)
+      builder.ribbon(points + side * (sign * (half - edge))[:, None], side, edge, EDGE | mark, surface * clear * (there & bit > 0), along)
     middle = surface * (there & MIDDLE > 0)
     if flags & SMALL:
       continue
@@ -221,6 +224,10 @@ class MapLayer:
   def begin(self, near: float, far: float) -> None:
     """Our own road is drawn from the map where what is seen of it ends: from ``near``, fully from ``far``, in meters ahead."""
     self.scene.near, self.scene.far = near, max(far, near + 0.5)
+
+  def end(self, back: float) -> None:
+    """And behind us, where we have not driven yet since the view was opened."""
+    self.scene.back = back
 
   def lights(self) -> list[Thing]:
     """Traffic lights known from the map; whether they are red it does not say, so they are dark."""

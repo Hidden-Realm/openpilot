@@ -443,3 +443,12 @@ def test_the_manager_runs_it_on_and_off_the_road():
   from openpilot.system.manager.process_config import managed_processes
   process = managed_processes["drive_server"]
   assert process.module == "openpilot.starpilot.drive_server.server" and process.should_run(True, None, None) and process.should_run(False, None, None)
+
+
+def test_the_newest_small_log_is_ready_before_it_is_asked_for(disk):
+  maker = server.Maker(SimpleNamespace(why=""))
+  maker._make_ready()
+  made = places.made(NEW) / bundle.QUICK
+  first = made.stat().st_mtime_ns
+  maker._make_ready()  # once is enough
+  assert made.stat().st_mtime_ns == first and not (places.made(OLD) / bundle.QUICK).exists()

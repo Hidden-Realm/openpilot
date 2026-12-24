@@ -62,6 +62,7 @@ class MapScene:
   alpha: float = 0.0
   near: float = 0.0  # m ahead from where our own road is drawn from the map
   far: float = 1.0
+  back: float = 1e3  # m behind us from where it is drawn from the map again
 
 
 @dataclass

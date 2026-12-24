@@ -66,14 +66,23 @@ def layout(width: int, height: int, far: tuple[float, float], shape: tuple[int, 
   return parts
 
 
+def _smaller(picture: np.ndarray, columns: int, rows: int) -> np.ndarray:
+  """By a whole number first, which is several times faster than by any other, and then the little that is left."""
+  tall, wide = picture.shape[:2]
+  times = min(wide // columns, tall // rows)
+  if times > 1:
+    picture = cv2.resize(picture[:tall // times * times, :wide // times * times], (wide // times, tall // times), interpolation=cv2.INTER_AREA)
+  left = picture.shape[1] / columns
+  return cv2.resize(picture, (columns, rows), interpolation=cv2.INTER_AREA if left > 1.2 else cv2.INTER_LINEAR)
+
+
 def shrink(y: np.ndarray, uv: np.ndarray, parts: list[Part], shape: tuple[int, int]) -> np.ndarray:
   """Those parts of a video frame as one small BGR picture. Shrinking before converting is several times cheaper."""
   small_y, small_uv = np.empty(shape, np.uint8), np.empty((shape[0] // 2, shape[1] // 2, 2), np.uint8)
   for part in parts:
     (x, top, wide, tall), (_, at, columns, rows) = part.source, part.target
-    way = cv2.INTER_AREA if wide > columns else cv2.INTER_LINEAR
-    small_y[at:at + rows] = cv2.resize(y[top:top + tall, x:x + wide], (columns, rows), interpolation=way)
-    small_uv[at // 2:(at + rows) // 2] = cv2.resize(uv[top // 2:(top + tall) // 2, x // 2:(x + wide) // 2], (columns // 2, rows // 2), interpolation=way)
+    small_y[at:at + rows] = _smaller(y[top:top + tall, x:x + wide], columns, rows)
+    small_uv[at // 2:(at + rows) // 2] = _smaller(uv[top // 2:(top + tall) // 2, x // 2:(x + wide) // 2], columns // 2, rows // 2)
   return cv2.cvtColorTwoPlane(small_y, small_uv, cv2.COLOR_YUV2BGR_NV12)
 
 
@@ -98,8 +107,9 @@ def anchors(shape: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
 def read_boxes(output: np.ndarray, grid, parts: list[Part], least: float) -> list[Found]:
   """The network's raw numbers as boxes in the full picture, the best of each overlapping group."""
   cells, scales = grid
-  output = np.asarray(output, np.float32).reshape(-1, 85)
-  score = output[:, 5 + COLUMNS] * output[:, 4:5]
+  output = np.asarray(output, np.float32).reshape(len(cells), -1)
+  kinds = output[:, 5:] if output.shape[1] == 5 + len(NAMES) else output[:, 5 + COLUMNS]  # trained for these kinds alone, or all of COCO's
+  score = kinds * output[:, 4:5]
   kind = score.argmax(axis=1)
   best = score[np.arange(len(score)), kind]
   keep = np.flatnonzero(best > least)

@@ -260,7 +260,7 @@ def file(path: Path, own: Iterable[str] | None = None) -> bytes:
           raw = b"".join(iter(lambda: reader.read(1 << 20), b""))
         except zstandard.ZstdError as error:
           raise ValueError(str(error)) from error
-      return zstandard.ZstdCompressor(level=6).compress(log(raw, own))
+      return zstandard.ZstdCompressor(level=3).compress(log(raw, own))
     if path.suffix == ".bz2":
       import bz2
 
