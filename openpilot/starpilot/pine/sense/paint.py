@@ -27,6 +27,7 @@ LANE = (2.6, 4.5)  # m between two lines of one lane
 FURTHER = np.arange(1.6, 9.51, 0.1)  # m beyond the outermost line the model is sure of
 SURE = 0.30  # model probability of a line that others may be counted from
 CONFIRM = 14.0  # m the car must drive past a further line before it is believed
+LASTS = 15.0  # m another style must be seen for before a line gets it
 CONTRAST = 7.0  # brightness steps a line must stand out by
 
 # Style bits
@@ -78,7 +79,7 @@ def pattern(paint: np.ndarray, seen: np.ndarray) -> tuple[str, float, float]:
     return "", 0.0, 0.0
   on = paint[known] / seen[known]
   share = float(on.mean())
-  if share > 0.74:
+  if share > 0.82:
     return "solid", 0.0, 0.0
   if share > 0.06:
     # Dashes repeat. Spacing differs from road to road (7 m in towns, 12 to 15 m on highways), so try them all.
@@ -86,7 +87,8 @@ def pattern(paint: np.ndarray, seen: np.ndarray) -> tuple[str, float, float]:
     waves = WAVES[:, :len(paint)][:, known] @ values
     strength = np.abs(waves) / max(float(np.sqrt((values ** 2).sum() * known.sum() / 2)), 1e-6)
     best = int(strength.argmax())
-    if strength[best] > 0.50 and share < 0.68:
+    # At speed and in the dark dashes run into each other: then their rhythm must be all the clearer.
+    if strength[best] > (0.50 if share < 0.68 else 0.70):
       return "dashed", float(PERIODS[best]), float(-np.angle(waves[best]) / (2 * np.pi) * PERIODS[best]) % float(PERIODS[best])
   return ("solid", 0.0, 0.0) if share > 0.58 else ("", 0.0, 0.0)
 
@@ -100,6 +102,7 @@ class Line:
   style: int | None = None
   period: float = 12.2  # m between dashes
   phase: float = 0.0  # m along the road to the middle of a dash
+  since: float | None = None  # where on the road it began to look like another style
   # Further lines only: which model line it is counted from, how far beyond it, and for how many meters it has been there.
   base: int = 0
   offset: float = 0.0
@@ -311,7 +314,13 @@ class PaintReader:
       style |= (LEFT_DASHED | RIGHT_DASHED) * (sides[0][0] == "dashed" or sides[1][0] == "dashed")
     if line.yellow > 0.1 or line.yellow > -0.1 and line.style is not None and line.style & YELLOW:
       style |= YELLOW
-    line.style = style
+    if line.style is None or style == line.style:
+      line.since = None
+    elif line.since is None:
+      line.since = self.travel
+    if line.since is not None and self.travel - line.since < LASTS:
+      return
+    line.style, line.since = style, None
     for kind, period, shift in sides:
       if kind == "dashed":
         line.period, line.phase = period, (tape.start + a) * STEP + shift

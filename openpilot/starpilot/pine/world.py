@@ -70,6 +70,8 @@ BLINK_SECONDS = 0.72
 OUT_OF_SIGHT = 124.0  # m, past the end of the fog
 TRAIL_STEP = 3.0  # m between remembered points of the road behind
 JOIN = 18.0  # m behind the car over which the remembered road blends into what is seen now
+IN_OUR_LANE = 1.2  # m from our path that the middle of a vehicle in our way is at most
+NEVER_BLIND = 8.0  # m/s from which the driving model surely follows whatever is in front of us
 LINE_JUMP = 1.3  # m sideways between two looks at a line: it is a different line
 HIGHWAY = 31.0  # m/s at which the view has fully pulled back
 MOVING = 1.5  # m/s
@@ -516,12 +518,23 @@ class World:
     taken = [(OWN_X, 0.0, 0.0, OWN_LENGTH, 1.83)]
     if self.lead.fade > 0.02:
       self._match_lead(dt)
+      self._nothing_before_lead()
     if self.lead.fade > 0.3:
       x = self.lead.x + LENGTHS[self.lead_kind] / 2
       taken.append((x, self.lead.y, self._heading(x), LENGTHS[self.lead_kind], WIDTHS[self.lead_kind]))
     else:
       self._lead_votes = 0.0
     self.seen.make_room(taken)
+
+  def _nothing_before_lead(self) -> None:
+    """The driving model watches our own lane far better than the camera reader does. When it follows a car well ahead,
+    a vehicle the reader puts in our lane before that one is something else, at a wrong distance."""
+    if self.lead.fade < 0.9 or self.speed < NEVER_BLIND:
+      return
+    for seen in self.seen.known.values():
+      if 0 < seen.x < 0.7 * self.lead.x and seen.kind in LENGTHS and not seen.instead and \
+         abs(seen.y - float(np.interp(seen.x, DISTANCE, self._path))) < IN_OUR_LANE:
+        seen.hidden = True
 
   def _yellow_line(self):
     """Where the yellow line between us and oncoming traffic runs, if one is clearly seen: a function of the distance ahead."""

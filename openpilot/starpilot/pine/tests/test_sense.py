@@ -697,3 +697,53 @@ def test_a_report_with_a_broken_number_loses_that_thing_only():
   seen = SeenThings()
   seen.report(things, 0.1, 10.0, 0.0)
   assert list(seen.known) == [1]
+
+
+def test_a_yellow_line_beyond_white_ones_is_solid():
+  for own, dashed in ((BOTH, False), (BOTH | YELLOW, True)):
+    marks = Markings()
+    marks.report([(1, 0.0, own, 12.2, 0.0), (1, 3.6, BOTH | YELLOW, 12.2, 0.0)], 0.0)
+    assert bool(marks.style[4] & BOTH) == dashed and marks.style[4] & YELLOW
+
+
+def test_dashes_that_run_into_each_other_are_still_dashes():
+  places = np.arange(128) * paint.STEP
+  smeared = np.where(places % 15.0 < 11.0, 1.0, 0.15)  # three quarters painted, as seen at speed
+  seen = np.ones(128, np.float32)
+  assert paint.pattern(smeared, seen)[0] == "dashed"
+  noise = np.random.default_rng(3)
+  for _ in range(50):  # worn, but without any rhythm
+    worn = np.repeat(noise.random(32) < 0.76, 4).astype(float)
+    if worn.mean() > 0.70:
+      assert paint.pattern(worn, seen)[0] == "solid"
+
+
+def test_a_line_does_not_change_its_style_for_a_moment():
+  reader, line = PaintReader(), paint.Line()
+  def drive_on(meters, dashed):
+    for _ in range(round(meters / 2)):
+      reader.move(2.0)
+      line.tape.move_to(int(np.floor((reader.travel - 50.0) / paint.STEP)))
+      line.tape.seen[:] = 1.0
+      line.tape.paint[:] = ((line.tape.start + np.arange(paint.TAPE)) * paint.STEP % 12.0 < 4.0 if dashed else np.ones(paint.TAPE, bool))[:, None]
+      reader._judge(line)
+  drive_on(10, True)
+  assert line.style == BOTH
+  drive_on(paint.LASTS - 2, False)
+  assert line.style == BOTH
+  drive_on(6, True)
+  drive_on(paint.LASTS - 2, False)
+  assert line.style == BOTH
+  drive_on(6, False)
+  assert line.style == 0
+
+
+@pytest.mark.parametrize("x, y, speed, followed, shown", [(25.0, 0.8, 25.0, 80.0, False), (25.0, 3.4, 25.0, 80.0, True), (70.0, 0.8, 25.0, 80.0, True),
+                                                          (25.0, 0.8, 4.0, 80.0, True), (25.0, 0.8, 25.0, None, True)])
+def test_nothing_stands_between_us_and_the_car_the_driving_model_follows(x, y, speed, followed, shown):
+  world = World()
+  car = {"id": 7, "kind": "car", "x": x, "y": y, "yaw": 0.0, "z": 0.0, "vx": speed, "vy": 0.0, "lamp": "", "moving": True}
+  for _ in range(40):
+    world.update(0.05, speed=speed, model=model(), lead=None if followed is None else (followed, 0.0, speed, 0.0),
+                 sense={"lines": [], "things": [car]}, sense_age=0.1)
+  assert (world.seen.known[7].fade > 0.5) == shown

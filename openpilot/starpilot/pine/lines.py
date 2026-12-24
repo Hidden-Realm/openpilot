@@ -62,6 +62,10 @@ class Markings:
         if self.base[row] != number or abs(self.offset[row] - offset) > 1.3 or self.fade[row] < 0.02:
           self.base[row], self.offset[row] = number, offset
         self._goal[row], self._there[row] = offset, True
+        if first == 4 and style is not None and style & YELLOW and not style & DOUBLE and self.style[1] is not None and not self.style[1] & YELLOW:
+          # Beyond a white line of our own direction it is where the road ends or oncoming traffic begins: nobody crosses it,
+          # and what looks like gaps from two lanes away is wear.
+          style &= ~(LEFT_DASHED | RIGHT_DASHED)
         self._paint(row, style, period, middle)
 
   def _paint(self, row: int, style: int | None, period: float, middle: float) -> None:
