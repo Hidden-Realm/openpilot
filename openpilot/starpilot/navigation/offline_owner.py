@@ -15,7 +15,7 @@ from openpilot.starpilot.navigation.offline_roads import (
   FREE_TILES_PER_MONTH, MAX_AREAS, STATUS_STALE_SECONDS, OfflineState,
 )
 
-ACTIONS = {"addArea": {"area"}, "deleteArea": {"id"}, "settings": {"patch"}}
+ACTIONS = {"addArea": {"area"}, "deleteArea": {"id"}, "settings": {"patch"}, "deleteState": {"token"}}
 
 
 class OfflineMapsOwner:
@@ -35,6 +35,8 @@ class OfflineMapsOwner:
     for area in self.state.areas():
       row = progress.get(area["id"]) if running else None
       areas.append({**area, "progress": row if isinstance(row, dict) else None})
+    under_way = status.get("states") if running and isinstance(status.get("states"), dict) else {}
+    states = [{"token": row["token"], "name": row["name"], "progress": under_way.get(row["token"])} for row in self.state.states()]
     position = None
     if self.position is not None:
       try:
@@ -45,7 +47,7 @@ class OfflineMapsOwner:
         position = None
     usage = status.get("usage") if isinstance(status.get("usage"), dict) else None
     return {
-      "areas": areas, "settings": self.state.settings(), "position": position,
+      "areas": areas, "states": states, "settings": self.state.settings(), "position": position,
       "service": {"running": running, "network": status.get("network") if running else None,
                   "failure": status.get("failure") if running else None, "noSpace": bool(status.get("noSpace")) and running,
                   "hasKey": status.get("hasKey") if running else None},
@@ -65,6 +67,8 @@ class OfflineMapsOwner:
       self.state.add_area(payload["area"])
     elif payload["action"] == "deleteArea":
       self.state.delete_area(payload["id"])
+    elif payload["action"] == "deleteState":
+      self.state.delete_state(payload["token"])
     else:
       self.state.set_settings(payload["patch"])
     return self.snapshot()

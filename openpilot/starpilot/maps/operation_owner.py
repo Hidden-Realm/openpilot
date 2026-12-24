@@ -344,11 +344,12 @@ class MapSnapshotOperationOwner:
   """One active prepare/select transaction with independent parked authority."""
 
   def __init__(self, *, root: Path | None = None, marker: Path | None = None, catalog=None,
-               parked=None, selected=None, execute=None, package_ready=None, snapshot_info=None):
+               parked=None, selected=None, execute=None, package_ready=None, snapshot_info=None, roads=None):
     self.root = offline_root() if root is None else root
     self.marker = marker
     self._catalog_loader = _catalog if catalog is None else catalog
     self._parked = (lambda: False) if parked is None else parked
+    self._roads = roads  # called with a downloaded region, for the roads that the 3D view draws
     self._inventory = None
     self._selected = self._disk_generation if selected is None else selected
     self._snapshot_info = self._disk_snapshot_info if snapshot_info is None else snapshot_info
@@ -776,6 +777,11 @@ class MapSnapshotOperationOwner:
       with self._lock:
         self._status.update(state='completed', selectedGeneration=prepared, errorCode=None)
         self._persist()
+      if self._roads is not None:
+        try:
+          self._roads(token)
+        except (OSError, ValueError):
+          pass  # the maps are there; only the 3D view's roads are not downloaded ahead
     except Exception as error:
       code = error.code if isinstance(error, OperationError) else 'process_failed'
       try:
@@ -895,6 +901,15 @@ def maps_slc_available() -> bool:
     except (OSError, ValueError, OperationError):
       return False
 
+def _keep_roads(token: str) -> None:
+  """navtilesd downloads the Mapbox roads of a region whose maps have just been downloaded."""
+  from openpilot.starpilot.navigation.offline_roads import MAX_AREA_TILES, OfflineState
+  from openpilot.starpilot.navigation.state_roads import state_bounds, tile_count
+  found = state_bounds(token, Path(BASEDIR))
+  if found is not None and tile_count(found[1]) <= MAX_AREA_TILES:
+    OfflineState().add_state(token, *found)
+
+
 def main() -> None:
   if sys.platform != 'linux':
     raise MapOperationUnavailable('managed map owner requires Linux')
@@ -904,7 +919,7 @@ def main() -> None:
   try:
     evidence.parked()
     _owned_socket_dir(SOCKET_PATH)
-    owner = MapSnapshotOperationOwner(marker=SOCKET_PATH.parent / 'operation-status.json', parked=evidence.parked)
+    owner = MapSnapshotOperationOwner(marker=SOCKET_PATH.parent / 'operation-status.json', parked=evidence.parked, roads=_keep_roads)
     try:
       serve(owner)
     finally:

@@ -242,14 +242,18 @@ def stored_roads():
   from openpilot.starpilot.navigation.road_detail import decode
   from openpilot.starpilot.navigation.road_tiles import TileFormatError
   from openpilot.starpilot.system.starport.drive_view.sense.roadmap import RoadMap
+  from openpilot.starpilot.navigation.state_roads import StateRoads
   store = TileStore()
+  states = StateRoads(store.root)
 
   def load(key):
     raw = store.read_detail(key)
     try:
-      return decode(raw) if raw is not None else None
+      if raw is not None:
+        return decode(raw)
     except TileFormatError:
-      return None
+      pass
+    return states.tile(key)  # roads without driveways, crosswalks and lights are better than none
 
   def missing() -> str:
     status = OfflineState(store.root).status() or {}
@@ -257,7 +261,7 @@ def stored_roads():
       return "no Mapbox key"
     return {"key": "Mapbox key refused", "budget": "free map data used up", "server": "Mapbox does not answer"}.get(
       status.get("failure"), "no map here and offline" if status.get("network") == "offline" else "no map downloaded here")
-  return RoadMap(load, missing)
+  return RoadMap(load, missing, states.counted)
 
 
 def run(sock: socket.socket, *, cameras_on: bool = True, boost: bool = False, roads_on: bool = True) -> None:

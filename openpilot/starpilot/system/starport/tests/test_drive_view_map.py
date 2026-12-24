@@ -124,7 +124,7 @@ def test_a_junction_has_no_lines_across_it_and_the_other_side_is_known():
   drawing = town_map.drawing(own, start, 1, 5.5, 3)
   ours, = (road for road in drawing["roads"] if road["f"] & OUR_ROAD)
   other, = (road for road in drawing["roads"] if road["f"] & OPPOSITE)
-  assert other["n"] == 3 and max(other["w"]) == 55
+  assert set(other["n"]) == {3} and max(other["w"]) == 55
   points, there = np.array(ours["p"]).reshape(-1, 2) / 10, np.array([int(item, 16) for item in ours["m"]])
 
   def at(x):
@@ -135,6 +135,59 @@ def test_a_junction_has_no_lines_across_it_and_the_other_side_is_known():
   assert at(40) & RIGHT  # a driveway is no junction
   (x, y, way), = drawing["lights"]  # one for the whole junction, at our right
   assert 88 < x < 100 and -8 < y < -5 and way == 0
+
+
+# How many lanes
+
+def counts(*roads):
+  """(class, one-way, lanes, start, end) in meters, as ``StateRoads.counted`` gives them."""
+  scale, (ax, ay) = meters_per_tile(HERE[0]), world_xy(*HERE)
+  ends = [np.array([(ax + roads[row][at][0] / scale, ay - roads[row][at][1] / scale) for row in range(len(roads))]) for at in (3, 4)]
+  return (*ends, np.array([road[2] for road in roads]), np.array([road[0] for road in roads]), np.array([road[1] for road in roads]))
+
+
+def test_lanes_are_drawn_where_they_are_counted():
+  counted = counts((PRIMARY, True, 2, (-900, 1), (90, 1)), (PRIMARY, True, 4, (90, 1), (900, 1)), (PRIMARY, True, 3, (900, 25), (-900, 25)),
+                   (STREET, False, 5, (101, -400), (101, 400)), (STREET, False, 7, (-50, -3), (-40, -3)))
+  town_map = Roads({KEY: HIGHWAY}, HERE, np.array((0.0, 0.0)), 1, counted)
+  own = next(number for number, chain in enumerate(town_map.chains) if chain.name == "72" and chain.ways[0][0] > 0)
+  start = float(np.interp(0, town_map.chains[own].points[:, 0], town_map.chains[own].along))
+  assert town_map.chains[own].half[0] == pytest.approx(2 * 1.8 + 0.4) and town_map.chains[own].half[-1] == pytest.approx(4 * 1.8 + 0.4)
+
+  def road(drawing, chosen):
+    return next(road for road in drawing["roads"] if chosen(road))
+  drawing = town_map.drawing(own, start, 1, 5.0, 2)
+  ours = road(drawing, lambda one: one["f"] & OUR_ROAD)
+  points = np.array(ours["p"]).reshape(-1, 2) / 10
+  assert set(ours["n"]) == {2, 4} and [ours["n"][abs(points[:, 0] - x).argmin()] for x in (-50, 70, 110, 160)] == [2, 2, 4, 4]
+  assert ours["w"][abs(points[:, 0] + 50).argmin()] == 50 and ours["w"][abs(points[:, 0] - 160).argmin()] == 86  # as seen, and two lanes more
+  assert set(road(drawing, lambda one: one["f"] & OPPOSITE)["n"]) == {3}
+  cross = road(drawing, lambda one: set(one["n"]) == {5})
+  assert max(cross["w"]) == round(10 * (5 * 1.8 + 0.4))
+  # The cameras are right about the road here; farther on the map says.
+  assert set(road(town_map.drawing(own, start, 1, 5.0, 3), lambda one: one["f"] & OUR_ROAD)["n"]) == {3, 4}
+  # A turn lane between yellow lines that are broken on the inside, and two lanes on each side.
+  kinds = build({"roads": [cross], "walks": []}).vertices
+  yellow = kinds[(kinds[:, 5].astype(int) & (PAINT | YELLOW | DOUBLE)) == PAINT | YELLOW | DOUBLE]
+  assert {int(kind) & 3 for kind in yellow[:, 5]} == {1, 2}
+  white = kinds[(kinds[:, 5].astype(int) & (PAINT | YELLOW)) == PAINT]
+  middle = np.array(cross["p"]).reshape(-1, 2)[:, 0].mean() / 10
+  assert set(np.round(abs(white[:, 0] - middle), 0)) == {5.0, 6.0}  # 5.4 m, with half a line's width
+
+
+def test_a_state_map_gives_way_to_mapbox_when_that_arrives():
+  first, second = town((PRIMARY, True, "72", [(-900, 0), (900, 0)])), town((PRIMARY, True, "72", [(-900, 0), (900, 0)]))
+  second.day = 20_800
+  given = [first]
+  found = RoadMap(lambda key: given[-1] if key == KEY else None)
+  assert found._tile(KEY) is first
+  given.append(second)
+  assert found._tile(KEY) is first
+  found.clock += 21
+  assert found._tile(KEY) is second
+  given.append(None)
+  found.clock += 100
+  assert found._tile(KEY) is second
 
 
 # The car on it

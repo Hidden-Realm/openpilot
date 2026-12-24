@@ -11,6 +11,8 @@ about the same roads (``road_detail``). Both come from one download and are kept
 State files beside them:
   areas/<id>.json   Galaxy writes definitions; navtilesd updates refresh times under the shared lock
   settings.json     save-as-you-drive (Galaxy writes)
+  states.json       states whose roads are kept (the map operation owner and Galaxy write, navtilesd dates them)
+  osm/              OpenStreetMap's roads with lane counts, see state_roads.py
   status.json       download progress, sizes, network and usage (navtilesd writes)
   driven-days.json  on how many days each tile was driven through (navtilesd writes)
 """
@@ -39,7 +41,7 @@ DRIVEN_MAX_BYTES = 600 * 1024 * 1024
 SAVED_MAX_BYTES = 3 * 1024 ** 3
 MIN_FREE_BYTES = 1024 ** 3                 # never fill /data for a map
 AVERAGE_DOWNLOAD_BYTES = 38_000            # a z14 Mapbox Streets tile, all layers
-AVERAGE_STORED_BYTES = 6_500               # the same tile reduced to road lines
+AVERAGE_STORED_BYTES = 12_000              # the same tile reduced to road lines, and the details for the 3D view
 AREA_MIN_RADIUS_KM, AREA_MAX_RADIUS_KM, AREA_DEFAULT_RADIUS_KM = 2.0, 200.0, 25.0
 MAX_AREAS = 24
 AREA_REFRESH_SECONDS = 120 * 24 * 3600
@@ -49,7 +51,9 @@ UNUSED_DAYS_PER_VISIT, UNUSED_DAYS_MOST = 30, 720  # and this much later for eve
 STATUS_STALE_SECONDS = 20.0
 FREE_TILES_PER_MONTH = 200_000             # Mapbox Vector Tiles API free tier
 MAX_AREA_TILES = int(FREE_TILES_PER_MONTH * 0.99)  # bound planning memory as well as a month's downloads
+MAX_STATES = 60
 _ID = re.compile(r"[0-9a-f]{32}\Z")
+_TOKEN = re.compile(r"[a-z_]{2,16}\.[A-Za-z0-9_-]{1,64}\Z")
 
 
 def roads_root() -> Path:
@@ -475,6 +479,39 @@ class OfflineState:
     with self._exclusive():
       if path.is_file():
         write_json(path, {**{k: v for k, v in area.items() if k != "id"}, "refreshed": _wall() if when is None else when})
+
+  # States chosen for the speed limit maps: their Mapbox roads are downloaded with them
+
+  def states(self) -> list[dict]:
+    value = read_json(self.root / "states.json", 1 << 16)
+    found = []
+    for row in value if isinstance(value, list) else ():
+      try:
+        token, bounds = row["token"], [float(edge) for edge in row["bounds"]]
+        if (isinstance(token, str) and _TOKEN.fullmatch(token) and len(bounds) == 4 and all(map(math.isfinite, bounds)) and
+            -84 <= bounds[0] < bounds[2] <= 84 and -180 <= bounds[1] < bounds[3] <= 180):
+          refreshed = row.get("refreshed", 0)
+          found.append({"token": token, "name": str(row.get("name") or token)[:80], "bounds": bounds,
+                        "refreshed": refreshed if type(refreshed) in (int, float) and math.isfinite(refreshed) else 0})
+      except (KeyError, TypeError, ValueError):
+        continue
+    return found[:MAX_STATES]
+
+  def add_state(self, token: str, name: str, bounds: list[float]) -> None:
+    with self._exclusive():
+      states = [row for row in self.states() if row["token"] != token]
+      if len(states) < MAX_STATES and _TOKEN.fullmatch(token):
+        write_json(self.root / "states.json", [*states, {"token": token, "name": name, "bounds": bounds, "refreshed": 0}])
+
+  def delete_state(self, token: Any) -> None:
+    if not isinstance(token, str) or not _TOKEN.fullmatch(token):
+      raise ValueError("Unknown state")
+    with self._exclusive():
+      write_json(self.root / "states.json", [row for row in self.states() if row["token"] != token])
+
+  def mark_state(self, token: str, when: float) -> None:
+    with self._exclusive():
+      write_json(self.root / "states.json", [{**row, "refreshed": when} if row["token"] == token else row for row in self.states()])
 
   def settings(self) -> dict:
     value = read_json(self.root / "settings.json", 4096)

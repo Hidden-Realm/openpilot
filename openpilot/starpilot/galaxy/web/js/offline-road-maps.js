@@ -9,7 +9,7 @@ import { sliderFill } from "./slider.js"
 // Road-line maps for the Android Auto overlay: areas saved on the comma, save-as-you-drive, and the downloader's progress.
 const object = (value) => !!value && typeof value === "object" && !Array.isArray(value)
 const finite = (value) => typeof value === "number" && Number.isFinite(value)
-const STATES = new Set(["queued", "downloading", "waiting_wifi", "complete", "incomplete", "no_space"])
+const STATES = new Set(["queued", "downloading", "waiting_wifi", "complete", "incomplete", "no_space", "waiting_month"])
 const KM_PER_MILE = 1.609344
 const START_ZOOM = 12  // a few miles across: streets readable, a typical area still fits after zooming out
 
@@ -45,7 +45,10 @@ export function validOffline(data) {
     object(constants) && ["minRadiusKm", "maxRadiusKm", "defaultRadiusKm", "averageDownloadBytes", "averageStoredBytes", "maxAreas"].every((key) => finite(constants[key])) &&
     data.areas.every((area) => point(area) && typeof area.id === "string" && /^[0-9a-f]{32}$/.test(area.id) &&
       typeof area.name === "string" && area.name.length <= 80 && finite(area.radiusKm) &&
-      (area.progress === null || object(area.progress) && STATES.has(area.progress.state) && finite(area.progress.total) && finite(area.progress.done)))
+      (area.progress === null || object(area.progress) && STATES.has(area.progress.state) && finite(area.progress.total) && finite(area.progress.done))) &&
+    (data.states === undefined || Array.isArray(data.states) && data.states.length <= 64 && data.states.every((state) => object(state) &&
+      typeof state.token === "string" && typeof state.name === "string" && (state.progress === null || object(state.progress) &&
+        STATES.has(state.progress.state) && finite(state.progress.total) && finite(state.progress.done))))
 }
 
 export function areaLabel(area) {
@@ -54,7 +57,8 @@ export function areaLabel(area) {
   const percent = progress.total ? Math.floor(progress.done / progress.total * 100) : 0
   return ({
     queued: "Queued", downloading: `Downloading · ${percent}%`, waiting_wifi: `Waiting for Wi-Fi · ${percent}%`,
-    complete: "Saved for offline", incomplete: `${progress.failed} tiles missing · retries later`, no_space: "Storage full"
+    complete: "Saved for offline", incomplete: `${progress.failed} tiles missing · retries later`, no_space: "Storage full",
+    waiting_month: `Paused until the 1st · ${percent}%`
   })[progress.state]
 }
 
@@ -237,6 +241,10 @@ export const OfflineRoadMapsPanel = {
       const data = await this.client.action({ action: "addArea", area: { ...this.point, radiusKm: Number(this.radiusKm), name: this.name.trim() } })
       if (data) { this.point = null; this.name = ""; this.notice = "Area saved. It downloads on Wi-Fi; you can leave this page." }
     },
+    async removeState(state) {
+      this.confirmDelete = null
+      await this.client.action({ action: "deleteState", token: state.token })
+    },
     async remove(area) {
       this.confirmDelete = null
       await this.client.action({ action: "deleteArea", id: area.id })
@@ -266,7 +274,21 @@ export const OfflineRoadMapsPanel = {
             </div>
           </li>
         </ul>
-        <p v-else-if="data" class="gx-note">No offline areas yet.{{ data.settings.saveDriven ? ' Road lines are saved while the map overlay is on.' : ' Turn on Save roads as you drive to retain road lines along your drives.' }}</p>
+        <p v-else-if="data && !data.states?.length" class="gx-note">No offline areas yet.{{ data.settings.saveDriven ? ' Road lines are saved while the map overlay is on.' : ' Turn on Save roads as you drive to retain road lines along your drives.' }}</p>
+        <template v-if="data?.states?.length">
+          <p class="gx-note">States you added under Speed Limit &amp; Lane Maps. Their Mapbox roads download on Wi-Fi while parked, after everything else.</p>
+          <ul class="gx-offline-roads__areas" aria-label="Saved states">
+            <li v-for="state in data.states" :key="state.token" class="gx-list-row">
+              <div class="gx-offline-roads__area"><strong>{{ state.name }}</strong><small>{{ areaLabel(state) }}</small>
+                <div v-if="state.progress && state.progress.state !== 'complete'" class="gx-offline-roads__bar"><i :style="{ width: (state.progress.total ? state.progress.done / state.progress.total * 100 : 0) + '%', background: 'var(--primary)' }"></i></div></div>
+              <div class="gx-navigation__actions">
+                <button v-if="confirmDelete !== state.token" type="button" class="gx-btn gx-btn--tonal gx-offline-roads__remove" :aria-label="'Remove roads of ' + state.name" @click="confirmDelete = state.token">Remove</button>
+                <template v-else><button type="button" class="gx-btn gx-btn--text" @click="confirmDelete = null">Cancel</button>
+                  <button type="button" class="gx-btn gx-btn--danger" :aria-label="'Confirm removing roads of ' + state.name" @click="removeState(state)">Confirm</button></template>
+              </div>
+            </li>
+          </ul>
+        </template>
         <p v-if="data?.route" class="gx-note">Active route: {{ data.route.done }} of {{ data.route.total }} corridor tiles checked.</p>
       </template>
     </section>

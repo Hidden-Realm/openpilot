@@ -8,6 +8,9 @@ a frame. Priorities, highest first:
   2. The active route's corridor.
   3. Offline areas, only on Wi-Fi or Ethernet.
   4. For the 3D view, everything within a drive of where the car is parked, only on Wi-Fi or Ethernet.
+  5. The states chosen for the speed limit maps, only on Wi-Fi or Ethernet, with what the month has left.
+
+Beside them it keeps OpenStreetMap's roads around the car, which have the lane counts, see ``state_roads``.
 
 Every request counts toward the month's Mapbox usage shown in Galaxy.
 """
@@ -31,9 +34,10 @@ from openpilot.starpilot.navigation.offline_roads import (
   AREA_REFRESH_SECONDS, CACHE_MAX_BYTES, DAY, DRIVEN_MAX_BYTES, SAVED_MAX_BYTES, DrivenDays, OfflineState, TileStore, Usage, area_tiles,
   read_json, write_json,
 )
+from openpilot.starpilot.navigation.state_roads import StateRoadsKeeper, cell_of, cell_path, tiles_across
 from openpilot.starpilot.navigation.road_detail import SUFFIX, encode, read_tile
 from openpilot.starpilot.navigation.road_tiles import (
-  DATA_ZOOM, MAX_DOWNLOAD_BYTES, MVT_URL, TileFormatError, TileKey, corridor_tiles, encode_road_tile,
+  DATA_ZOOM, MAX_DOWNLOAD_BYTES, MVT_URL, TileFormatError, TileKey, corridor_tiles, encode_road_tile, lat_lon,
   meters_per_tile, tiles_in_radius, world_xy,
 )
 
@@ -52,6 +56,8 @@ HOME_MOVED_M = 4000.0           # parked this far from last time: look again
 HOME_AGAIN_S = 6 * 3600.0
 HOME_BUDGET = 0.5               # of the month's free tiles, after which only what is needed right now is fetched
 DRIVEN_THROUGH_M = 300.0
+STATE_BUDGET = 0.8              # of the month's free tiles; the rest is for driving
+STATE_LOOKS = 400               # tiles found on the comma that one step passes over
 
 
 @dataclass
@@ -196,6 +202,36 @@ class AreaProgress:
       return
 
 
+class StateProgress:
+  """Walks the tiles of one state, west to east, without those that the state map says have no roads."""
+
+  def __init__(self, state: dict, has_roads: Callable[[TileKey], bool], refresh: bool):
+    self.state, self.has_roads, self.refresh = state, has_roads, refresh
+    self.x0, self.x1, self.y0, self.y1 = tiles_across(state["bounds"])
+    self.total = (self.x1 - self.x0 + 1) * (self.y1 - self.y0 + 1)
+    self.index = self.done = self.failed = 0
+    self.finished = bool(state["refreshed"]) and not refresh
+    if self.finished:
+      self.index = self.done = self.total
+    self.recorded = self.finished
+    self.retry_after = 0.0
+
+  def key(self) -> TileKey | None:
+    if self.index >= self.total:
+      return None
+    column, row = divmod(self.index, self.y1 - self.y0 + 1)
+    return TileKey(DATA_ZOOM, self.x0 + column, self.y0 + row)
+
+  def holds(self, key: TileKey) -> bool:
+    return self.x0 <= key.x <= self.x1 and self.y0 <= key.y <= self.y1
+
+  def next(self, passed: bool) -> None:
+    self.index += 1
+    self.done += passed
+    self.failed += not passed
+    self.finished = self.index >= self.total
+
+
 def _shape(area: dict) -> tuple:
   return area["latitude"], area["longitude"], area["radiusKm"]
 
@@ -229,6 +265,11 @@ class TileDaemon:
     self.near_key: tuple | None = None
     self.progress: dict[str, AreaProgress] = {}
     self.known_areas: dict[str, dict] = {}
+    self.states: dict[str, StateProgress] = {}
+    self.empty_cells: dict[tuple[int, int], bool] = {}
+    self.state_maps: Path | None = None
+    self.empty_paths: set[str] = set()
+    self.keeper = StateRoadsKeeper(self.store.root, _state_maps_root())
     self.home: deque[TileKey] = deque()
     self.home_at: tuple[float, float] | None = None
     self.home_done = -math.inf
@@ -305,6 +346,40 @@ class TileDaemon:
       if progress is None or _shape(progress.area) != _shape(area) or retry:
         self.progress[area_id] = AreaProgress(area, self.store, refresh=stale)
     self.known_areas = areas
+    self._plan_states()
+
+  def _plan_states(self) -> None:
+    states = {state["token"]: state for state in self.state.states()}
+    for token in [token for token in self.states if token not in states]:
+      del self.states[token]
+      self.sweep_needed = True
+    for token, state in states.items():
+      progress = self.states.get(token)
+      stale = bool(state["refreshed"]) and self.wall() - state["refreshed"] > AREA_REFRESH_SECONDS
+      again = progress is not None and progress.finished and (
+        not state["refreshed"] and progress.recorded or progress.recorded and stale or progress.failed and self.clock() >= progress.retry_after)
+      if progress is None or again:
+        self.states[token] = StateProgress(state, self._has_roads, stale)
+
+  def _has_roads(self, key: TileKey) -> bool:
+    """False only where the downloaded state map says that there are none, such as at sea."""
+    maps = self.keeper.downloaded()
+    if maps != self.state_maps:
+      self.state_maps, self.empty_cells = maps, {}
+      receipt = read_json(maps / "receipt.json", 64 << 20) if maps is not None else None
+      try:
+        self.empty_paths = {tile["path"] for tile in receipt["tiles"] if tile["empty"]}
+      except (KeyError, TypeError):
+        self.empty_paths = set()
+    if not self.empty_paths:
+      return True
+    for dx, dy in ((0.001, 0.001), (0.999, 0.001), (0.001, 0.999), (0.999, 0.999)):
+      cell = cell_of(*lat_lon(key.x + dx, key.y + dy))
+      if cell not in self.empty_cells:
+        self.empty_cells[cell] = cell_path(cell) in self.empty_paths
+      if not self.empty_cells[cell]:
+        return True
+    return False
 
   def _plan_home(self, env: Environment) -> None:
     """Parked on Wi-Fi: get what the next drive may need, so that it needs no connection."""
@@ -475,12 +550,58 @@ class TileDaemon:
       return 0.0
     return self._step_home(env)
 
+  def _step_states(self, env: Environment) -> float | None:
+    """The states' tiles, behind everything else. One that is stored already costs a look, not a download."""
+    if env.onroad:
+      return None
+    for token, progress in self.states.items():
+      if progress.finished:
+        if not progress.recorded and not progress.failed:
+          progress.recorded = True
+          self.state.mark_state(token, self.wall())
+        continue
+      for _ in range(STATE_LOOKS):
+        if (key := progress.key()) is None:
+          break
+        age = self.store.age("saved", key)
+        stored = age is not None and (not progress.refresh or age < AREA_REFRESH_SECONDS) and self.store.detail_day(key) is not None
+        if not stored and progress.has_roads(key):
+          break
+        progress.next(True)
+      else:
+        return 0.0
+      if key is None:
+        return 0.0
+      if self.over_state_budget() or self.sizes["saved"] >= SAVED_MAX_BYTES:
+        self.no_space = self.no_space or self.sizes["saved"] >= SAVED_MAX_BYTES
+        return None
+      wait = AREA_INTERVAL_S - (self.clock() - self.last_area_fetch)
+      if wait > 0:
+        return wait
+      cached = self.store.find(key)
+      if cached is not None and not progress.refresh and self.store.detail_day(key) is not None and self._promote("saved", key):
+        progress.next(True)
+        return 0.0
+      self.last_area_fetch = self.clock()
+      data = self.fetcher.fetch(key, env.token)
+      if data is not None and self._store("saved", key, data):
+        progress.next(True)
+      elif not self.fetcher.blocked and not self.no_space:
+        progress.next(False)
+        progress.retry_after = self.clock() + 3600.0
+      return 0.0
+    return None
+
+  def over_state_budget(self) -> bool:
+    usage = self.usage.snapshot()
+    return usage["tiles"] >= STATE_BUDGET * usage["freeTiles"]
+
   def _step_home(self, env: Environment) -> float | None:
     wait = AREA_INTERVAL_S - (self.clock() - self.last_area_fetch)
     if self.home and wait > 0:
       return wait
     if (key := self._home_job()) is None:
-      return None
+      return self._step_states(env)
     self.last_area_fetch = self.clock()
     data = self.fetcher.fetch(key, env.token)
     if data is not None:
@@ -503,7 +624,7 @@ class TileDaemon:
           key = TileKey(int(parts[0]), int(parts[1]), int(name.split(".")[0]))
         except (ValueError, IndexError):
           continue
-        if not covered(key, areas):
+        if not covered(key, areas) and not any(state.holds(key) for state in self.states.values()):
           orphans.add(key)
     self.store.demote_saved(orphans)
 
@@ -538,14 +659,35 @@ class TileDaemon:
       else:
         state = "downloading" if area_id == active else "queued"
       areas[area_id] = {"state": state, "total": progress.total, "done": progress.done, "failed": progress.failed}
+    states, busy = {}, False
+    for token, progress in self.states.items():
+      if progress.finished:
+        state = "incomplete" if progress.failed else "complete"
+      elif self.no_space:
+        state = "no_space"
+      elif self.over_state_budget():
+        state = "waiting_month"
+      elif env.network != "wifi" or env.onroad:
+        state = "waiting_wifi"
+      else:
+        state, busy = "queued" if busy or active is not None or not env.token else "downloading", True
+      states[token] = {"state": state, "total": progress.total, "done": progress.done, "failed": progress.failed}
     route_total = len(self.route_plan)
     self.state.write_status({
       "version": 1, "heartbeat": self.wall(), "network": env.network, "hasKey": bool(env.token),
-      "failure": self.fetcher.failure, "noSpace": self.no_space, "areas": areas,
+      "failure": self.fetcher.failure, "noSpace": self.no_space, "areas": areas, "states": states,
+      "lanes": self.keeper.status(),
       "route": {"total": route_total, "done": self.route_index} if route_total else None,
       "bytes": dict(self.sizes), "limits": {"saved": SAVED_MAX_BYTES, "driven": DRIVEN_MAX_BYTES, "cache": CACHE_MAX_BYTES},
       "usage": self.usage.snapshot(),
     })
+
+
+def _state_maps_root() -> Path | None:
+  if not os.path.isdir("/data/media/0"):
+    return None
+  from openpilot.starpilot.maps.storage import offline_root
+  return offline_root()
 
 
 # ---------------------------------------------------------------- process
@@ -620,6 +762,8 @@ def main() -> None:
     env = _environment(sm, owner, map_enabled, time.monotonic_ns(), view_enabled)
     daemon.plan(env)
     daemon.maintain()
+    # The lane counts around the car, or around where it is parked: at most one file a round, some 0.5 s of work.
+    more = daemon.keeper.step(env.position or daemon.parked_at, env.network, wanted=env.view_enabled, onroad=env.onroad)
     idle = False
     deadline = time.monotonic() + 0.9
     while time.monotonic() < deadline:
@@ -634,7 +778,7 @@ def main() -> None:
     daemon.status(env)
     google.write_status()
     if idle:
-      time.sleep(1.0)
+      time.sleep(0.2 if more and not env.onroad else 1.0)
 
 
 if __name__ == "__main__":

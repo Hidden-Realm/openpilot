@@ -68,6 +68,35 @@ class _Builder:
     return Triangles(np.concatenate(self.vertices), np.concatenate(self.indices).astype(np.uint16), over)
 
 
+def _where(there: np.ndarray) -> np.ndarray:
+  """Lines of one lane count reach up to where the next begins: half way there."""
+  there = there.astype(float)
+  other = np.maximum(np.append(there[1:], 0.0), np.append(0.0, there[:-1]))
+  return np.maximum(there, 0.5 * other)
+
+
+def _markings(builder: _Builder, points, side, half, alpha, along, flags: int, mark: int, lanes: int) -> None:
+  """The lines between a road's lanes, where it has ``lanes`` of them; 0 when nobody has counted."""
+  def line(offset: float, width: float, kind: int) -> None:
+    builder.ribbon(points + side * offset, side, width, PAINT | kind | mark, alpha * (half - abs(offset) > 0.8), along)
+  if flags & ONE_WAY:
+    for number in range(1, lanes):
+      line((number - lanes / 2) * LANE_WIDTH, DASH_HALF, LEFT_DASHED | RIGHT_DASHED)
+    return
+  if flags & RAMP or lanes == 1 or flags & LANE and lanes < 3:
+    return  # a small street has no line in its middle
+  # The files count both directions together. An odd one is a lane in the middle for turning left, as is usual in the US.
+  turn = lanes >= 3 and lanes % 2
+  if turn:
+    line(LANE_WIDTH / 2, DOUBLE_HALF, DOUBLE | YELLOW | RIGHT_DASHED)
+    line(-LANE_WIDTH / 2, DOUBLE_HALF, DOUBLE | YELLOW | LEFT_DASHED)
+  else:
+    line(0.0, DOUBLE_HALF, DOUBLE | YELLOW)
+  for number in range(1, lanes // 2):
+    for sign in (1, -1):
+      line(sign * (number + turn / 2) * LANE_WIDTH, DASH_HALF, LEFT_DASHED | RIGHT_DASHED)
+
+
 def build(drawing: dict) -> Triangles | None:
   """Triangles of one piece of map: all surfaces, then the paint, and crosswalks last."""
   builder, painted = _Builder(), []
@@ -85,20 +114,17 @@ def build(drawing: dict) -> Triangles | None:
     mark = MAPPED | (OURS if flags & OUR_ROAD else 0)
     surface = (there & SURFACE > 0).astype(float)
     builder.ribbon(points, side, half, ROAD | mark, surface * (0.62 if flags & SMALL else 1.0), along)
-    painted.append((points, side, half, there, surface, along, flags, mark, road.get("n", 0)))
-  for points, side, half, there, surface, along, flags, mark, lanes in painted:
+    painted.append((points, side, half, there, surface, along, flags, mark,
+                    np.broadcast_to(np.array(road.get("n", 0), int), len(points))))
+  for points, side, half, there, surface, along, flags, mark, counted in painted:
     clear = 0.35 if flags & SMALL else 1.0
     for bit, sign in ((LEFT, 1.0), (RIGHT, -1.0)):
       builder.ribbon(points + side * (sign * (half - EDGE_HALF))[:, None], side, EDGE_HALF, EDGE | mark, surface * clear * (there & bit > 0), along)
     middle = surface * (there & MIDDLE > 0)
-    if not flags & (ONE_WAY | SMALL | LANE | RAMP):
-      builder.ribbon(points, side, DOUBLE_HALF, PAINT | DOUBLE | YELLOW | mark, middle, along)
-    elif flags & ONE_WAY and lanes > 1:
-      # Lanes are not in the map: as many as our own side has, which is seen, and only where there is room for them.
-      for number in range(1, lanes):
-        offset = (number - lanes / 2) * LANE_WIDTH
-        room = half - abs(offset) > 0.8
-        builder.ribbon(points + side * offset, side, DASH_HALF, PAINT | LEFT_DASHED | RIGHT_DASHED | mark, middle * room, along)
+    if flags & SMALL:
+      continue
+    for lanes in np.unique(counted).tolist():
+      _markings(builder, points, side, half, middle * _where(counted == lanes), along, flags, mark, lanes)
   over = builder.drawn()
   for x1, y1, x2, y2 in drawing.get("walks", ()):
     a, b = np.array((x1, y1)), np.array((x2, y2))

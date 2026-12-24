@@ -455,3 +455,75 @@ def test_roads_driven_often_are_kept_and_old_ones_go(tmp_path, monkeypatch):
   assert store.detail_day(once) is None and not list(tmp_path.rglob("0/*")) and len(list((tmp_path / "driven").rglob("*.r?"))) == 4
   # Too many: the one least worth keeping goes first, both of its files.
   assert store.trim("driven", 150, days.counts()) == 100 and store.has("driven", often)
+
+
+# States chosen in the app
+
+def test_a_states_roads_follow_its_maps_on_wifi(tmp_path):
+  import json
+  from types import SimpleNamespace
+  from openpilot.starpilot.navigation import navtilesd
+  from openpilot.starpilot.navigation.offline_owner import OfflineMapsOwner
+  from openpilot.starpilot.navigation.offline_roads import OfflineState, TileStore
+  from openpilot.starpilot.navigation.road_detail import Detail, encode
+  from openpilot.starpilot.navigation.state_roads import cell_path
+
+  store, state, now = TileStore(tmp_path, min_free_bytes=0), OfflineState(tmp_path), [100.0]
+  asked = []
+
+  def fetch(key, token):
+    asked.append(key)
+    return b"lines"
+  fetcher = SimpleNamespace(fetch=fetch, blocked=False, failure=None, detail=encode(Detail(), 20_000))
+  daemon = navtilesd.TileDaemon(store, state, fetcher, clock=lambda: now[0], wall=lambda: 1.8e9 + now[0])
+  # Two cells wide; the state map says that the western one is water.
+  state.add_state("us_state.UT", "Utah", [32.05, -81.2, 32.1, -80.8])
+  maps = tmp_path / "offline/generations" / ("b" * 64)
+  maps.mkdir(parents=True)
+  (maps.parents[1] / "current.json").write_text(json.dumps({"version": 1, "generation": "b" * 64}))
+  (maps / "receipt.json").write_text(json.dumps({"tiles": [{"path": cell_path((128, -324)), "empty": True}, {"path": cell_path((128, -325)), "empty": False}]}))
+  daemon.keeper.offline = tmp_path / "offline"
+
+  def steps(network, count=600, onroad=False):
+    env = navtilesd.Environment(token="pk", network=network, onroad=onroad)
+    daemon.plan(env)
+    for _ in range(count):
+      now[0] += 0.2
+      daemon.step(env)
+    daemon.plan(env)
+    daemon.status(env, force=True)
+    return OfflineMapsOwner(tmp_path, wall=lambda: 1.8e9 + now[0]).snapshot()["states"][0]["progress"]
+  assert steps("cellular")["state"] == "waiting_wifi" and steps("wifi", onroad=True)["state"] == "waiting_wifi" and not asked
+  done = steps("wifi")
+  assert done["state"] == "complete" and done["done"] == done["total"] > len(asked) > 10
+  assert all(navtilesd.lat_lon(key.x, key.y)[1] < -80.99 for key in asked)
+  count = len(asked)
+  steps("wifi")
+  assert len(asked) == count  # complete, also after a restart:
+  daemon = navtilesd.TileDaemon(store, state, fetcher, clock=lambda: now[0], wall=lambda: 1.8e9 + now[0])
+  steps("wifi")
+  assert len(asked) == count
+  # The sweep leaves its tiles alone until it is taken off the list.
+  daemon.sweep_needed = True
+  daemon.sweep_saved()
+  assert store.has("saved", asked[0])
+  OfflineMapsOwner(tmp_path).action({"action": "deleteState", "token": "us_state.UT"})
+  daemon.plan(navtilesd.Environment(token="pk", network="wifi"))
+  daemon.sweep_saved()
+  assert not store.has("saved", asked[0]) and store.find(asked[0]) is not None
+
+
+def test_a_state_leaves_free_tiles_for_driving(tmp_path):
+  from types import SimpleNamespace
+  from openpilot.starpilot.navigation import navtilesd
+  from openpilot.starpilot.navigation.offline_roads import OfflineState, TileStore
+  state, asked = OfflineState(tmp_path), []
+  state.add_state("us_state.UT", "Utah", [32.0, -81.2, 32.1, -81.0])
+  fetcher = SimpleNamespace(fetch=lambda key, token: asked.append(key), blocked=False, failure=None, detail=b"")
+  daemon = navtilesd.TileDaemon(TileStore(tmp_path, min_free_bytes=0), state, fetcher)
+  daemon.usage.add(165_000)
+  env = navtilesd.Environment(token="pk", network="wifi")
+  daemon.plan(env)
+  assert daemon.step(env) is None and not asked
+  daemon.status(env, force=True)
+  assert state.status()["states"]["us_state.UT"]["state"] == "waiting_month"

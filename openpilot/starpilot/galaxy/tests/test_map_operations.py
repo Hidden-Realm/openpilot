@@ -175,3 +175,12 @@ class MapOperationsHTTPTest(unittest.TestCase):
     self.assertIn(starts[0][0], (200, 401))  # Revocation may win before the response is sent.
     self.assertEqual(self.request('/api/maps/start', payload=self.start_payload())[0], 401)
     self.assertEqual(len(self.calls), 1)
+
+
+def test_a_downloaded_region_keeps_its_roads_for_the_3d_view(tmp_path, monkeypatch):
+  from openpilot.starpilot.maps import operation_owner
+  from openpilot.starpilot.navigation import offline_roads
+  monkeypatch.setattr(offline_roads, "roads_root", lambda: tmp_path)
+  for token in ("us_state.UT", "us_state.NV", "us_state.UT", "nation.US", "ca_province.ON"):
+    operation_owner._keep_roads(token)
+  assert [row["name"] for row in offline_roads.OfflineState(tmp_path).states()] == ["Nevada", "Utah"]

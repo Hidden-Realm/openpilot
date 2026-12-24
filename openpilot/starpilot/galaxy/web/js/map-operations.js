@@ -355,9 +355,9 @@ export const MapOperationsPanel = {
   },
   template: `
     <section class="gx-card gx-map-manager gx-card--flush-header" :inert="busy" :aria-busy="busy || undefined">
-      <div class="gx-section__header"><i class="bi bi-map"></i><span class="gx-section__title">Speed Limit Maps</span></div>
+      <div class="gx-section__header"><i class="bi bi-map"></i><span class="gx-section__title">Speed Limit &amp; Lane Maps</span></div>
       <div class="gx-map-manager__body">
-        <p class="gx-note">Offline speed-limit and curve data. Download another region to add coverage. Previously downloaded regions stay available.</p>
+        <p class="gx-note">Speed limits, curves, roads and lane counts from OpenStreetMap, for offline use. Choosing a state also queues its Mapbox roads for the 3D view; they download on Wi-Fi with your Mapbox key. Previously downloaded regions stay available.</p>
         <p v-if="mode !== 'local'">Parked map management is unavailable in the offline preview.</p>
         <template v-else>
           <template v-if="setup"><p role="status">{{ setup.packageReady ? 'Map service ready.' : 'Map service setup required.' }} {{ setup.snapshotReady ? 'An offline map database is saved and selected for the next Maps service start.' : setup.packageReady && !catalogError ? 'Choose a region to download its maps.' : '' }}</p>
@@ -420,6 +420,7 @@ export const MapOperationsPanel = {
       </div>
       <GxDialog v-if="review" :inert="busy" labelledby="gx-map-operations-confirm-title" @close="review=null"><h3 id="gx-map-operations-confirm-title">Add Offline Coverage?</h3>
           <p><strong>{{ review.region.name }}</strong> covers an approximate rectangle ({{ formatBounds(review.region.bounds) }}), {{ review.region.groups }} groups. This can transfer up to {{ formatBytes(catalog.maxTransferBytes) }} and use up to {{ formatBytes(catalog.maxNewDiskBytes) }} of new disk space. Existing regions are kept; overlapping areas are refreshed. The combined map is selected for the next map service start.</p>
+          <p>For a US state, its Mapbox roads for the 3D view follow on Wi-Fi. That takes a few hours; progress is shown under Saved offline road maps.</p>
           <template #actions><button type="button" class="gx-btn gx-btn--text" @click="review=null">Cancel</button>
             <button type="button" class="gx-btn" :disabled="running || !operation" @click="confirm">Start download</button></template>
         </GxDialog>
