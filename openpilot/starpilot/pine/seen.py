@@ -19,10 +19,14 @@ SHADOWS = {"car": (2.75, 1.36), "pickup": (3.35, 1.45), "van": (3.35, 1.45), "tr
 LENGTHS = {"car": 4.62, "pickup": 5.75, "van": 5.70, "truck": 8.3, "bus": 11.4}
 WIDTHS = {"car": 1.85, "pickup": 2.0, "van": 2.0, "truck": 2.45, "bus": 2.52}
 KEEP = 1.5  # s without any report before what it showed fades
-MOST = 18  # things drawn at once, the nearest
+MOST = 24  # things drawn at once, the nearest
+PASSED = 2.5  # how much farther away something behind us counts
+APPEARS, LEAVES = 0.12, 0.18  # s
+STANDS = 2.0  # how much more slowly the place of something that stands is corrected along its own direction
 LIGHT_HEIGHT = (3.0, 5.6)  # m, kept in the picture
 SPARE = 0.12  # m that two drawn vehicles may touch, all around
-SLIP, SPIN = 0.7, 0.6  # m/s sideways and radians/s at which a drawn vehicle is corrected at most
+SLIP, SPIN = 0.7, 0.6  # m/s sideways and radians/s at which a drawn vehicle is corrected at most,
+FARTHER = 12.0  # m, and sideways as much again for every so many meters it is away, while we or it move: the same in the picture
 ASIDE = 0.06  # m
 SETTLE = 0.28  # s over which a new report corrects a place
 
@@ -71,8 +75,9 @@ class Seen:
       # A correction may not look like something no vehicle can do: it rolls forward or back, and hardly moves sideways or turns.
       c, s = math.cos(self.yaw), math.sin(self.yaw)
       along, aside = x * c + y * s, y * c - x * s
-      along *= 1 - math.exp(-dt / (SETTLE if self.moving else 2 * SETTLE))
-      pace = max(SLIP, abs(aside) - 0.5) * dt
+      along *= 1 - math.exp(-dt / (SETTLE if self.moving else STANDS * SETTLE))
+      drives = min(max(abs(speed), math.hypot(self.vx, self.vy)) / 8.0, 1.0)
+      pace = max(SLIP * (1 + drives * math.hypot(self.x, self.y) / FARTHER), abs(aside) - 0.5) * dt
       aside = min(max(aside * (1 - math.exp(-dt / SETTLE)), -pace), pace)
       dx, dy = along * c - aside * s, along * s + aside * c
       turned_by = min(max(yaw * (1 - math.exp(-dt / SETTLE)), -SPIN * dt), SPIN * dt)
@@ -119,7 +124,7 @@ class SeenThings:
     for number, seen in list(self.known.items()):
       seen.move(speed, turn, dt)
       there = seen.present and self.alive and not seen.hidden
-      seen.fade += ((1.0 if there else 0.0) - seen.fade) * (1 - math.exp(-dt / (0.07 if seen.hidden else 0.25)))
+      seen.fade += ((1.0 if there else 0.0) - seen.fade) * (1 - math.exp(-dt / (0.07 if seen.hidden else APPEARS if there else LEAVES)))
       if (not seen.present or not self.alive) and seen.fade < 0.02:
         del self.known[number]
 
@@ -151,7 +156,8 @@ class SeenThings:
 
   def things(self, over) -> list[Thing]:
     """``over(x, y)`` tells whether a place is above the road."""
-    shown = sorted((seen for seen in self.known.values() if seen.fade * (1 - seen.instead) > 0.02), key=lambda seen: math.hypot(seen.x, seen.y))[:MOST]
+    shown = [seen for seen in self.known.values() if seen.fade * (1 - seen.instead) > 0.02]
+    shown = sorted(shown, key=lambda seen: math.hypot(seen.x if seen.x > 0 else PASSED * seen.x, seen.y))[:MOST]
     result = []
     for seen in shown:
       if seen.kind == "light":

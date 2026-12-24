@@ -48,7 +48,8 @@ CLOSE = 22.0  # m, a vehicle first seen nearer than this in moving traffic came 
 SLOW = 12.0  # m/s, faster than this nobody around us turns
 OWN = (-0.83, 0.0, 0.0, 4.7, 1.83)  # our own car
 FAST = 11.0  # m/s, our own speed from which what comes toward us on the other side is taken to drive
-DOUBTED, TRUSTED, CLOSE_BY = 3.0, 4.0, 8.0  # looks' time without a sighting after which a vehicle farther than this, m, is not drawn: missed by one, or only out of sight
+DOUBTED, TRUSTED = 3.0, 4.0  # looks' time without a sighting after which a vehicle is not drawn: missed by one, or only out of sight
+CLOSE_BY = 8.0  # m, nearer than this it is most likely beside us, where no camera looks
 SAME = 8.5  # largest accepted mismatch between a sighting and a track
 
 

@@ -1,47 +1,56 @@
-name: Bug report
-description: For issues with running openpilot on your comma device
+name: Something is wrong with PINE
+description: The road view, its maps, the drive page or the manual Integra support
 labels: ["bug"]
 body:
 
   - type: markdown
     attributes:
       value: >
-        Before creating a **bug report**, please check the following:
-          * If the issue likely only affects your car model or make, go back and open a **car bug report** instead.
-          * If the issue is related to the driving or driver monitoring models, you should open a [discussion](https://github.com/commaai/openpilot/discussions/categories/model-feedback) instead.
-          * Ensure you're running the latest openpilot release.
-          * Ensure you're using officially supported hardware. Issues running on PCs have a different issue template.
-          * Ensure there isn't an existing issue for your bug. If there is, leave a comment on the existing issue.
-          * Ensure you're running stock openpilot. We cannot look into bug reports from forks.
+        **Everything here is public.** Attach only the **small log** from the drive page: it is cleaned of location, names and keys.
+        Never post the other files, a video, a route or dongle ID, a Mapbox key, or a photo that shows an address or a license plate.
 
-        If you're unsure whether you've hit a bug, check out the #installation-help channel in the [community Discord server](https://discord.comma.ai).
+        Steering, braking or a car that is not recognized is StarPilot's part: ask in [its Discord](https://firestar.link/discord).
 
   - type: textarea
     attributes:
-      label: Describe the bug
-      description: Also include a description of how to reproduce the bug
+      label: What happened, and what did you expect?
+      description: When did it begin, and does it happen every time?
     validations:
       required: true
 
   - type: input
-    id: route
     attributes:
-      label: Provide a route where the issue occurs
-      description: Ensure the route is fully uploaded at https://useradmin.comma.ai. We cannot look into issues without routes, or at least a Dongle ID.
-      placeholder: 77611a1fac303767|2020-05-11--16-37-07
+      label: Build
+      description: The six or so letters and digits under Software on the comma
+      placeholder: f4ebd4d
+    validations:
+      required: true
+
+  - type: dropdown
+    attributes:
+      label: Your comma
+      options: [comma four, comma 3X, comma 3]
     validations:
       required: true
 
   - type: input
-    id: version
     attributes:
-      label: openpilot version
-      description: If you're not on release, provide the commit hash
-      placeholder: 0.8.10
-    validations:
-      required: true
+      label: Car and its screen
+      placeholder: 2023 Acura Integra manual, wireless Android Auto
+
+  - type: dropdown
+    attributes:
+      label: Is a Jetlink or Chestnut in use?
+      options: ["No", Jetlink, Chestnut]
 
   - type: textarea
     attributes:
-      label: Additional info
+      label: Small log
+      description: "http://galaxy.local:8090 on your Wi-Fi, then Small log at the drive. Look through it before you attach it."
 
+  - type: checkboxes
+    attributes:
+      label: Private things
+      options:
+        - label: There is no location, video, ID, key or name of anybody in what I attached
+          required: true
