@@ -11,6 +11,7 @@ import pytest
 from openpilot.starpilot.pine.lines import Markings
 from openpilot.starpilot.pine.scene import (DASHED, DISTANCE, DOUBLE, LEFT_DASHED, MEDIAN, PAINT, RIGHT_DASHED, ROW_LANES,
                                                                   ROW_LANES_BEHIND, ROW_MEDIAN, ROW_ROAD, TURN, YELLOW)
+from openpilot.starpilot.pine.seen import SeenThings
 from openpilot.starpilot.pine.sense import client as client_module, paint
 from openpilot.starpilot.pine.sense.client import CameraReader
 from openpilot.starpilot.pine.sense.detector import ASSETS, Found, YoloCpu, layout, read_boxes, shrink
@@ -655,3 +656,35 @@ assert not any(name.endswith(("pyray", ".renderer", ".world")) or name.startswit
 
 def test_constants_shared_with_the_reader():
   assert (paint.LEFT_DASHED, paint.RIGHT_DASHED, paint.DOUBLE, paint.YELLOW) == (LEFT_DASHED, RIGHT_DASHED, DOUBLE, YELLOW)
+
+
+@pytest.mark.parametrize("yellow, stays", [(0.8, True), (-0.8, False)])
+def test_two_yellow_lines_stay_two_where_the_gap_between_them_is_not_seen(yellow, stays):
+  across = paint.ACROSS
+  two = np.tile(60 + 80.0 * ((abs(across - 0.12) < 0.06) | (abs(across + 0.12) < 0.06)), (8, 1))
+  one = np.tile(60 + 80.0 * (abs(across) < 0.18), (8, 1))
+  line = paint.Line(yellow=yellow, style=0)
+  for _ in range(40):
+    paint.PaintReader._pair(line, two, 0.0)
+  assert paint.PaintReader._is_double(line)
+  line.style |= paint.DOUBLE
+  for _ in range(30):  # six seconds
+    paint.PaintReader._pair(line, one, 0.0)
+  assert paint.PaintReader._is_double(line) == stays
+  line = paint.Line(yellow=0.8, style=paint.YELLOW)
+  for _ in range(200):
+    paint.PaintReader._pair(line, one, 0.0)
+  assert line.double == 0.0
+
+
+def test_oncoming_traffic_keeps_to_its_side_of_the_yellow_line_unless_it_is_surely_in_ours():
+  def drawn(y, yaw=math.pi, line=1.8, x=30.0):
+    seen = SeenThings()
+    car = {"id": 1, "kind": "car", "x": x, "y": y, "yaw": yaw, "z": 0.0, "vx": 12.0 * math.cos(yaw), "vy": 0.0, "lamp": "", "moving": True}
+    seen.report([car], 0.0, 0.0, 0.0)
+    seen.keep_sides(None if line is None else lambda x: line, lambda x: 0.0, 0.05)
+    return seen.known[1].drawn
+  assert drawn(2.4) == pytest.approx(1.8 + 0.3 + 1.85 / 2)  # half a meter over it from thirty meters away: a wrong guess
+  assert drawn(3.4) == 3.4  # already there
+  assert drawn(0.5) == 0.5 and drawn(2.0, x=8.0) == 2.0  # in our way: drawn where it is
+  assert drawn(2.4, yaw=0.0) == 2.4 and drawn(2.4, line=None) == 2.4  # one that changes lanes, and no yellow line

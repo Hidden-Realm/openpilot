@@ -261,7 +261,7 @@ class PaintReader:
 
   @staticmethod
   def _is_double(line: Line) -> bool:
-    return line.double > 0.5
+    return line.double > (0.25 if line.style is not None and line.style & DOUBLE else 0.5)
 
   @staticmethod
   def _color(line: Line, picture: Picture, u, v, row, peak, light, road, dt: float) -> None:
@@ -292,7 +292,9 @@ class PaintReader:
     left, right = profile[:9], profile[10:]
     dip = profile[8:11].min()
     double = float(min(left.max(), right.max()) > 0.35 and dip < 0.6 * min(left.max(), right.max()))
-    line.double += (double - line.double) * 0.12
+    # The gap closes from farther off, in the dark and on worn paint, but nothing makes one line look like two.
+    # Two yellow ones are common, so they are believed for longer than they are seen.
+    line.double += (double - line.double) * (0.12 if double or line.yellow < 0.1 else 0.03)
 
   def _judge(self, line: Line) -> None:
     tape = line.tape

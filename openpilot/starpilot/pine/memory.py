@@ -15,7 +15,8 @@ import math
 import numpy as np
 
 from openpilot.starpilot.pine.mapped import Triangles
-from openpilot.starpilot.pine.scene import COLUMNS, DISTANCE, ROW_EDGES, ROW_LANES, ROW_MEDIAN, ROW_ROAD, STRIP_VALUES, MapScene
+from openpilot.starpilot.pine.scene import (COLUMNS, ROW_EDGES, ROW_EDGES_BEHIND, ROW_LANES, ROW_LANES_BEHIND, ROW_MEDIAN,
+                                                  ROW_MEDIAN_BEHIND, ROW_ROAD, STRIP_VALUES, MapScene)
 
 LOOK_AGAIN = 0.35  # s between two pictures that may be kept
 RECENT = 5  # how many of them the best is chosen from
@@ -28,8 +29,9 @@ MOST = 3
 ROWS = (ROW_ROAD, ROW_MEDIAN, *range(ROW_EDGES.start, ROW_EDGES.stop), *range(ROW_LANES.start, ROW_LANES.stop))
 SURFACES = 1  # of these rows; the others are paint
 PAINT_ROWS = list(ROWS[SURFACES:])
+BEHIND_ROWS = [ROW_MEDIAN_BEHIND, *range(ROW_EDGES_BEHIND.start, ROW_EDGES_BEHIND.stop), *range(ROW_LANES_BEHIND.start, ROW_LANES_BEHIND.stop)]
 ONE_LINE = 1.5  # m apart, a line that is seen and one that is remembered are the same
-LOOKED_AT = slice(2, 30, 4)  # points along a remembered line where that is checked
+LOOKED_AT = slice(0, 30, 2)  # points along a remembered line where that is checked
 
 
 @dataclass
@@ -109,24 +111,28 @@ class Memory:
     item.paint += (1.0 - np.clip((again - 0.35) / 0.4, 0, 1) - item.paint) * (1 - math.exp(-dt / 0.2))
     item.scene.alpha = item.fade
 
-
   @staticmethod
   def _yield(item: Kept, strips: np.ndarray, dt: float) -> None:
-    """A line that is seen now is not drawn a second time where it was remembered."""
+    """A line that is seen now, or was drawn behind us, is not drawn a second time a little beside it, where it was remembered."""
     if not len(item.rows):
       return
     c, s, x, y = item.scene.place
     ahead = c * item.rows[..., 0] - s * item.rows[..., 1] + x
     left = s * item.rows[..., 0] + c * item.rows[..., 1] + y
-    now, clear = strips[PAINT_ROWS][:, :, :, 1].mean(axis=2), strips[PAINT_ROWS][:, :, 0, 6]
-    near = (ahead > 1.0) & (ahead < 60.0)
-    seen = np.zeros(ahead.shape)
-    for line, alpha in zip(now, clear, strict=True):
-      if alpha[:20].max() > 0.05:
-        there = np.interp(ahead, DISTANCE, alpha)
-        seen = np.maximum(seen, there * (abs(np.interp(ahead, DISTANCE, line) - left) < ONE_LINE))
-    seen = np.where(near, seen, 0.0).sum(axis=1) / np.maximum(near.sum(axis=1), 1)
-    goal = 1.0 - np.clip((seen - 0.05) / 0.12, 0, 1)
+    twice = np.zeros(ahead.shape)
+    before = (ahead > 0.0) & (ahead < 45.0)
+    # What is still ahead decides; only a line that is behind us altogether is compared with the road we have driven.
+    passed = (ahead <= 0.0) & (ahead > -25.0) & (before.sum(axis=1) < 3)[:, None]
+    for rows, there in ((PAINT_ROWS, before), (BEHIND_ROWS, passed)):
+      if not there.any():
+        continue
+      now, clear = strips[rows][..., :2].mean(axis=2), strips[rows][:, :, 0, 6]
+      for line, alpha in zip(now, clear, strict=True):
+        if alpha[:20].max() > 0.05:
+          along = abs(line[:, 0])  # both begin at the car
+          drawn = np.interp(abs(ahead), along, alpha)
+          twice = np.maximum(twice, there * drawn * (abs(np.interp(abs(ahead), along, line[:, 1]) - left) < ONE_LINE))
+    goal = 1.0 - np.clip((twice.max(axis=1) - 0.12) / 0.25, 0, 1)
     item.shown += (goal - item.shown) * (1 - math.exp(-dt / 0.12))
 
 

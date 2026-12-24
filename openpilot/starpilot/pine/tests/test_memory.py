@@ -128,3 +128,14 @@ def test_a_car_that_is_no_longer_followed_does_not_blink():
     if step > 30:
       assert sum(car.fade for car in world.scene.things if car.model == "vehicle") == pytest.approx(1.0, abs=0.12)
   assert len(named(world.scene, "vehicle")) == 1
+
+
+def test_waiting_at_a_stop_no_faint_second_line_stands_beside_the_one_that_is_seen():
+  world = World()
+  for step in range(160):
+    # The model's lines end at the car ahead, and lie a little beside where they were from farther away.
+    near = step >= 60
+    lines = [offset + 0.4 * near for offset in (5.4, 1.8, -1.8, -5.4)]
+    speed = 0.0 if near else 12.0
+    drive(world, 0.05, speed=speed, model=road(lines, 0.0, [0.3, 0.9, 0.9, 0.3] if near else [0.9] * 4, 12.0, 0.0, 3.0 if near else 0.4))
+  assert len([y for y, _ in painted(world) if abs(y - 2.2) < 1.0]) == 1

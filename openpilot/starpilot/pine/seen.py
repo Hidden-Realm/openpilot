@@ -28,6 +28,7 @@ SPARE = 0.12  # m that two drawn vehicles may touch, all around
 SLIP, SPIN = 0.7, 0.6  # m/s sideways and radians/s at which a drawn vehicle is corrected at most,
 FARTHER = 12.0  # m, and sideways as much again for every so many meters it is away, while we or it move: the same in the picture
 ASIDE = 0.06  # m
+UNSURE = (0.6, 0.03, 1.4)  # m sideways that a place in the picture may be wrong by: beside us, more per meter away, at most
 SETTLE = 0.28  # s over which a new report corrects a place
 
 
@@ -54,10 +55,15 @@ class Seen:
   hidden: bool = False  # in the way of something surer
   instead: float = 0.0  # how much of it is drawn as something else, the car being followed
   looks: int = 0
+  aside: float = 0.0  # m it is drawn to the left of there, to be on its own side of the road
+
+  @property
+  def drawn(self) -> float:
+    return self.y + self.aside
 
   @property
   def box(self) -> Box:
-    return self.x, self.y, self.yaw, LENGTHS[self.kind] * self.scale, WIDTHS[self.kind] * self.scale
+    return self.x, self.drawn, self.yaw, LENGTHS[self.kind] * self.scale, WIDTHS[self.kind] * self.scale
 
   def move(self, speed: float, turn: float, dt: float) -> None:
     vx, vy = self.vx, self.vy
@@ -128,6 +134,18 @@ class SeenThings:
       if (not seen.present or not self.alive) and seen.fade < 0.02:
         del self.known[number]
 
+  def keep_sides(self, middle, heading, dt: float) -> None:
+    """Oncoming traffic is drawn on its own side of the yellow line at ``middle(x)``, if it may as well be there. A vehicle
+    that is farther over than a place can be wrong by is where it was seen: in our way."""
+    for seen in self.known.values():
+      goal = 0.0
+      if middle is not None and seen.moving and seen.x > 2 and seen.kind in WIDTHS and math.cos(seen.yaw - heading(seen.x)) < -0.7:
+        over = middle(seen.x) + 0.3 + WIDTHS[seen.kind] * seen.scale / 2 - seen.y
+        if 0 < over < min(UNSURE[0] + UNSURE[1] * seen.x, UNSURE[2]):
+          goal = over
+      new = seen.fade < 0.05
+      seen.aside += (goal - seen.aside) * (1.0 if new else 1 - math.exp(-dt / SETTLE))
+
   def make_room(self, taken: list[Box]) -> None:
     """Nothing is drawn inside something else: of two vehicles in one place, the one seen longer stays."""
     taken = list(taken)
@@ -135,9 +153,9 @@ class SeenThings:
     own = taken[0]
     for seen in sorted(vehicles, key=lambda seen: (not seen.present, -seen.looks)):
       # Beside us it is hardly in any picture, but surely not in our own place: it gives way a little with every frame.
-      beside = abs(seen.y - own[1]) > 0.9
+      beside = abs(seen.drawn - own[1]) > 0.9
       if beside and overlap(seen.box, own, SPARE):
-        seen.y += math.copysign(ASIDE, seen.y - own[1])
+        seen.y += math.copysign(ASIDE, seen.drawn - own[1])
       if any(overlap(seen.box, box, SPARE) for box in (taken[1:] if beside else taken)):
         seen.hidden = True
       else:
@@ -168,6 +186,6 @@ class SeenThings:
                             scale=1.25, glow=glow))
         continue
       lit = (0.14, 0.0, 0.0, 0.55) if seen.moving else (0.0, 0.0, 0.0, 0.0)
-      result.append(Thing(MODELS.get(seen.kind, seen.kind), seen.x, seen.y, yaw=seen.yaw, fade=seen.fade * (1 - seen.instead),
+      result.append(Thing(MODELS.get(seen.kind, seen.kind), seen.x, seen.drawn, yaw=seen.yaw, fade=seen.fade * (1 - seen.instead),
                            scale=seen.scale, glow=lit, shadow=SHADOWS.get(seen.kind)))
     return result

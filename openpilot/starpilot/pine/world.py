@@ -36,8 +36,8 @@ from openpilot.starpilot.pine.nearby import real_side
 from openpilot.starpilot.pine.orbit import Orbit
 from openpilot.starpilot.pine.scene import (ACTIVE, COLUMNS, DISTANCE, DOUBLE, EDGE, IDLE, LANES, PAINT, ROAD, ROW_EDGES,
                                                                   ROW_EDGES_BEHIND, ROW_LANES, ROW_LANES_BEHIND, ROW_MEDIAN, ROW_MEDIAN_BEHIND,
-                                                                  ROW_PATH, ROW_ROAD, ROW_ROAD_BEHIND, ROW_STOPS, SOLID, STOP, TURN, Remembered, Scene, Thing,
-                                                                  band, ribbon)
+                                                                  ROW_PATH, ROW_ROAD, ROW_ROAD_BEHIND, ROW_STOPS, SOLID, STOP, TURN, YELLOW, Remembered, Scene,
+                                                                  Thing, band, ribbon)
 from openpilot.starpilot.pine.seen import LENGTHS, MODELS, SHADOWS, WIDTHS, SeenThings
 
 MODEL_X = 192.0 * (np.arange(33) / 32.0) ** 2
@@ -69,7 +69,7 @@ SIGN_AHEAD = 26.0  # m, where a speed-limit sign appears once it has been read
 BLINK_SECONDS = 0.72
 OUT_OF_SIGHT = 124.0  # m, past the end of the fog
 TRAIL_STEP = 3.0  # m between remembered points of the road behind
-JOIN = 15.0  # m behind the car over which the remembered road blends into what is seen now
+JOIN = 18.0  # m behind the car over which the remembered road blends into what is seen now
 LINE_JUMP = 1.3  # m sideways between two looks at a line: it is a different line
 HIGHWAY = 31.0  # m/s at which the view has fully pulled back
 MOVING = 1.5  # m/s
@@ -260,7 +260,8 @@ class Trail:
     recent = int(JOIN / TRAIL_STEP) + 2
     back = np.minimum(x[:recent], 0.0)
     now = sides + slopes * back + 0.5 * bend * back * back
-    near = np.clip(1 + back / JOIN, 0, 1) ** 2 * (abs(y[:recent] - now) < LINE_JUMP)
+    near = np.clip(1 + back / JOIN, 0, 1)
+    near = near * near * (3 - 2 * near) * (abs(y[:recent] - now) < LINE_JUMP)  # starts and ends without a bend in the line
     y[:recent] += (now - y[:recent]) * near
     jumped = self._jumped(y[0], sides)
     result = np.empty((5, COLUMNS, self.LINES))
@@ -511,6 +512,7 @@ class World:
     """One vehicle, one drawing: the followed car comes from openpilot, which places it best, in the shape the camera reader saw."""
     for seen in self.seen.known.values():
       seen.hidden, seen.instead = False, 0.0
+    self.seen.keep_sides(self._yellow_line(), self._heading, dt)
     taken = [(OWN_X, 0.0, 0.0, OWN_LENGTH, 1.83)]
     if self.lead.fade > 0.02:
       self._match_lead(dt)
@@ -520,6 +522,13 @@ class World:
     else:
       self._lead_votes = 0.0
     self.seen.make_room(taken)
+
+  def _yellow_line(self):
+    """Where the yellow line between us and oncoming traffic runs, if one is clearly seen: a function of the distance ahead."""
+    for row in (1, 0):
+      if self._lane_seen[row] > 0.4 and (self.markings.style[row] or 0) & YELLOW:
+        return lambda x, line=self._lanes[row]: float(np.interp(x, DISTANCE, line))
+    return None
 
   def _match_lead(self, dt: float) -> None:
     match = self.seen.near(self.lead.x + LENGTHS[self.lead_kind] / 2, self.lead.y, 5.0 + 0.12 * self.lead.x, 1.9)
