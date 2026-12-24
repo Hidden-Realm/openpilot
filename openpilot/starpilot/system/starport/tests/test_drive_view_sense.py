@@ -13,10 +13,11 @@ from openpilot.starpilot.system.starport.drive_view.scene import (DASHED, DISTAN
                                                                   ROW_LANES_BEHIND, ROW_MEDIAN, ROW_ROAD, TURN, YELLOW)
 from openpilot.starpilot.system.starport.drive_view.sense import client as client_module, paint
 from openpilot.starpilot.system.starport.drive_view.sense.client import CameraReader
-from openpilot.starpilot.system.starport.drive_view.sense.detector import ASSETS, Found, YoloCpu
+from openpilot.starpilot.system.starport.drive_view.sense.detector import ASSETS, Found, YoloCpu, layout, read_boxes
 from openpilot.starpilot.system.starport.drive_view.sense.paint import AHEAD, PaintReader, Picture
+from openpilot.starpilot.system.starport.drive_view.sense.faces import Faces, cut
 from openpilot.starpilot.system.starport.drive_view.sense.fit import SIZES
-from openpilot.starpilot.system.starport.drive_view.sense.place import Level, lit, place
+from openpilot.starpilot.system.starport.drive_view.sense.place import Level, _on_road, lit, place
 from openpilot.starpilot.system.starport.drive_view.sense.tracks import Sighting, Tracker, Window
 from openpilot.starpilot.system.starport.drive_view.sense.view_from import Camera
 from openpilot.starpilot.system.starport.drive_view.sense.worker import HOT, REST, RESTS, Throttle
@@ -112,16 +113,32 @@ def box(kind, x, y, turned=0.0, camera=CAMERA):
 GRAY = np.full((HEIGHT, WIDTH), 90, np.uint8), np.full((HEIGHT // 2, WIDTH // 2, 2), 128, np.uint8)
 
 
-def follow(things, seconds=3.0, speed=10.0, **values):
+def ahead(x, y):
+  """A straight road; which way its traffic goes is not known."""
+  return 0.0, 0
+
+
+def divided(x, y):
+  return 0.0, -1 if y > 2 else 1
+
+
+def looks_like(*turns):
+  """What the network that reads directions says when it is sure: one direction, counted from the line of sight, for every vehicle."""
+  def faces(y, uv, boxes):
+    kinds = dict.fromkeys(("car", "pickup", "van", "truck", "bus"), -3.0) | {"car": -0.1}
+    return [(np.array([-0.05 if k in turns else -4.0 for k in range(8)]), kinds) for _ in boxes]
+  return faces
+
+
+def follow(things, seconds=3.0, speed=10.0, way=ahead, faces=None):
   """``things``: (kind, x, y, own speed, turned) followed for a while at five looks a second."""
   tracker, dt = Tracker(), 0.2
   view = Window(CAMERA, 0, HEIGHT, 0.0)
   for step in range(round(seconds / dt)):
     now = [(kind, x + (own - speed) * step * dt, y, turned) for kind, x, y, own, turned in things]
-    seen = place([box(kind, x, y, turned) for kind, x, y, turned in now if x > 7], CAMERA, *GRAY, (0, HEIGHT), lambda x: 0.0)
-    if step:
-      tracker.move(speed, 0.0, dt)
-    tracker.update(seen, lambda x, y: x > 5, lambda x: 0.0, values.get("center"), dt, view)
+    seen = place([box(kind, x, y, turned) for kind, x, y, turned in now if x > 7], CAMERA, *GRAY, (0, HEIGHT), way, faces=faces)
+    tracker.move(speed, 0.0, dt if step else 0.0)
+    tracker.update(seen, lambda x, y: x > 5, dt, view)
   return tracker, now
 
 
@@ -142,9 +159,9 @@ def test_one_picture_tells_where_a_vehicle_stands_what_it_is_and_which_way(kind,
   for x, y in ((18.0, 4.0), (30.0, -6.0), (45.0, 4.0)):
     if x == 18 and turned and kind in ("truck", "bus"):
       continue  # longer than the picture is wide there
-    seen, = place([box(kind, x, y, turned)], CAMERA, *GRAY, (0, HEIGHT), lambda x: 0.0)
+    seen, = place([box(kind, x, y, turned)], CAMERA, *GRAY, (0, HEIGHT), ahead)
     assert (seen.x, seen.y) == pytest.approx((x, y), abs=0.02 * x + 0.3)
-    assert seen.kind == kind and (seen.across > 0) == (turned > 0)
+    assert seen.kind == kind and seen.looks.argmax() % 4 == (2 if turned else 0)
 
 
 def test_a_row_of_parked_cars_never_overlaps_and_hidden_sides_do_not_mislead():
@@ -163,7 +180,7 @@ def test_a_wrong_horizon_is_learned_from_the_cars_themselves():
   level = Level()
   for look in range(60):
     x = 40.0 - 0.3 * look
-    seen, = place([box("car", x, 3.5, camera=tilted)], CAMERA, *GRAY, (0, HEIGHT), lambda x: 0.0, None, level)
+    seen, = place([box("car", x, 3.5, camera=tilted)], CAMERA, *GRAY, (0, HEIGHT), ahead, None, level)
   assert seen.x == pytest.approx(x, rel=0.06)
 
 
@@ -200,8 +217,83 @@ def test_something_standing_on_the_planned_path_is_not_a_parked_car():
 
 def test_one_look_is_not_enough():
   tracker = Tracker()
-  tracker.update([Sighting("car", 0.9, 20.0, 3.0, 0.0, 1.0, 0.3, -1.0)], lambda x, y: True, lambda x: 0.0)
+  tracker.update([Sighting("car", 0.9, 20.0, 3.0, 0.0, 1.0, 0.3)], lambda x, y: True)
   assert not tracker.result()
+
+
+def test_oncoming_traffic_on_a_highway_is_shown_at_the_second_look():
+  # Both at 30 m/s: from 90 m away it is beside us in a second and a half.
+  tracker, now = follow([("car", 90.0, 9.0, -30.0, 0.0)], seconds=0.4, speed=30.0, way=divided)
+  car, = tracker.result()
+  assert car["moving"] and abs(car["yaw"]) > 3.0 and car["vx"] < -15 and car["x"] == pytest.approx(now[0][1], rel=0.12)
+  # Where nothing tells the side, seeing its front does.
+  tracker, _ = follow([("car", 90.0, 9.0, -30.0, 0.0)], seconds=0.4, speed=30.0, faces=looks_like(4))
+  assert abs(tracker.result()[0]["yaw"]) > 3.0
+  # The same place and our way: nothing is made up about its speed.
+  tracker, _ = follow([("car", 60.0, 9.0, 30.0, 0.0)], seconds=0.4, speed=30.0, faces=looks_like(0))
+  assert all(abs(car["yaw"]) < 0.1 for car in tracker.result())
+
+
+@pytest.mark.parametrize(("side", "yaw"), [(0, 0.0), (2, math.pi / 2), (4, math.pi), (6, -math.pi / 2), (1, math.pi / 4), (5, -3 * math.pi / 4)])
+def test_a_standing_car_faces_the_way_it_looks(side, yaw):
+  tracker, _ = follow([("car", 40.0, 0.5, 0.0, yaw)], seconds=1.2, speed=4.0, faces=looks_like(side))
+  car, = tracker.result()
+  assert abs((car["yaw"] - yaw + math.pi) % (2 * math.pi) - math.pi) < 0.3
+
+
+def carry(tracker, seconds, speed, monitor=(False, False)):
+  for _ in range(round(seconds / 0.2)):
+    tracker.move(speed, 0.0, 0.2, monitor)
+    tracker.update([], lambda x, y: x > 5, 0.2, Window(CAMERA, 0, HEIGHT, 0.0))
+
+
+def test_a_car_beside_us_stays_while_no_camera_sees_it_and_is_the_same_when_it_is_back():
+  tracker, now = follow([("car", 9.5, 3.6, 19.0, 0.0)], speed=20.0)  # we overtake it slowly
+  before, = tracker.result()
+  carry(tracker, 4.0, 20.0)
+  beside, = tracker.result()
+  assert beside["id"] == before["id"] and -6 < beside["x"] < 8 and beside["moving"]
+  # We slow down and it comes back into view, a little elsewhere than expected.
+  for step in range(3):
+    tracker.move(18.0, 0.0, 0.2)
+    seen = place([box("car", 10.0 + 0.4 * step, 3.6)], CAMERA, *GRAY, (0, HEIGHT), ahead)
+    tracker.update(seen, lambda x, y: x > 5, 0.2, Window(CAMERA, 0, HEIGHT, 0.0))
+  back, = tracker.result()
+  assert back["id"] == before["id"] and back["x"] == pytest.approx(10.8, abs=1.0)
+
+
+def test_a_car_first_seen_beside_us_moves_with_the_traffic():
+  tracker, _ = follow([("car", 12.0, 3.6, 21.0, 0.0)], seconds=0.4, speed=20.0, way=lambda x, y: (0.0, 1))
+  car, = tracker.result()
+  assert car["moving"] and car["vx"] == pytest.approx(20, abs=4)
+
+
+def test_the_cars_own_blind_spot_monitor_is_believed():
+  def beside(monitor):
+    tracker, _ = follow([("car", 9.5, 3.6, 18.4, 0.0)], speed=20.0)
+    tracker.move(20.0, 0.0, 0.01, (False, True))  # it has one: something was on the right once
+    carry(tracker, 6.0, 20.0, monitor)
+    return tracker.result()
+  assert beside((True, False)) and not beside((False, False))
+
+
+def test_a_car_too_small_for_one_camera_is_not_forgotten_because_of_it():
+  wide = Camera.mounted(WIDTH, HEIGHT, 425.0, (0.0, 0.02, -0.01), 1.22)
+  tracker = Tracker()
+  for look in range(14):
+    x = 55.0 - look * 0.4
+    if look:
+      tracker.move(10.0, 0.0, 0.25)
+    if look % 2:
+      tracker.update([], lambda x, y: x > 5, 0.25, Window(wide, 0, HEIGHT, 0.0, grain=2.1))
+    else:
+      tracker.update(place([box("car", x, -3.0)], CAMERA, *GRAY, (0, HEIGHT), ahead), lambda x, y: x > 5, 0.25, Window(CAMERA, 0, HEIGHT, 0.0, grain=2.1))
+  assert len({track.id for track in tracker.tracks}) == 1 and tracker.tracks[0].hits == 7
+  # Where it is large enough and still not found, it is gone.
+  for _ in range(5):
+    tracker.move(10.0, 0.0, 0.25)
+    tracker.update([], lambda x, y: x > 5, 0.25, Window(CAMERA, 0, HEIGHT, 0.0, grain=2.1))
+  assert not tracker.tracks
 
 
 @pytest.mark.parametrize(("lamp", "row", "u", "v"), [("red", 0.2, 100, 210), ("yellow", 0.5, 70, 165), ("green", 0.8, 115, 85)])
@@ -221,8 +313,53 @@ def test_the_lit_lamp_of_a_traffic_light(lamp, row, u, v):
 def test_both_detectors_come_with_their_licence_and_the_small_one_runs():
   assert (ASSETS / "yolox_nano.onnx").stat().st_size < 5_000_000 and (ASSETS / "yolox_s.onnx").stat().st_size < 20_000_000
   assert "Apache" in (ASSETS / "README.md").read_text() and "Apache License" in (ASSETS / "LICENSE").read_text()
-  found, rows = YoloCpu().look(*GRAY, HEIGHT / 2)
-  assert found == [] and 0 <= rows[0] < rows[1] <= HEIGHT
+  found, looked = YoloCpu().look(*GRAY, (WIDTH / 2, HEIGHT / 2), twice=True)
+  assert found == [] and 0 <= looked.rows[0] < looked.rows[1] <= HEIGHT and looked.strip[4] == pytest.approx(looked.grain / 2)
+
+
+def test_the_network_for_directions_runs_and_leaves_out_what_is_too_small():
+  boxes = np.array([(600.0, 300.0, 700.0, 380.0), (10.0, 300.0, 20.0, 380.0), (-40.0, 500.0, 300.0, 790.0)])  # the last one is half outside
+  found = Faces()(*GRAY, boxes)
+  assert found[1] is None
+  for sides, kinds in (found[0], found[2]):
+    assert sides.shape == (8,) and np.exp(sides).sum() == pytest.approx(1) and set(kinds) == {"car", "pickup", "van", "truck", "bus"}
+    assert all(share <= 0.01 for share in kinds.values())
+  assert (ASSETS / "faces.onnx").stat().st_size < 1_000_000
+  y = np.arange(100, dtype=np.uint8).reshape(1, 100).repeat(100, axis=0)
+  picture = cut(y, np.full((50, 50, 2), 128, np.uint8), (40.0, 40.0, 60.0, 60.0))
+  light = picture[32, [2, 61], 1] / 1.164 + 16  # video black is 16
+  assert picture.shape == (64, 64, 3) and light == pytest.approx([39, 61], abs=1.5)  # what was there, and not mirrored
+
+
+def test_a_side_that_is_seen_is_a_direction_on_the_road():
+  seen = np.full(8, -4.0)
+  seen[0] = 0.0  # its back
+  assert _on_road(seen, 0.0).argmax() == 0  # straight ahead of us it drives our way
+  assert _on_road(seen, math.pi).argmax() == 4  # the road comes toward us there, so against it
+  seen[:] = -4.0
+  seen[7] = 0.0  # its back and its right side: usual for a car beside us on the left, 45 degrees off the line of sight
+  assert _on_road(seen, -math.pi / 4).argmax() == 0
+
+
+def test_the_strip_around_the_horizon_says_the_same_as_the_whole_picture_but_better():
+  parts = layout(WIDTH, HEIGHT, (WIDTH / 2, HEIGHT / 2), (256, 640), True)
+  cells = np.zeros((4, 2), np.float32), np.ones((4, 1), np.float32)
+
+  def answer(rows):
+    output = np.zeros((4, 85), np.float32)
+    for row, (left, top, right, bottom, part, sure) in zip(output, rows, strict=False):
+      (x, y, wide, tall), (_, at, columns, lines) = part.source, part.target
+      a, b = np.array(((left - x) * columns / wide, (top - y) * lines / tall + at)), np.array(((right - x) * columns / wide, (bottom - y) * lines / tall + at))
+      row[:2], row[2:4], row[4], row[5 + 2] = (a + b) / 2, np.log(b - a), 1.0, sure
+    return read_boxes(output, cells, parts, 0.3)
+  whole, strip = parts
+  far = 700.0, 375.0, 722.0, 392.0
+  one, = answer([(*far, strip, 0.7), (far[0] - 3, far[1] - 2, far[2] + 1, far[3] + 3, whole, 0.8)])
+  assert (one.left, one.top, one.right, one.bottom) == pytest.approx(far, abs=0.01)
+  # Something larger than the strip is cut off by it: only the whole picture counts.
+  near = 640.0, 330.0, 760.0, 440.0
+  one, = answer([(*near, whole, 0.6), (640.0, strip.source[1], 760.0, strip.source[1] + strip.source[3], strip, 0.9)])
+  assert (one.top, one.bottom) == pytest.approx((330, 440), abs=0.01)
 
 
 # When it rests
@@ -317,10 +454,10 @@ def test_the_real_reader_starts_and_ends_with_the_view():
 
 
 def test_the_view_starts_the_reader_a_little_later_and_stops_it(tmp_path):
-  rig, made = Rig(tmp_path, shown=True, cameras=True, larger=True), []
+  rig, made = Rig(tmp_path, shown=True, cameras=True, larger=True, map=False), []
 
   class Reader:
-    def __init__(self, larger):
+    def __init__(self, cameras, larger, roads):
       self.larger, self.closed, self.reads = larger, False, 0
       made.append(self)
 

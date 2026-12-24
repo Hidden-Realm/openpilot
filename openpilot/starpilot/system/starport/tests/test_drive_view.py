@@ -386,7 +386,7 @@ class FakeRenderer:
 class Rig:
   def __init__(self, tmp_path, error=None, load_error=None, **saved):
     self.path, self.now, self.renderer, self.loads, self.reports = tmp_path / "drive_view.json", 100.0, FakeRenderer(error), 0, []
-    settings.write(self.path, **{"cameras": False, **saved})  # no camera reader process, unless the test brings its own
+    settings.write(self.path, **{"cameras": False, "map": False, **saved})  # no camera reader process, unless the test brings its own
     ui = SimpleNamespace(started=True, started_frame=0, is_metric=False, CP=None, params=None, sm=SimpleNamespace(logMonoTime={}))
     native = SimpleNamespace(rl=FakeRaylib(), ui_state=ui, display_message=lambda *args, **kwargs: None, clock_pair_ns=lambda: None,
                              widget_size=lambda document, profile, key: (100, 100))
@@ -538,7 +538,7 @@ def test_a_drag_or_a_cancel_is_not_a_tap():
 
 def test_saved_choices_survive_damage(tmp_path):
   path = tmp_path / "deeper" / "drive_view.json"
-  rest = {"cameras": True, "larger": True}
+  rest = {"cameras": True, "larger": True, "map": True}
   assert settings.read(path) == {"enabled": True, "shown": False, **rest}
   assert settings.write(path, enabled=False) and settings.read(path) == {"enabled": False, "shown": False, **rest}
   assert settings.write(path, shown=True) and settings.read(path) == {"enabled": False, "shown": True, **rest}

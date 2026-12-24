@@ -168,6 +168,8 @@ DESCRIPTIONS = {
   'RetainCameraSaturation': 'Keeps the road camera colors at the fully engaged grade in every on-road driving state.',
   'starport:drive_view': 'Adds a button to the Android Auto screen that swaps the camera for a 3D view of the road. Off removes it and loads none of it.',
   'starport:drive_view_cameras': "Finds other vehicles, people, traffic lights and lane markings in the comma's cameras while the 3D view is open.",
+  'starport:drive_view_map': "Adds cross streets, junctions and the other side of divided roads from Mapbox when they agree with the cameras. " +
+                             "Needs a Mapbox key. Maps are kept on the comma.",
   'starport:drive_view_larger': "Uses a larger detector, on the comma's own GPU, while a Jetlink or Chestnut runs the driving model.",
   'KeepScreenOnGpuLoading': 'Keeps the driving screen visible while an eGPU model loads. Manual Screen Off still works.',
   'TurnOffCommaScreen': 'Pauses comma UI rendering to reduce CPU and GPU use. Tap once to wake the screen.',

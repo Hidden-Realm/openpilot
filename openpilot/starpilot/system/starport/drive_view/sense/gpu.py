@@ -43,7 +43,7 @@ def _take(sock: socket.socket, size: int, seconds: float | None = None) -> bytes
 
 class YoloGpu:
   """Starts the process and talks to it. ``ready`` turns true once it can be used."""
-  LEAST = 0.35
+  LEAST = 0.30
   SHAPE = SHAPE
   name = "graphics chip"
 
@@ -70,15 +70,15 @@ class YoloGpu:
         raise TimeoutError("The graphics detector took too long to start")
     return self.ready
 
-  def look(self, y: np.ndarray, uv: np.ndarray, horizon: float):
-    from openpilot.starpilot.system.starport.drive_view.sense.detector import read_boxes, shrink, window
+  def look(self, y: np.ndarray, uv: np.ndarray, far: tuple[float, float], twice: bool = False):
+    from openpilot.starpilot.system.starport.drive_view.sense.detector import layout, looked, read_boxes, shrink
     height, width = y.shape
-    rows = window(width, height, horizon, SHAPE)
-    self._socket.sendall(shrink(y, uv, rows, SHAPE).tobytes())
+    parts = layout(width, height, far, SHAPE, twice)
+    self._socket.sendall(shrink(y, uv, parts, SHAPE).tobytes())
     count = len(self._grid[0])
     output = np.frombuffer(_take(self._socket, count * len(WANTED) * 4, ANSWER_SECONDS), np.float32).reshape(count, len(WANTED))
     self._full[:, WANTED] = output
-    return read_boxes(self._full, self._grid, rows, width, SHAPE, self.LEAST), rows
+    return read_boxes(self._full, self._grid, parts, self.LEAST), looked(parts)
 
   def close(self) -> None:
     self._process.kill()  # at once: the driving model may be waiting for the chip

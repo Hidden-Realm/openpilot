@@ -5,10 +5,14 @@ Three tile directories, read in this order:
   driven/   tiles near the car while "save as you drive" is on; trimmed at their own cap
   cache/    everything else the map has needed; trimmed least recently used first
 
+A tile is ``<y>.rt``, the lines the map overlay draws, and beside it ``<y>.rd``, what the 3D view needs to know
+about the same roads (``road_detail``). Both come from one download and are kept, moved and deleted together.
+
 State files beside them:
   areas/<id>.json   Galaxy writes definitions; navtilesd updates refresh times under the shared lock
   settings.json     save-as-you-drive (Galaxy writes)
   status.json       download progress, sizes, network and usage (navtilesd writes)
+  driven-days.json  on how many days each tile was driven through (navtilesd writes)
 """
 
 from __future__ import annotations
@@ -26,6 +30,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from openpilot.starpilot.navigation.road_detail import HEADER_BYTES, SUFFIX, downloaded
 from openpilot.starpilot.navigation.road_tiles import DATA_ZOOM, TileKey, meters_per_tile, tiles_in_radius
 
 KINDS = ("saved", "driven", "cache")
@@ -38,6 +43,9 @@ AVERAGE_STORED_BYTES = 6_500               # the same tile reduced to road lines
 AREA_MIN_RADIUS_KM, AREA_MAX_RADIUS_KM, AREA_DEFAULT_RADIUS_KM = 2.0, 200.0, 25.0
 MAX_AREAS = 24
 AREA_REFRESH_SECONDS = 120 * 24 * 3600
+DAY = 24 * 3600
+UNUSED_DAYS = 60                           # a tile nobody drove through for this long is deleted
+UNUSED_DAYS_PER_VISIT, UNUSED_DAYS_MOST = 30, 720  # and this much later for every day it was driven through
 STATUS_STALE_SECONDS = 20.0
 FREE_TILES_PER_MONTH = 200_000             # Mapbox Vector Tiles API free tier
 MAX_AREA_TILES = int(FREE_TILES_PER_MONTH * 0.99)  # bound planning memory as well as a month's downloads
@@ -148,6 +156,51 @@ class TileStore:
     except OSError:
       return None
 
+  # Details, beside the lines
+
+  def read_detail(self, key: TileKey) -> bytes | None:
+    for kind in KINDS:
+      try:
+        return self.path(kind, key).with_suffix(SUFFIX).read_bytes()
+      except OSError:
+        continue
+    return None
+
+  def detail_day(self, key: TileKey) -> int | None:
+    """The day a tile was downloaded with its details, or None when it has none."""
+    for kind in KINDS:
+      try:
+        with self.path(kind, key).with_suffix(SUFFIX).open("rb") as handle:
+          return downloaded(handle.read(HEADER_BYTES))
+      except OSError:
+        continue
+    return None
+
+  def write_detail(self, kind: str, key: TileKey, data: bytes) -> bool:
+    """Written before the tile itself, which decides whether there is one. Losing this in a power cut only costs a download."""
+    path = self.path(kind, key).with_suffix(SUFFIX)
+    try:
+      if not data or not self.has_space(len(data)):
+        return False
+      _mkdir_durable(path.parent)
+      fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".tile-")
+      with os.fdopen(fd, "wb") as handle:
+        handle.write(data)
+      os.replace(temp, path)
+    except OSError:
+      return False
+    return True
+
+  def _follow(self, source: Path, target: Path | None) -> None:
+    """A tile was moved or deleted: its details go along."""
+    try:
+      if target is None:
+        source.with_suffix(SUFFIX).unlink(missing_ok=True)
+      elif source.with_suffix(SUFFIX).exists():
+        os.replace(source.with_suffix(SUFFIX), target.with_suffix(SUFFIX))
+    except OSError:
+      pass
+
   def has(self, kind: str, key: TileKey) -> bool:
     path = self.path(kind, key)
     try:
@@ -190,6 +243,7 @@ class TileStore:
       return False
     if kind != "cache":
       self.path("cache", key).unlink(missing_ok=True)
+      self._follow(self.path("cache", key), None)
     return True
 
   def has_space(self, size: int = 0) -> bool:
@@ -206,6 +260,7 @@ class TileStore:
         try:
           _mkdir_durable(target.parent)
           os.replace(source, target)
+          self._follow(source, target)
           self._pending_sync[target] = (target.parent, source.parent)
           return self._complete_sync(target)
         except OSError:
@@ -215,10 +270,11 @@ class TileStore:
   def touch(self, key: TileKey) -> None:
     path = self.find(key)
     if path is not None and path.parent.parent.parent.name in ("cache", "driven"):
-      try:
-        os.utime(path, None)
-      except OSError:
-        pass
+      for one in (path, path.with_suffix(SUFFIX)):
+        try:
+          os.utime(one, None)
+        except OSError:
+          pass
 
   def size(self, kind: str) -> int:
     total = 0
@@ -230,25 +286,40 @@ class TileStore:
           pass
     return total
 
-  def trim(self, kind: str, max_bytes: int) -> int:
-    """Delete least recently used tiles until the directory is 90% of its cap; returns its size."""
-    entries = []
+  def trim(self, kind: str, max_bytes: int, days: dict[TileKey, int] | None = None) -> int:
+    """Delete tiles nobody has driven through for a long time, then the least useful until the directory is
+    90% of its cap; returns its size. ``days`` says on how many days each was driven through: roads driven often
+    are kept much longer than ones driven once."""
+    days, now = days or {}, _wall()
+    entries: dict[Path, list] = {}  # last used, visits, bytes, files
     for directory, _, names in os.walk(self.root / kind):
       for name in names:
-        full = os.path.join(directory, name)
+        full = Path(directory) / name
         try:
-          info = os.stat(full)
+          info = full.stat()
         except OSError:
           continue
-        entries.append((info.st_mtime, info.st_size, full))
-    total = sum(size for _, size, _ in entries)
-    if total <= max_bytes:
-      return total
-    for _, size, full in sorted(entries):
-      if total <= max_bytes * 0.9:
+        entry = entries.setdefault(full.with_suffix(""), [0.0, 0, 0, []])
+        entry[0], entry[2] = max(entry[0], info.st_mtime), entry[2] + info.st_size
+        entry[3].append(full)
+    total = 0
+    order = []
+    for path, entry in entries.items():
+      total += entry[2]
+      if days:
+        try:
+          entry[1] = days.get(TileKey(int(path.parts[-3]), int(path.parts[-2]), int(path.name)), 0)
+        except (ValueError, IndexError):
+          pass
+      worth = min(UNUSED_DAYS + UNUSED_DAYS_PER_VISIT * entry[1], UNUSED_DAYS_MOST) * DAY
+      order.append((entry[0] + worth, entry[2], entry[3]))
+    full = total > max_bytes
+    for until, size, files in sorted(order, key=lambda row: row[0]):
+      if until > now and not (full and total > max_bytes * 0.9):
         break
       try:
-        os.unlink(full)
+        for path in files:
+          path.unlink()
         total -= size
       except OSError:
         pass
@@ -266,8 +337,51 @@ class TileStore:
         try:
           _mkdir_durable(target.parent)
           os.replace(source, target)
+          self._follow(source, target)
         except OSError:
           source.unlink(missing_ok=True)
+          self._follow(source, None)
+
+
+class DrivenDays:
+  """On how many days each tile was driven through. A road used every day stays; one from a trip long ago goes."""
+  MOST = 20_000
+
+  def __init__(self, root: Path, clock=_wall):
+    self.path, self.clock = Path(root) / "driven-days.json", clock
+    self._days: dict[TileKey, list[int]] = {}  # days, and the last of them
+    self._dirty = False
+    value = read_json(self.path, 1 << 22)
+    for name, row in (value.items() if isinstance(value, dict) else ()):
+      try:
+        z, x, y = (int(part) for part in name.split("/"))
+        self._days[TileKey(z, x, y)] = [int(row[0]), int(row[1])]
+      except (ValueError, TypeError, IndexError, KeyError):
+        continue
+
+  def visit(self, key: TileKey) -> bool:
+    """Count today for a tile; True the first time today."""
+    today = int(self.clock() // DAY)
+    row = self._days.setdefault(key, [0, 0])
+    if row[1] == today:
+      return False
+    row[0], row[1] = row[0] + 1, today
+    self._dirty = True
+    return True
+
+  def counts(self) -> dict[TileKey, int]:
+    return {key: row[0] for key, row in self._days.items()}
+
+  def flush(self) -> None:
+    if not self._dirty:
+      return
+    if len(self._days) > self.MOST:
+      self._days = dict(sorted(self._days.items(), key=lambda item: item[1][1])[-self.MOST:])
+    try:
+      write_json(self.path, {f"{key.z}/{key.x}/{key.y}": row for key, row in self._days.items()})
+      self._dirty = False
+    except OSError:
+      pass
 
 
 # ---------------------------------------------------------------- areas and settings

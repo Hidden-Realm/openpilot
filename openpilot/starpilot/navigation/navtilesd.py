@@ -1,12 +1,13 @@
-"""Road-line tile downloader for the Android Auto map overlay and offline areas.
+"""Road-line tile downloader for the Android Auto map overlay, the 3D view and offline areas.
 
 The only process that requests map tiles. The renderer reads tiles from disk
 and never touches the network, so a slow or metered connection can never stall
 a frame. Priorities, highest first:
 
-  1. Tiles around the car and ahead of it, while the map overlay is on a layout.
+  1. Tiles around the car and ahead of it, while the map overlay is on a layout or the 3D view uses the map.
   2. The active route's corridor.
   3. Offline areas, only on Wi-Fi or Ethernet.
+  4. For the 3D view, everything within a drive of where the car is parked, only on Wi-Fi or Ethernet.
 
 Every request counts toward the month's Mapbox usage shown in Galaxy.
 """
@@ -27,10 +28,12 @@ import requests
 
 from openpilot.starpilot.navigation.google_tiles import GoogleTiles
 from openpilot.starpilot.navigation.offline_roads import (
-  AREA_REFRESH_SECONDS, CACHE_MAX_BYTES, DRIVEN_MAX_BYTES, SAVED_MAX_BYTES, OfflineState, TileStore, Usage, area_tiles,
+  AREA_REFRESH_SECONDS, CACHE_MAX_BYTES, DAY, DRIVEN_MAX_BYTES, SAVED_MAX_BYTES, DrivenDays, OfflineState, TileStore, Usage, area_tiles,
+  read_json, write_json,
 )
+from openpilot.starpilot.navigation.road_detail import SUFFIX, encode, read_tile
 from openpilot.starpilot.navigation.road_tiles import (
-  DATA_ZOOM, MAX_DOWNLOAD_BYTES, MVT_URL, TileFormatError, TileKey, corridor_tiles, decode_mvt_roads, encode_road_tile,
+  DATA_ZOOM, MAX_DOWNLOAD_BYTES, MVT_URL, TileFormatError, TileKey, corridor_tiles, encode_road_tile,
   meters_per_tile, tiles_in_radius, world_xy,
 )
 
@@ -44,6 +47,11 @@ TRIM_INTERVAL_S = 300.0
 LAYOUT_CHECK_S = 15.0
 FAILURE_NETWORK, FAILURE_KEY, FAILURE_SERVER, FAILURE_BUDGET = "network", "key", "server", "budget"
 BUDGET_RECHECK_S = 3600.0
+HOME_RADIUS_M = 25_000.0        # around the parked car, some 550 tiles or 20 MB
+HOME_MOVED_M = 4000.0           # parked this far from last time: look again
+HOME_AGAIN_S = 6 * 3600.0
+HOME_BUDGET = 0.5               # of the month's free tiles, after which only what is needed right now is fetched
+DRIVEN_THROUGH_M = 300.0
 
 
 @dataclass
@@ -53,7 +61,8 @@ class Environment:
   google_key: str = ""              # only while Google is the chosen map style
   network: str = "offline"          # offline, cellular, wifi
   onroad: bool = False
-  map_enabled: bool = False
+  map_enabled: bool = False         # the overlay needs lines, or
+  view_enabled: bool = False        # the 3D view, which needs the details too
   position: tuple[float, float] | None = None
   bearing: float | None = None
   route: list[tuple[float, float]] = field(default_factory=list)
@@ -92,6 +101,7 @@ class Fetcher:
     self.clock = clock
     self.blocked_until = 0.0
     self.failure: str | None = None
+    self.detail = b""  # of the tile fetched last
 
   @property
   def blocked(self) -> bool:
@@ -145,7 +155,8 @@ class Fetcher:
     elif status != 200:
       return None
     try:
-      roads = decode_mvt_roads(data) if data else {}
+      roads, detail = read_tile(data)
+      self.detail = encode(detail, int(time.time() // DAY))  # noqa: TID251 - a date
     except (TileFormatError, OSError, EOFError, ValueError):
       return None
     self.failure = None
@@ -207,6 +218,7 @@ class TileDaemon:
     self.store = store or TileStore()
     self.state = state or OfflineState(self.store.root)
     self.usage = Usage(self.store.root)
+    self.days = DrivenDays(self.store.root, clock=wall)
     self.fetcher = fetcher or Fetcher(usage=self.usage, clock=clock)
     self.clock, self.wall = clock, wall
     self.urgent: deque[TileKey] = deque()
@@ -217,6 +229,13 @@ class TileDaemon:
     self.near_key: tuple | None = None
     self.progress: dict[str, AreaProgress] = {}
     self.known_areas: dict[str, dict] = {}
+    self.home: deque[TileKey] = deque()
+    self.home_at: tuple[float, float] | None = None
+    self.home_done = -math.inf
+    self.want_details = False
+    self.parked_at = self._read_parked()  # where the last drive ended, for when there is no GPS in the garage
+    self._parked_saved = self.parked_at
+    self._was_onroad = False
     self.sweep_needed = True
     self.last_area_fetch = 0.0
     self.last_status = -math.inf
@@ -228,9 +247,31 @@ class TileDaemon:
 
   # ---- planning
 
+  def _read_parked(self) -> tuple[float, float] | None:
+    value = read_json(self.store.root / "parked.json", 4096)
+    try:
+      latitude, longitude = float(value["latitude"]), float(value["longitude"])
+    except (TypeError, KeyError, ValueError):
+      return None
+    return (latitude, longitude) if -84 < latitude < 84 and -180 <= longitude <= 180 else None
+
+  def _save_parked(self) -> None:
+    if self.parked_at is None or self.parked_at == self._parked_saved:
+      return
+    try:
+      write_json(self.store.root / "parked.json", {"latitude": self.parked_at[0], "longitude": self.parked_at[1]})
+      self._parked_saved = self.parked_at
+    except OSError:
+      pass
+
   def plan(self, env: Environment) -> None:
     settings = self.state.settings()
-    if env.onroad and env.map_enabled and env.position is not None:
+    if env.view_enabled != self.want_details:
+      self.want_details, self.near_key, self.route_index = env.view_enabled, None, 0
+    if env.onroad and env.position is not None and (env.map_enabled or env.view_enabled):
+      for key in tiles_in_radius(*env.position, DRIVEN_THROUGH_M):
+        if self.days.visit(key):
+          self.store.touch(key)
       lat, lon = env.position
       cell = (round(lat * 200), round(lon * 200), None if env.bearing is None else round(env.bearing / 30))
       if cell != self.near_key:
@@ -240,6 +281,8 @@ class TileDaemon:
       self.near_key = None
       self.urgent.clear()
     self.urgent_kind = "driven" if settings["saveDriven"] else "cache"
+
+    self._plan_home(env)
 
     route_key = tuple(env.route)
     if route_key != self.route_key:
@@ -263,10 +306,45 @@ class TileDaemon:
         self.progress[area_id] = AreaProgress(area, self.store, refresh=stale)
     self.known_areas = areas
 
+  def _plan_home(self, env: Environment) -> None:
+    """Parked on Wi-Fi: get what the next drive may need, so that it needs no connection."""
+    if env.position is not None:
+      self.parked_at = env.position
+    if self._was_onroad and not env.onroad:
+      self._save_parked()
+    self._was_onroad = env.onroad
+    at = self.parked_at
+    if env.onroad or not env.view_enabled or env.network != "wifi" or at is None:
+      self.home.clear()
+      self.home_at = None
+      return
+    moved = math.inf
+    if self.home_at is not None:
+      (x, y), (u, v) = world_xy(*at), world_xy(*self.home_at)
+      moved = math.hypot(x - u, y - v) * meters_per_tile(at[0])
+    if moved > HOME_MOVED_M or not self.home and self.clock() - self.home_done > HOME_AGAIN_S:
+      self.home_at, self.home_done = at, self.clock()
+      self.home = deque(tiles_in_radius(*at, HOME_RADIUS_M))
+
   # ---- work
+
+  def _missing(self, key: TileKey, *, refresh: bool = False) -> bool:
+    """Whether a tile must be downloaded: it is not there, lacks the details the 3D view needs, or is outdated."""
+    if self.store.find(key) is None:
+      return True
+    if not self.want_details:
+      return False
+    day = self.store.detail_day(key)
+    return day is None or refresh and self.wall() / DAY - day > AREA_REFRESH_SECONDS / DAY
+
+  def _where(self, key: TileKey, kind: str) -> str:
+    """A tile fetched again goes where it already is."""
+    path = self.store.find(key)
+    return kind if path is None else path.parent.parent.parent.name
 
   def _store(self, kind: str, key: TileKey, data: bytes) -> bool:
     sizes = {name: self._tile_size(name, key) for name in self.sizes}
+    self.store.write_detail(kind, key, self.fetcher.detail)
     ok = self.store.write(kind, key, data)
     if ok:
       for name in self.sizes:
@@ -279,10 +357,13 @@ class TileDaemon:
     return ok
 
   def _tile_size(self, kind: str, key: TileKey) -> int:
-    try:
-      return self.store.path(kind, key).stat().st_size
-    except OSError:
-      return 0
+    total = 0
+    for path in ((lines := self.store.path(kind, key)), lines.with_suffix(SUFFIX)):
+      try:
+        total += path.stat().st_size
+      except OSError:
+        pass
+    return total
 
   def _promote(self, kind: str, key: TileKey) -> bool:
     sizes = {name: self._tile_size(name, key) for name in self.sizes}
@@ -294,7 +375,7 @@ class TileDaemon:
   def _urgent_job(self) -> TileKey | None:
     while self.urgent:
       key = self.urgent.popleft()
-      if self.store.find(key) is None:
+      if self._missing(key):
         return key
       if self.urgent_kind == "driven":
         self._promote("driven", key)
@@ -305,7 +386,16 @@ class TileDaemon:
     while self.route_index < len(self.route_plan):
       key = self.route_plan[self.route_index]
       self.route_index += 1
-      if self.store.find(key) is None:
+      if self._missing(key):
+        return key
+    return None
+
+  def _home_job(self) -> TileKey | None:
+    if self.usage.snapshot()["tiles"] > HOME_BUDGET * self.usage.snapshot()["freeTiles"]:
+      self.home.clear()
+    while self.home:
+      key = self.home.popleft()
+      if self._missing(key, refresh=True):
         return key
     return None
 
@@ -323,7 +413,7 @@ class TileDaemon:
     if key is not None:
       data = self.fetcher.fetch(key, env.token)
       if data is not None:
-        if not self._store(self.urgent_kind, key, data):
+        if not self._store(self._where(key, self.urgent_kind), key, data):
           self.urgent.appendleft(key)
       elif self.fetcher.blocked:
         self.urgent.appendleft(key)
@@ -332,7 +422,7 @@ class TileDaemon:
     if key is not None:
       data = self.fetcher.fetch(key, env.token)
       if data is not None:
-        if not self._store("cache", key, data):
+        if not self._store(self._where(key, "cache"), key, data):
           self.route_index -= 1
       elif self.fetcher.blocked:
         self.route_index -= 1
@@ -383,7 +473,21 @@ class TileDaemon:
         progress.index += 1
         progress.retry_after = self.clock() + SERVER_BACKOFF_S
       return 0.0
-    return None
+    return self._step_home(env)
+
+  def _step_home(self, env: Environment) -> float | None:
+    wait = AREA_INTERVAL_S - (self.clock() - self.last_area_fetch)
+    if self.home and wait > 0:
+      return wait
+    if (key := self._home_job()) is None:
+      return None
+    self.last_area_fetch = self.clock()
+    data = self.fetcher.fetch(key, env.token)
+    if data is not None:
+      self._store(self._where(key, self.urgent_kind), key, data)
+    elif self.fetcher.blocked:
+      self.home.appendleft(key)
+    return 0.0
 
   def sweep_saved(self) -> None:
     """Tiles of deleted areas become ordinary cache."""
@@ -409,8 +513,11 @@ class TileDaemon:
       return
     self.last_trim = now
     self.sweep_saved()
-    self.sizes["cache"] = self.store.trim("cache", CACHE_MAX_BYTES)
-    self.sizes["driven"] = self.store.trim("driven", DRIVEN_MAX_BYTES)
+    self.days.flush()
+    self._save_parked()
+    days = self.days.counts()
+    self.sizes["cache"] = self.store.trim("cache", CACHE_MAX_BYTES, days)
+    self.sizes["driven"] = self.store.trim("driven", DRIVEN_MAX_BYTES, days)
     self.sizes["saved"] = self.store.size("saved")
     self.usage.flush()
 
@@ -453,9 +560,16 @@ def _map_enabled() -> bool:
     return False
 
 
-def _environment(sm, owner, map_enabled: bool, now_ns: int) -> Environment:
+def _view_enabled() -> bool:
+  """Whether the 3D view wants the map; where the car is parked matters even when the last drive did not show it."""
+  from openpilot.starpilot.system.starport.drive_view import settings
+  choices = settings.read()
+  return choices["enabled"] and choices["map"]
+
+
+def _environment(sm, owner, map_enabled: bool, now_ns: int, view_enabled: bool = False) -> Environment:
   from openpilot.starpilot.navigation.runtime import location
-  env = Environment(map_enabled=map_enabled)
+  env = Environment(map_enabled=map_enabled, view_enabled=view_enabled)
   try:
     settings = owner.read()
     env.token = settings["token"]
@@ -497,13 +611,13 @@ def main() -> None:
   owner = NavigationOwner()
   from openpilot.starpilot.gps.source import GPS_SERVICES
   sm = messaging.SubMaster(["deviceState", *GPS_SERVICES])
-  map_enabled, layout_checked = False, -math.inf
+  map_enabled, view_enabled, layout_checked = False, False, -math.inf
   while True:
     sm.update(0)
     now = time.monotonic()
     if now - layout_checked > LAYOUT_CHECK_S:
-      layout_checked, map_enabled = now, _map_enabled()
-    env = _environment(sm, owner, map_enabled, time.monotonic_ns())
+      layout_checked, map_enabled, view_enabled = now, _map_enabled(), _view_enabled()
+    env = _environment(sm, owner, map_enabled, time.monotonic_ns(), view_enabled)
     daemon.plan(env)
     daemon.maintain()
     idle = False

@@ -371,3 +371,87 @@ def test_environment_passes_the_google_key_only_while_google_is_chosen():
     settings["mapProvider"] = "mapbox"
     env = navtilesd._environment(sm, owner, True, 0)
   assert env.google_key == "" and env.token == "pk.test"
+
+
+# ---- the 3D view's map
+
+HOME = 36.1147, -115.1728
+
+
+def with_view(**rest):
+  return Environment(token="pk.test", view_enabled=True, **rest)
+
+
+def test_details_come_with_every_tile_and_older_tiles_get_them_only_for_the_view(tmp_path):
+  d = daemon(tmp_path)
+  key = ahead_tiles(*HOME, None)[0]
+  driving = {"token": "pk.test", "network": "cellular", "onroad": True, "position": HOME}
+  run(d, Environment(map_enabled=True, **driving))
+  tiles = len(d.fetcher.session.urls)
+  assert d.store.detail_day(key) is not None and tiles == len(ahead_tiles(*HOME, None))
+  # As tiles from before this were stored: lines only.
+  for detail in tmp_path.rglob("*.rd"):
+    detail.unlink()
+  d.near_key = None
+  run(d, Environment(map_enabled=True, **driving))
+  assert len(d.fetcher.session.urls) == tiles, "the overlay has all it needs"
+  run(d, with_view(network="cellular", onroad=True, position=HOME))
+  assert len(d.fetcher.session.urls) == 2 * tiles and d.store.detail_day(key) is not None
+  assert not list(tmp_path.glob("cache/**/*.rt")), "a tile fetched again stays where it was"
+
+
+def test_parked_on_wifi_everything_within_a_drive_is_fetched_once(tmp_path):
+  d = daemon(tmp_path)
+  run(d, with_view(network="cellular", onroad=True, position=HOME))
+  before = len(d.fetcher.session.urls)
+  run(d, with_view(network="cellular"))
+  assert len(d.fetcher.session.urls) == before, "never over a phone's data"
+  run(d, with_view(network="wifi"))  # no GPS in the garage: where the drive ended is known
+  around = navtilesd.tiles_in_radius(*HOME, navtilesd.HOME_RADIUS_M)
+  assert 400 < len(around) < 900 and all(d.store.detail_day(key) is not None for key in around)
+  after = len(d.fetcher.session.urls)
+  assert after == len(set(d.fetcher.session.urls)), "nothing twice"
+  d.clock.now += navtilesd.HOME_AGAIN_S + 1
+  run(d, with_view(network="wifi"))
+  assert len(d.fetcher.session.urls) == after
+  again = daemon(tmp_path)
+  assert again.parked_at == pytest.approx(HOME), "also after a restart"
+  run(d, Environment(token="pk.test", network="wifi"))
+  assert not d.home
+
+
+def test_most_of_the_months_free_tiles_are_left_for_driving(tmp_path):
+  d = daemon(tmp_path)
+  d.usage.add(int(200_000 * navtilesd.HOME_BUDGET) + 1)
+  run(d, with_view(network="wifi", position=HOME))
+  assert not d.fetcher.session.urls
+  run(d, with_view(network="wifi", onroad=True, position=HOME))
+  assert d.fetcher.session.urls
+
+
+def test_roads_driven_often_are_kept_and_old_ones_go(tmp_path, monkeypatch):
+  from openpilot.starpilot.navigation import offline_roads
+  from openpilot.starpilot.navigation.offline_roads import DAY, UNUSED_DAYS, DrivenDays
+  now = [2_000_000_000.0]
+  monkeypatch.setattr(offline_roads, "_wall", lambda: now[0])
+  store = TileStore(tmp_path, min_free_bytes=0)
+  often, once, fresh = (TileKey(14, 1, y) for y in range(3))
+  for key in (often, once, fresh):
+    assert store.write_detail("driven", key, b"d" * 50) and store.write("driven", key, b"t" * 50)
+  days = DrivenDays(tmp_path, clock=lambda: now[0])
+  days.visit(once)
+  for _ in range(6):
+    now[0] += DAY
+    assert days.visit(often) and not days.visit(often)
+  days.flush()
+  days = DrivenDays(tmp_path, clock=lambda: now[0])
+  assert days.counts() == {often: 6, once: 1}
+  import os
+  for key, age in ((often, UNUSED_DAYS + 40), (once, UNUSED_DAYS + 40), (fresh, 1)):
+    for path in (store.path("driven", key), store.path("driven", key).with_suffix(".rd")):
+      os.utime(path, (now[0] - age * DAY,) * 2)
+  assert store.trim("driven", 10_000, days.counts()) == 200
+  assert store.has("driven", often) and store.has("driven", fresh) and not store.has("driven", once)
+  assert store.detail_day(once) is None and not list(tmp_path.rglob("0/*")) and len(list((tmp_path / "driven").rglob("*.r?"))) == 4
+  # Too many: the one least worth keeping goes first, both of its files.
+  assert store.trim("driven", 150, days.counts()) == 100 and store.has("driven", often)

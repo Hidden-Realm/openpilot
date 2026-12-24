@@ -1,4 +1,5 @@
-"""The 3D view's eyes: reads the road cameras in a process of its own and reports lines and things on the road.
+"""The 3D view's eyes: reads the road cameras in a process of its own and reports lines and things on the road,
+and which of the mapped roads around the car agree with them.
 
 It starts and stops with the 3D view and only ever reads. All its work runs with the idle policy, which
 any other program interrupts at once, on the processor core that is otherwise kept for the two driving
@@ -22,13 +23,15 @@ import numpy as np
 CORE = 7
 MODEL_X = 192.0 * (np.arange(33) / 32.0) ** 2
 PAINT_EVERY = 0.2  # s
-SHARE = 0.45  # of the core's time the detector may use
+SHARE = 0.7  # of the core's time the detector may use, all of it time that nothing else wants
 WARM, HOT = 84.0, 90.0  # degrees C at which the detector slows down, and stops; the comma itself warns at 96
 SLOWER = 1.12  # the driving model taking this much longer than usual means it is being disturbed
 REST = 20.0  # s
 SLOWER_REMOTE = 1.25  # the same with a Chestnut or Jetlink, whose cable and own load add some variation
 RESTS = 3  # after this many that helped the detector stays off until the view is opened again
 BIG_SETTLED = 10.0  # s a chestnut or Jetlink must have been driving before the graphics chip is used
+OPEN_ROAD = 8.0  # m/s from which what is far away matters more than what hangs high above a junction
+NARROW = 0.6  # focal length in picture widths from which a camera sees far
 MAX_AGE = 0.35  # s, the oldest picture worth reading
 
 
@@ -73,22 +76,26 @@ class Throttle:
 class Eyes:
   """Everything but the messages and cameras, so that recorded drives can be replayed through it."""
 
-  def __init__(self, detector):
+  def __init__(self, detector, faces=None, roads=None):
     from openpilot.starpilot.system.starport.drive_view.sense.paint import PaintReader
     from openpilot.starpilot.system.starport.drive_view.sense.place import Level
     from openpilot.starpilot.system.starport.drive_view.sense.tracks import Tracker
-    self.detector = detector
+    self.detector, self.faces, self.roads = detector, faces, roads
     self.paint, self.tracker = PaintReader(), Tracker()
     self.boxes: list[tuple[float, float, float, float]] = []
     self._boxes_at = -1e9
     self.clock = 0.0
     self._level = Level()
     self._model = None
+    self._speed = self._turn = 0.0
 
-  def move(self, speed: float, turn: float, dt: float) -> None:
+  def move(self, speed: float, turn: float, dt: float, beside: tuple[bool, bool] = (False, False)) -> None:
     self.clock += dt
     self.paint.move(speed * dt)
-    self.tracker.move(speed, turn, dt)
+    self.tracker.move(speed, turn, dt, beside)
+    self._speed, self._turn = speed, turn
+    if self.roads is not None:
+      self.roads.move(speed, turn, dt)
 
   def model(self, lines, sure, edges, spread, path_x, path_y) -> None:
     """The driving model's newest view: ``lines`` (4, 33) and ``edges`` (2, 33) to the left at MODEL_X, and its planned path."""
@@ -105,6 +112,33 @@ class Eyes:
     if self._model is not None:
       hidden = self.boxes if self.clock - self._boxes_at < 0.5 else ()
       self.paint.update(picture, self._near[0], self._model[1], self._near[1], self._model[3], hidden, dt)
+
+  def compare(self, dt: float) -> None:
+    """Hold the map against what the cameras see now."""
+    if self.roads is not None and (view := self._our_road()) is not None:
+      self.roads.update(view, dt)
+
+  def _our_road(self):
+    from openpilot.starpilot.system.starport.drive_view.sense.roadmap import View
+    if self._model is None:
+      return None
+    lines, sure, edges, spread, path_x, path_y = self._model
+    there = MODEL_X <= max(min(float(path_x[-1]), 95.0), 12.0)
+    trust = np.clip(sure[1:3] - 0.15, 0.0, 1.0)
+    if trust.max() > 0.3:
+      # Our lane's lines run as the road does, also while the car changes lanes.
+      ahead_x, ahead_y = MODEL_X[there], (lines[1:3, there] * trust[:, None]).sum(axis=0) / trust.sum()
+    else:
+      ahead_x, ahead_y = path_x, path_y
+    near = min(15.0, float(ahead_x[-1]))
+    heading = math.atan2(float(np.interp(near, ahead_x, ahead_y) - np.interp(1.0, ahead_x, ahead_y)), max(near - 1.0, 1.0))
+    # A planned path that swings away is a turn onto another road.
+    leaves = path_x[-1] < 6 and self._speed > 3 or abs(float(path_y[-1]) - float(np.interp(path_x[-1], ahead_x, ahead_y))) > 6 + 0.1 * path_x[-1]
+    seen = [float(edges[side, 0]) if spread[side] < 1.4 else None for side in (0, 1)]
+    further = sum(number >= 4 for number, *_ in self.paint.result())
+    count = int((sure > 0.4).sum()) + further
+    return View(self._yellow(0.0), (seen[0], seen[1]), heading, ahead_x, ahead_y, bool(trust.max() > 0.3 or min(spread) < 1.0),
+                min(count - 1, 6) if count > 1 else 0, bool(leaves or abs(self._turn) > 0.12 and self._speed < 10))
 
   def _road_heading(self, x: float) -> float:
     if self._model is None:
@@ -128,6 +162,22 @@ class Eyes:
              if style is not None and style & YELLOW and number <= 1]
     return min((value for value in found), default=None)
 
+  def _way(self, x: float, y: float) -> tuple[float, int]:
+    """The road's direction at a place, and which way traffic goes there: ours 1, toward us -1, unknown 0."""
+    heading = self._road_heading(x)
+    if self._model is None:
+      return heading, 0
+    lines, sure = self._model[0], self._model[1]
+    left, right = (float(np.interp(max(x, 0.0), MODEL_X, lines[number])) for number in (1, 2))
+    if right - 0.3 < y < left + 0.3 and x < 60 and max(sure[1], sure[2]) > 0.4:
+      return heading, 1
+    if self.roads is not None and (mapped := self.roads.way(x, y)) is not None:
+      return mapped
+    line = self._yellow(x)
+    if line is not None and y > line + 0.6:
+      return heading, -1
+    return heading, int(line is not None and right - 6.0 < y < line)
+
   def _path(self, x: float) -> float | None:
     if self._model is None or x > self._model[4][-1]:
       return None
@@ -135,25 +185,30 @@ class Eyes:
 
   def look(self, picture, lead, dt: float) -> None:
     from openpilot.starpilot.system.starport.drive_view.sense.place import place
-    from openpilot.starpilot.system.starport.drive_view.sense.tracks import Window
+    from openpilot.starpilot.system.starport.drive_view.sense.tracks import READABLE, Window
     camera = picture.camera
-    _, horizon, _ = camera.project(1e5, 0.0)
-    found, rows = self.detector.look(picture.y, picture.uv, float(horizon))
+    down = camera.focal * camera.up * self._level.off
+    far, horizon, _ = camera.project(1e5, 0.0)
+    found, looked = self.detector.look(picture.y, picture.uv, (float(far), float(horizon) + down),
+                                       twice=camera.focal > NARROW * camera.width and self._speed > OPEN_ROAD)
     self.boxes = [(box.left, box.top, box.right, box.bottom) for box in found if box.kind != "light"]
     self._boxes_at = self.clock
-    seen = place(found, camera, picture.y, picture.uv, rows, self._road_heading, lead, self._level)
+    rows = looked.rows
+    seen = place(found, camera, picture.y, picture.uv, rows, self._way, lead, self._level, self.faces)
 
     def in_view(x: float, y: float) -> bool:
-      if x < 4 or math.hypot(x, y) > 60:
+      if x < 4 or 1.05 * camera.focal / math.hypot(x, y) < READABLE * looked.grain:
         return False
       u, v, _ = camera.project(x, y)
       return bool(0.03 * camera.width < u < 0.97 * camera.width and v < rows[1] - 0.03 * camera.height)
-    self.tracker.update(seen, in_view, self._road_heading, self._yellow, dt,
-                        Window(camera, rows[0], rows[1], camera.focal * camera.up * self._level.off))
+    self.tracker.update(seen, in_view, dt, Window(camera, rows[0], rows[1], down, looked.grain, looked.strip))
 
   def report(self) -> dict:
-    return {"lines": [[number, round(offset, 2), style, round(period, 1), round(phase, 2)] for number, offset, style, period, phase in self.paint.result()],
-            "things": self.tracker.result(self._path)}
+    report = {"lines": [[number, round(offset, 2), style, round(period, 1), round(phase, 2)] for number, offset, style, period, phase in self.paint.result()],
+              "things": self.tracker.result(self._path)}
+    if self.roads is not None:
+      report["map"] = self.roads.report()
+    return report
 
 
 def _settle_in() -> None:
@@ -181,7 +236,31 @@ def _picture(client, camera):
   return Picture(y, uv, camera)
 
 
-def run(sock: socket.socket, boost: bool) -> None:
+def stored_roads():
+  """The map matcher, reading the tiles that navtilesd keeps on the comma."""
+  from openpilot.starpilot.navigation.offline_roads import OfflineState, TileStore
+  from openpilot.starpilot.navigation.road_detail import decode
+  from openpilot.starpilot.navigation.road_tiles import TileFormatError
+  from openpilot.starpilot.system.starport.drive_view.sense.roadmap import RoadMap
+  store = TileStore()
+
+  def load(key):
+    raw = store.read_detail(key)
+    try:
+      return decode(raw) if raw is not None else None
+    except TileFormatError:
+      return None
+
+  def missing() -> str:
+    status = OfflineState(store.root).status() or {}
+    if not status.get("hasKey", True):
+      return "no Mapbox key"
+    return {"key": "Mapbox key refused", "budget": "free map data used up", "server": "Mapbox does not answer"}.get(
+      status.get("failure"), "no map here and offline" if status.get("network") == "offline" else "no map downloaded here")
+  return RoadMap(load, missing)
+
+
+def run(sock: socket.socket, *, cameras_on: bool = True, boost: bool = False, roads_on: bool = True) -> None:
   import openpilot.cereal.messaging as messaging
   from msgq.visionipc import VisionIpcClient
   from openpilot.cereal.visionipc import VisionStreamType
@@ -191,11 +270,17 @@ def run(sock: socket.socket, boost: bool) -> None:
 
   sock.setblocking(False)
   parent = os.getppid()
-  small = YoloCpu()
-  eyes, throttle = Eyes(small), Throttle()
+  small, faces, gps = None, None, ()
+  if cameras_on:
+    from openpilot.starpilot.system.starport.drive_view.sense.faces import Faces
+    small, faces = YoloCpu(), Faces()
+  if roads_on:
+    from openpilot.starpilot.gps.source import GPS_SERVICES, bearing, select_location
+    gps = GPS_SERVICES
+  eyes, throttle = Eyes(small, faces, stored_roads() if roads_on else None), Throttle()
   large = None
-  boost_failed = not boost
-  sm = messaging.SubMaster(["modelV2", "carState", "extrinsicsCalibration", "deviceState", "narrowRoadCameraState"])
+  boost_failed = not (boost and cameras_on)
+  sm = messaging.SubMaster(["modelV2", "carState", "extrinsicsCalibration", "deviceState", "narrowRoadCameraState", *gps])
   narrow = VisionIpcClient("camerad", VisionStreamType.VISION_STREAM_NARROW_ROAD, True)
   wide = VisionIpcClient("camerad", VisionStreamType.VISION_STREAM_WIDE_ROAD, True)
   cameras: dict[str, Camera | None] = {"narrow": None, "wide": None}
@@ -240,8 +325,11 @@ def run(sock: socket.socket, boost: bool) -> None:
     if sm["carState"].gearShifter == "reverse":
       speed = -speed
     if last_eof and eof > last_eof:
-      eyes.move(speed, turn, min((eof - last_eof) / 1e9, 0.5))
+      eyes.move(speed, turn, min((eof - last_eof) / 1e9, 0.5), (bool(sm["carState"].leftBlindspot), bool(sm["carState"].rightBlindspot)))
     last_eof = eof
+    if gps and any(sm.updated[service] for service in gps) and (fix := select_location(sm, time.monotonic_ns())) is not None:
+      stamp, place = fix
+      eyes.roads.fix(stamp, place.latitude, place.longitude, bearing(place), (time.monotonic_ns() - stamp) / 1e9)
     age = time.clock_gettime(time.CLOCK_BOOTTIME) - eof / 1e9
     if not 0 <= age < MAX_AGE:
       continue
@@ -265,13 +353,15 @@ def run(sock: socket.socket, boost: bool) -> None:
     fresh = False
     if now >= next_paint:
       began = time.monotonic()
-      eyes.read_paint(picture, min(now - last_paint, 1.0))
-      spent["paint"].append(time.monotonic() - began)
+      if cameras_on:
+        eyes.read_paint(picture, min(now - last_paint, 1.0))
+        spent["paint"].append(time.monotonic() - began)
+      eyes.compare(min(now - last_paint, 1.0))
       next_paint, last_paint, fresh = began + PAINT_EVERY, now, True
     wait = throttle.pause(now, float(sm["deviceState"].maxTempC) if sm.seen["deviceState"] else 0.0)
     if throttle.rests > rests:
       say(note=f"detector resting: {throttle.reason}")
-    if wait is not None and now >= next_look:
+    if cameras_on and wait is not None and now >= next_look:
       view = picture
       if use_wide and wide.is_connected():
         view = _picture(wide, cameras["wide"]) or picture
@@ -294,11 +384,13 @@ def run(sock: socket.socket, boost: bool) -> None:
       next_look = time.monotonic() + max(took * wait, 0.4 if speed < 0.3 else 0.0)
     if fresh:
       age = time.clock_gettime(time.CLOCK_BOOTTIME) - eof / 1e9
-      say(age=round(age, 3), **eyes.report())
+      report = eyes.report()
+      say(age=round(age, 3), **(report if cameras_on else {"map": report["map"]}))
     if now - told > 60.0:
       texts = [f"{name} {len(times) / (now - told):.1f}/s at {1000 * float(np.median(times)):.0f} ms" for name, times in spent.items() if times]
       rests = f", rested {throttle.rests}x: {throttle.reason}" if throttle.rests else ""
-      say(note=f"camera reading: {', '.join(texts) or 'resting'}; {eyes.detector.name}, " +
+      mapped = f"; map {eyes.roads.state} {eyes.roads.why}".rstrip() if eyes.roads is not None else ""
+      say(note=f"camera reading: {', '.join(texts) or 'resting'}; {eyes.detector.name if cameras_on else 'cameras off'}{mapped}, " +
                f"driving model {throttle.recent:.1f} ms (usually {throttle.usual:.1f}){rests}")
       told, spent = now, {"paint": [], "look": []}
   if large is not None:
@@ -327,7 +419,7 @@ def main() -> None:
   _settle_in()
   sock = socket.socket(fileno=int(sys.argv[1]))
   try:
-    run(sock, boost="--larger" in sys.argv)
+    run(sock, cameras_on="--no-cameras" not in sys.argv, boost="--larger" in sys.argv, roads_on="--no-map" not in sys.argv)
   except (BrokenPipeError, ConnectionResetError, ConnectionRefusedError):
     pass  # the view closed
 

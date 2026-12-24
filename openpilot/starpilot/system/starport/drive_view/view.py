@@ -15,6 +15,7 @@ import time
 
 from openpilot.starpilot.drive_state.forward import FORWARD_GEARS
 from openpilot.starpilot.system.starport.drive_view import settings
+from openpilot.starpilot.system.starport.drive_view.badge import MapBadge
 from openpilot.starpilot.system.starport.drive_view.button import SIZE, ViewButton, position
 from openpilot.starpilot.system.starport.drive_view.orbit import Orbit
 from openpilot.starpilot.system.starport.identity import LOG_DIR
@@ -47,7 +48,7 @@ def keep(text: str, path: Path | None = None) -> None:
 
 
 class DriveView:
-  def __init__(self, native, viewport, *, render_size=None, path=None, report: Callable[[str], None] | None = None,
+  def __init__(self, native, viewport, *, render_size=None, fonts=None, path=None, report: Callable[[str], None] | None = None,
                load: Callable | None = None, read_cameras: Callable | None = None, record: Callable | None = None,
                clock: Callable[[], float] = time.monotonic, now_ns: Callable[[], int] = time.monotonic_ns):
     self.native, self.viewport = native, viewport
@@ -62,6 +63,7 @@ class DriveView:
     self.orbit = Orbit()
     self.button = ViewButton(native.rl, self.toggle)
     self.angle = ViewButton(native.rl, self.orbit.next_view, "orbit")
+    self.badge = MapBadge(native.rl, fonts, getattr(native, "font_role", None))
     # Where each button was last drawn, or None while hidden.
     self.at: tuple[float, float] | None = None
     self.angle_at: tuple[float, float] | None = None
@@ -69,7 +71,7 @@ class DriveView:
     self._renderer = self._world = self._spot = self._nearby = self._asked = self._reader = self._recorder = None
     self._texture = 0
     self._failed = False
-    self._reader_choices = (False, False)
+    self._reader_choices = (False, False, False)
     self._last: float | None = None
     self._model_stamp = 0
     self._started_at = 0.0
@@ -129,9 +131,9 @@ class DriveView:
     from openpilot.starpilot.system.starport.drive_view.world import World
     return Renderer(width, height, report=self.report), World()
 
-  def _start_reader(self, larger: bool):
+  def _start_reader(self, cameras: bool, larger: bool, roads: bool):
     from openpilot.starpilot.system.starport.drive_view.sense.client import CameraReader
-    return CameraReader(larger=larger, report=self.report)
+    return CameraReader(cameras=cameras, larger=larger, roads=roads, report=self.report)
 
   @staticmethod
   def _start_recorder():
@@ -141,18 +143,18 @@ class DriveView:
   def _sense(self, now: float) -> dict | None:
     """The camera reader's newest report. It runs apart from this screen, so that it can never hold it up."""
     choices = self._watcher.choices
-    wanted = (choices["cameras"], choices["larger"])
+    wanted = (choices["cameras"], choices["larger"], choices["map"])
     if self._reader is not None and self._reader_choices != wanted:
       self._reader.close()
       self._reader = None
-    if not choices["cameras"] or now - self._started_at < READER_WAITS:
+    if not (choices["cameras"] or choices["map"]) or now - self._started_at < READER_WAITS:
       return None
     if self._reader is None:
-      self._reader, self._reader_choices = self._read_cameras(choices["larger"]), wanted
+      self._reader, self._reader_choices = self._read_cameras(*wanted), wanted
       self._recorder = self._recorder or self._record()
     report = self._reader.read(now)
     if report is not None:
-      self._recorder.keep({key: report[key] for key in ("age", "lines", "things") if key in report}, self.orbit.view, self.orbit.turn)
+      self._recorder.keep({key: report[key] for key in ("age", "lines", "things", "map") if key in report}, self.orbit.view, self.orbit.turn)
     return report
 
   @staticmethod
@@ -282,7 +284,14 @@ class DriveView:
       self._occupied, self._occupied_for = tuple(boxes), customization
     return self._occupied
 
+  def draw_badge(self, state) -> None:
+    """Whether the mapped roads are used: red not at all, yellow because they do not fit what is seen, green yes."""
+    if self.active and self._world is not None and self._watcher.choices["map"]:
+      mapped = self._world.mapped
+      self.badge.draw(self.viewport, mapped.state, self._widgets(state.customization), mapped.why)
+
   def draw_button(self, state) -> None:
+    self.draw_badge(state)
     if not self.enabled:
       self.at = self.angle_at = None
       return

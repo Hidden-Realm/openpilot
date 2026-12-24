@@ -219,7 +219,7 @@ class ProjectionOnroad:
       # The optional 3D view (its switch is in the comma's Display settings) shares the exit button's layer.
       self.drive_view = None
       if getattr(native, 'drive_view', None) is not None:
-        self.drive_view = native.drive_view(native, viewport, render_size=render_size)
+        self.drive_view = native.drive_view(native, viewport, render_size=render_size, fonts=self.fonts)
         self._resources.callback(self.drive_view.close)
       self.onroad.projection_exit_layer = self._corner_buttons
       self.monitor = native.monitor(native.profile.LARGE)

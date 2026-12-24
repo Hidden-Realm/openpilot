@@ -13,6 +13,7 @@ DASH_MIDDLE = 2.25  # where in that measure the middle of a dash is
 # The order of the lines from left to right.
 ORDER = (5, 4, 0, 1, 2, 3, 6, 7)
 WIDE = (1.6, 6.2)  # m between two yellow lines that have a turn lane or a median between them
+TAKEN_BACK = 30  # frames in a row that must say otherwise before a line thought to be dashed is solid, or the reverse
 FORGET = 4.0  # s without a report before the paint is unknown again
 
 
@@ -31,6 +32,8 @@ class Markings:
     self.age = 1e3
     self.between: tuple[int, int, int] | None = None  # left line, right line and kind of the area between two yellow lines
     self.between_fade = 0.0
+    self._dashed: list[bool | None] = [None, None]  # the two lines of our own lane, as guessed from what lies beyond them
+    self._otherwise = [0, 0]
 
   def renumber(self, shift: int) -> None:
     """A lane change: line n of the model is now what n - shift was."""
@@ -87,7 +90,15 @@ class Markings:
 
   def kinds(self, seen: np.ndarray) -> np.ndarray:
     """The strip kind of every line. One whose paint is not known is dashed when there is another beyond it."""
-    guess = (SOLID, DASHED if seen[0] > 0.5 else SOLID, DASHED if seen[3] > 0.5 else SOLID, SOLID) + (SOLID,) * 4
+    for side, (own, beyond) in enumerate(((1, 0), (2, 3))):
+      dashed = bool(seen[beyond] > 0.5)
+      if self._dashed[side] is None:
+        self._dashed[side] = dashed
+      # The outer lines fade first in a lane change, which says nothing about ours.
+      self._otherwise[side] = self._otherwise[side] + 1 if dashed != self._dashed[side] and seen[own] > 0.6 else 0
+      if self._otherwise[side] > TAKEN_BACK:
+        self._dashed[side] = dashed
+    guess = (SOLID, *(DASHED if dashed else SOLID for dashed in self._dashed), SOLID) + (SOLID,) * 4
     return np.array([guess[row] if style is None else PAINT + style for row, style in enumerate(self.style)], np.float64)
 
   def find_between(self, beside: np.ndarray, shown: np.ndarray, dt: float) -> None:

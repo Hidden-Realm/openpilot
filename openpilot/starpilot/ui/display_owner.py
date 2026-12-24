@@ -25,11 +25,13 @@ LABELS = {
   RETAIN_CAMERA_SATURATION: "Retain color saturation through all engagement levels",
   drive_view.KEY: "Android Auto 3D View",
   drive_view.KEY + "_cameras": "3D View: Find Traffic & Lane Markings",
+  drive_view.KEY + "_map": "3D View: Mapped Roads",
   drive_view.KEY + "_larger": "3D View: Larger Detector With Jetlink",
 }
 DRIVE_VIEW_REASONS = {
   drive_view.KEY: "Adds a button to the car screen that swaps the camera for a 3D driving view. Off removes the button and loads none of it.",
   drive_view.KEY + "_cameras": "Reads the comma's cameras while the 3D view is open. It rests by itself when driving needs the comma.",
+  drive_view.KEY + "_map": "Adds roads from Mapbox when they agree with the cameras. Needs a Mapbox key in Galaxy's navigation settings.",
   drive_view.KEY + "_larger": "Sees farther while a Jetlink or Chestnut runs the driving model. Uses the comma's own GPU.",
 }
 AUTO_PREFIX = "display:auto:"

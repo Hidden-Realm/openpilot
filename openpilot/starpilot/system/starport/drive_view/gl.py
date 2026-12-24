@@ -180,9 +180,9 @@ class Mesh:
     gl.BufferSubData(ARRAY_BUFFER, 0, vertices.nbytes, vertices.ctypes.data)
     gl.BindBuffer(ARRAY_BUFFER, 0)
 
-  def draw(self, count: int | None = None) -> None:
+  def draw(self, count: int | None = None, first: int = 0) -> None:
     self.gl.BindVertexArray(self.array)
-    self.gl.DrawElements(TRIANGLES, self.count if count is None else count, UNSIGNED_SHORT, None)
+    self.gl.DrawElements(TRIANGLES, self.count - first if count is None else count, UNSIGNED_SHORT, first * 2 or None)
 
   def close(self) -> None:
     _free(self.gl.DeleteVertexArrays, self.array)

@@ -1,0 +1,739 @@
+"""The mapped roads around the car, and whether they agree with what the cameras see.
+
+GPS puts the car within a few meters of where it is and the map is off by about as much, so neither
+is drawn as it comes. The road the car is on is found first, by place and direction. Then what the driving
+model sees of that road (its yellow line, its edges, how it bends) moves the map into place, and
+says at the same time whether the map can be right. Only a map that has agreed for a while is drawn; one
+that does not fit is never bent to fit.
+
+Everything here is in meters east and north of an anchor near the car. ``Roads`` is one piece of map,
+``RoadMap`` follows the car on it. Neither reads messages nor files, so both can be tested alone.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+import math
+
+import numpy as np
+
+from openpilot.starpilot.navigation.road_detail import BRIDGE, CLASSES, CROSSWALK, LINKS, ONE_WAY, SIGNALS, TUNNEL, Detail
+from openpilot.starpilot.navigation.road_tiles import DATA_ZOOM, EXTENT, TileKey, meters_per_tile, tiles_in_radius, world_xy
+
+OFF, CONFLICT, AGREES = "red", "yellow", "green"  # the map's state, as the badge on the screen shows it
+LANE = 3.6
+# Half of what a road of each class usually measures between its edges, for one-way and two-way traffic.
+HALF = {"motorway": (5.6, 9.0), "trunk": (5.4, 8.0), "primary": (5.2, 7.2), "secondary": (4.6, 6.0), "tertiary": (4.0, 4.6), "street": (3.2, 4.0),
+        "street_limited": (3.0, 3.8), "service": (2.2, 2.8), "track": (1.8, 2.0)}
+LINK_HALF = 2.9
+SERVICE, STREETS = CLASSES.index("service"), CLASSES.index("tertiary")
+REACH = 175.0  # m around the car a piece of map covers; the picture ends at 120
+AGAIN = 35.0  # m driven until the next piece is made
+SPACING = 5.0  # m between the points of a road
+MOST_ROADS = 44
+JOINS = 1.6  # m apart, two ends are one place
+SEARCH = 32.0  # m from the car within which its road is looked for
+LOST = 14.0  # m, a road this far from where the car should be is another road
+WITHIN = math.radians(35)
+BIAS_MOST = 8.0  # m the map and the GPS together may be off
+TWIST_MOST = math.radians(8)
+AGREE_AT, DISAGREE_AT = 0.75, 0.35
+DECIDES = 2.0  # s of comparing before a map that does not agree yet is said to be wrong
+GPS_SETTLES, BEARING_SETTLES = 1.0, 1.2  # s
+GPS_KEEPS = 8.0  # s without a fix, such as under a bridge, during which speed and turning carry the place on
+FIRST_BEARING = 4.0  # m/s, slower the GPS cannot tell the direction
+
+
+def turned(angle):
+  return (angle + math.pi) % (2 * math.pi) - math.pi
+
+
+@dataclass
+class Chain:
+  """A road without gaps: the pieces that lead straight on into each other are one."""
+  points: np.ndarray  # (n, 2)
+  half: np.ndarray  # half its width at each point
+  levels: np.ndarray
+  kind: int
+  one_way: bool
+  name: str
+  opposite: bool = False  # the other side of the divided road we are on
+  tunnel: bool = False
+
+  def __post_init__(self):
+    steps = np.diff(self.points, axis=0)
+    self.lengths = np.maximum(np.hypot(steps[:, 0], steps[:, 1]), 1e-6)
+    self.along = np.concatenate(([0.0], np.cumsum(self.lengths)))
+    self.ways = steps / self.lengths[:, None]
+
+
+def _clip(points: np.ndarray, low: float, high: float) -> list[np.ndarray]:
+  """The parts of a line inside a square. Neighboring tiles repeat each other's roads a little past their edge."""
+  inside = ((points >= low) & (points <= high)).all(axis=1)
+  if inside.all():
+    return [points]
+  parts, current = [], []
+  for a, b in zip(points[:-1], points[1:], strict=True):
+    first, last, step = 0.0, 1.0, b - a
+    for axis in (0, 1):
+      if abs(step[axis]) < 1e-9:
+        if not low <= a[axis] <= high:
+          first, last = 1.0, 0.0
+        continue
+      one, two = sorted(((low - a[axis]) / step[axis], (high - a[axis]) / step[axis]))
+      first, last = max(first, one), min(last, two)
+    if first >= last:
+      if len(current) > 1:
+        parts.append(np.array(current))
+      current = []
+      continue
+    if not current or first > 0:
+      if len(current) > 1:
+        parts.append(np.array(current))
+      current = [a + first * step]
+    current.append(a + last * step)
+    if last < 1:
+      parts.append(np.array(current))
+      current = []
+  if len(current) > 1:
+    parts.append(np.array(current))
+  return parts
+
+
+def _half(kind: int, one_way: bool) -> float:
+  return LINK_HALF if kind in LINKS else HALF[CLASSES[kind]][0 if one_way else 1]
+
+
+def _near(points: np.ndarray, starts: np.ndarray, ways: np.ndarray, lengths: np.ndarray):
+  """Distance (n, m) from each point to each piece of line, and how far along it that is."""
+  dx, dy = points[:, None, 0] - starts[None, :, 0], points[:, None, 1] - starts[None, :, 1]
+  along = np.clip(dx * ways[:, 0] + dy * ways[:, 1], 0.0, lengths)
+  return np.hypot(dx - along * ways[:, 0], dy - along * ways[:, 1]), along
+
+
+class Roads:
+  """The map within REACH of ``around``, as chains with what of their paint is to be seen."""
+
+  def __init__(self, tiles: dict[TileKey, Detail], anchor: tuple[float, float], around: np.ndarray, number: int = 0):
+    self.number, self.around = number, np.array(around, float)
+    self.scale = meters_per_tile(anchor[0]) / EXTENT
+    self._anchor = world_xy(*anchor)
+    lines, self.walks, signals = self._read(tiles)
+    self.chains = self._join(lines)
+    self.signals = np.array(signals).reshape(-1, 2)
+    self._index()
+
+  def _local(self, key: TileKey, points: np.ndarray) -> np.ndarray:
+    x0, y0 = (key.x - self._anchor[0]) * EXTENT, (key.y - self._anchor[1]) * EXTENT
+    return np.stack(((points[:, 0] + x0) * self.scale, -(points[:, 1] + y0) * self.scale), axis=1)
+
+  def _read(self, tiles):
+    lines, walks, signals = [], [], []
+    for key, detail in tiles.items():
+      for points, kind, flags, level, name in detail.lines():
+        around = self._local(key, points.astype(float)) - self.around
+        if around.min(axis=0).max() > REACH or around.max(axis=0).min() < -REACH:
+          continue
+        for part in _clip(points.astype(float), 0.0, float(EXTENT)):
+          for piece in _clip(self._local(key, part) - self.around, -REACH, REACH):
+            piece = piece + self.around
+            keep = np.concatenate(([True], np.hypot(*np.diff(piece, axis=0).T) > 0.05))
+            piece = piece[keep]
+            if len(piece) < 2:
+              continue
+            if kind == CROSSWALK:
+              walks.append(np.stack((piece[0], piece[-1])))
+            else:
+              lines.append((piece, kind, flags, level, name))
+      for kind, x, y in detail.spots.tolist():
+        if kind == SIGNALS and 0 <= x < EXTENT and 0 <= y < EXTENT:
+          place = self._local(key, np.array([[x, y]], float))[0]
+          if abs(place - self.around).max() < REACH:
+            signals.append(place)
+    return lines, walks, signals
+
+  @staticmethod
+  def _join(lines) -> list[Chain]:
+    """Pieces of one road end to end. Where several meet, the two that go straight on into each other are one, and the rest end there."""
+    count = len(lines)
+    if not count:
+      return []
+    ends = np.array([(piece[0], piece[-1]) for piece, *_ in lines]).reshape(-1, 2)  # start and end of each
+    out = np.array([(piece[0] - piece[1], piece[-1] - piece[-2]) for piece, *_ in lines]).reshape(-1, 2)  # pointing out of the line
+    out /= np.maximum(np.hypot(out[:, 0], out[:, 1]), 1e-6)[:, None]
+    apart = np.hypot(ends[:, None, 0] - ends[None, :, 0], ends[:, None, 1] - ends[None, :, 1])
+    options = []
+    for a, b in np.argwhere(apart < JOINS).tolist():
+      if a >= b or a // 2 == b // 2:
+        continue
+      (_, kind, flags, _, name), (_, other_kind, other_flags, _, other_name) = lines[a // 2], lines[b // 2]
+      bend = math.degrees(math.acos(min(max(-float(out[a] @ out[b]), -1.0), 1.0)))
+      one_way, other = bool(flags & ONE_WAY), bool(other_flags & ONE_WAY)
+      if bend > 38 or one_way != other or one_way and a % 2 == b % 2 or (kind in LINKS) != (other_kind in LINKS):
+        continue
+      options.append((bend + 12.0 * (name != other_name) + 6.0 * (kind != other_kind), a, b))
+    partner: dict[int, int] = {}
+    for _, a, b in sorted(options):
+      if a not in partner and b not in partner:
+        partner[a], partner[b] = b, a
+    chains, used = [], set()
+    for number in range(count):
+      if number in used:
+        continue
+      # Walk back to the first piece, then forward.
+      end, seen = number * 2, {number}
+      while (before := partner.get(end)) is not None and before // 2 not in seen:
+        seen.add(before // 2)
+        end = before ^ 1
+      points, half, levels, sizes, tunnel = [], [], [], {}, False
+      flow, name = 0, ""
+      while True:
+        used.add(end // 2)
+        piece, kind, flags, level, called = lines[end // 2]
+        backward = end % 2 == 1
+        shape = piece[::-1] if backward else piece
+        one_way = bool(flags & ONE_WAY)
+        flow = (-1 if backward else 1) if one_way else 0
+        points.append(shape[1:] if points else shape)
+        half.append(np.full(len(points[-1]), _half(kind, one_way)))
+        levels.append(np.full(len(points[-1]), level))
+        length = float(np.hypot(*np.diff(piece, axis=0).T).sum())
+        sizes[kind] = sizes.get(kind, 0.0) + length
+        tunnel = tunnel or bool(flags & TUNNEL and not flags & BRIDGE)
+        name = name or called
+        after = partner.get(end ^ 1)
+        if after is None or after // 2 in used:
+          break
+        end = after
+      shape, wide, level = np.concatenate(points), np.concatenate(half), np.concatenate(levels)
+      if flow < 0:  # one-way roads run the way their traffic goes
+        shape, wide, level = shape[::-1], wide[::-1], level[::-1]
+      chains.append(Chain(shape, wide, level, max(sizes, key=lambda kind: sizes[kind]), flow != 0, name, tunnel=tunnel))
+    return chains
+
+  def _index(self) -> None:
+    empty = np.zeros((0, 2))
+    self.starts = np.concatenate([chain.points[:-1] for chain in self.chains]) if self.chains else empty
+    self.ways = np.concatenate([chain.ways for chain in self.chains]) if self.chains else empty
+    self.lengths = np.concatenate([chain.lengths for chain in self.chains]) if self.chains else empty[:, 0]
+    self.owner = np.repeat(np.arange(len(self.chains)), [len(chain.lengths) for chain in self.chains]).astype(int)
+    self.first = np.concatenate([chain.along[:-1] for chain in self.chains]) if self.chains else empty[:, 0]
+    self.halves = np.concatenate([chain.half[:-1] for chain in self.chains]) if self.chains else empty[:, 0]
+    self.levels = np.concatenate([chain.levels[:-1] for chain in self.chains]) if self.chains else empty[:, 0]
+    self.one_way = np.array([chain.one_way for chain in self.chains], bool)[self.owner]
+    self.kinds = np.array([chain.kind for chain in self.chains], int)[self.owner]
+
+  def around_point(self, point: np.ndarray):
+    """Distance to each piece of road, and how far along its chain the nearest place is."""
+    apart, along = _near(point[None], self.starts, self.ways, self.lengths)
+    return apart[0], self.first + along[0]
+
+  def ahead(self, chain: int, start: float, way: int, places: np.ndarray) -> np.ndarray:
+    """Points of a chain ``places`` meters on from ``start``, following ``way``; NaN past its end."""
+    line = self.chains[chain]
+    at = start + way * places
+    x, y = np.interp(at, line.along, line.points[:, 0]), np.interp(at, line.along, line.points[:, 1])
+    out = (at < -1e-6) | (at > line.along[-1] + 1e-6)
+    x[out] = y[out] = np.nan
+    return np.stack((x, y), axis=1)
+
+  # What of it is drawn
+
+  def drawing(self, own: int, start: float, way: int, half: float | None, lanes: int) -> dict:
+    """The roads as the screen needs them; see ``mapped.py``. ``half`` and ``lanes`` are what the cameras see of our own side."""
+    ours = self.chains[own]
+    self._measure(own, start, way, half)
+    level = float(np.interp(start, ours.along, ours.levels))
+    order = sorted(range(len(self.chains)), key=lambda number: self._rank(number, own))
+    roads = []
+    for number in order:
+      if len(roads) >= MOST_ROADS:
+        break
+      chain = self.chains[number]
+      if chain.tunnel and number != own:
+        continue
+      count = max(int(math.ceil(chain.along[-1] / SPACING)), 1) + 1
+      at = np.linspace(0, chain.along[-1], count)
+      points = np.stack((np.interp(at, chain.along, chain.points[:, 0]), np.interp(at, chain.along, chain.points[:, 1])), axis=1)
+      wide, high = np.interp(at, chain.along, chain.half), np.interp(at, chain.along, chain.levels)
+      there = self._reaches(points, high, own, level) if number != own else np.ones(count, bool)
+      if number != own and chain.kind == SERVICE:
+        there &= np.hypot(*(points - self.around).T) < 90
+      if not there.any():
+        continue
+      paint = self._paint(number, points, wide, chain)
+      mask = [int(a) << 3 | int(b) << 2 | int(c) << 1 | int(d) for a, b, c, d in zip(there, *paint, strict=True)]
+      first, last = np.flatnonzero(there)[[0, -1]]
+      keep = slice(max(first - 1, 0), last + 2)
+      ramp = chain.kind in LINKS
+      small, lane = chain.kind >= SERVICE and not ramp, STREETS < chain.kind < SERVICE
+      flags = int(number == own) | chain.opposite << 1 | chain.one_way << 2 | ramp << 3 | small << 4 | lane << 5
+      roads.append({"f": flags, "n": lanes if (number == own or chain.opposite) and chain.one_way else 0,
+                    "p": np.rint(points[keep] * 10).astype(int).ravel().tolist(), "w": np.rint(wide[keep] * 10).astype(int).tolist(),
+                    "m": "".join(f"{value:x}" for value in mask[keep])})
+    return {"id": self.number, "roads": roads, "lights": self._lights(own, start, way), "walks": self._walks(roads)}
+
+  def _rank(self, number: int, own: int) -> float:
+    if number == own:
+      return -1e9
+    chain = self.chains[number]
+    apart, _ = _near(self.around[None], chain.points[:-1], chain.ways, chain.lengths)
+    return float(apart.min()) + (60.0 if chain.kind == SERVICE else 0.0) - (40.0 if chain.opposite else 0.0)
+
+  def _measure(self, own: int, start: float, way: int, half: float | None) -> None:
+    """Which chain is the other side of our road, and widths: as seen for our road and its other side, and never into each other."""
+    ours = self.chains[own]
+    here, heading = self.ahead(own, start, way, np.zeros(1))[0], self.heading(own, start) * way
+    for number, chain in enumerate(self.chains):
+      chain.opposite = False
+      if number == own or not ours.one_way or not chain.one_way:
+        continue
+      apart, _ = _near(here[None], chain.points[:-1], chain.ways, chain.lengths)
+      nearest = int(apart[0].argmin())
+      same = chain.name == ours.name and bool(ours.name) or chain.kind == ours.kind
+      chain.opposite = bool(same and apart[0, nearest] < 70 and float(chain.ways[nearest] @ heading) < -0.85)
+    if half is not None:
+      for number, chain in enumerate(self.chains):
+        if number == own or chain.opposite or chain.name == ours.name and ours.name and chain.one_way == ours.one_way:
+          chain.half = np.clip(np.full(len(chain.half), half), 2.8, 11.0)
+    # Two sides of one road, drawn nearer to each other than they are wide, share what there is.
+    for number, chain in enumerate(self.chains):
+      others = self.one_way & (self.owner != number)
+      if not chain.one_way or not others.any():
+        continue
+      apart, _ = _near(chain.points, self.starts[others], self.ways[others], self.lengths[others])
+      ways = np.concatenate((chain.ways, chain.ways[-1:]))
+      facing = ways @ self.ways[others].T < -0.8
+      nearest = np.where(facing, apart, np.inf).min(axis=1)
+      chain.half = np.minimum(chain.half, np.maximum(nearest / 2 - 0.35, 1.6))
+    self._index()
+
+  def heading(self, chain: int, start: float) -> np.ndarray:
+    line = self.chains[chain]
+    return line.ways[int(np.clip(np.searchsorted(line.along, start, "right") - 1, 0, len(line.ways) - 1))]
+
+  def _reaches(self, points: np.ndarray, levels: np.ndarray, own: int, level: float) -> np.ndarray:
+    """Without what passes over or under our road: everything is drawn on one plane."""
+    ours = self.chains[own]
+    apart, _ = _near(points, ours.points[:-1], ours.ways, ours.lengths)
+    nearest = apart.argmin(axis=1)
+    there = np.where(apart[np.arange(len(points)), nearest] < 45, abs(levels - ours.levels[:-1][nearest]) < 0.5, levels <= level + 0.5)
+    return there
+
+  def _paint(self, number: int, points: np.ndarray, wide: np.ndarray, chain: Chain):
+    """Where its left edge, middle line and right edge are to be seen: not across other roads. (3 x n)"""
+    steps = np.gradient(points, axis=0)
+    steps /= np.maximum(np.hypot(steps[:, 0], steps[:, 1]), 1e-6)[:, None]
+    side = np.stack((-steps[:, 1], steps[:, 0]), axis=1) * wide[:, None]
+    others = (self.owner != number) & (self.levels[:] == np.median(chain.levels))
+    if chain.kind != SERVICE:
+      others &= self.kinds != SERVICE  # a driveway does not interrupt a street's lines, except that its curb is lowered
+    if not others.any():
+      return np.ones((3, len(points)), bool)
+    spots = np.concatenate((points + side, points, points - side))
+    apart, _ = _near(spots, self.starts[others], self.ways[others], self.lengths[others])
+    covered = (apart < self.halves[others] + 0.4).any(axis=1).reshape(3, -1)
+    if not chain.one_way:
+      covered[1] |= covered[0] & covered[2]
+    return ~covered
+
+  def _lights(self, own: int, start: float, way: int) -> list[list[float]]:
+    """Traffic lights our road comes to: one for each junction, at its right side, with the direction we come from."""
+    ours = self.chains[own]
+    if not len(self.signals):
+      return []
+    apart, along = _near(self.signals, ours.points[:-1], ours.ways, ours.lengths)
+    nearest = apart.argmin(axis=1)
+    rows = np.arange(len(self.signals))
+    places = (ours.along[:-1][nearest] + along[rows, nearest] - start) * way
+    close = apart[rows, nearest] < np.interp(ours.along[:-1][nearest], ours.along, ours.half) + (12.0 if ours.one_way else 4.0)
+    found, last = [], -1e9
+    for place in np.sort(places[close]).tolist():
+      if place - last > 28:
+        at = start + way * place
+        x, y = np.interp(at, ours.along, ours.points[:, 0]), np.interp(at, ours.along, ours.points[:, 1])
+        ahead = self.heading(own, at) * way
+        half = float(np.interp(at, ours.along, ours.half)) + 0.8
+        found.append([round(float(x + ahead[1] * half), 1), round(float(y - ahead[0] * half), 1), round(math.atan2(ahead[1], ahead[0]), 2)])
+      last = place
+    return found
+
+  def _walks(self, roads: list[dict]) -> list[list[float]]:
+    near = [walk for walk in self.walks if 3.0 < np.hypot(*(walk[1] - walk[0])) < 40 and np.hypot(*(walk.mean(axis=0) - self.around)) < 130]
+    return [[round(float(value), 1) for value in walk.ravel()] for walk in near[:16]]
+
+
+@dataclass
+class View:
+  """What the cameras see of our road, all to the left of the car: where its middle should be, how it runs ahead, how wide it is."""
+  yellow: float | None = None  # the line that divides us from oncoming traffic
+  edges: tuple[float | None, float | None] = (None, None)
+  heading: float = 0.0  # its direction beside the car
+  path_x: np.ndarray = field(default_factory=lambda: np.zeros(0))  # where it goes
+  path_y: np.ndarray = field(default_factory=lambda: np.zeros(0))
+  road: bool = False  # there is one to be seen
+  lanes: int = 0  # of our side
+  turning: bool = False  # the car is about to leave it
+
+
+@dataclass
+class Match:
+  chain: int
+  start: float  # m along it
+  way: int  # 1 when the car goes the way it runs
+  aside: float  # m the road's line is left of the car
+  heading: float  # the road's direction from the car's
+  cost: float
+
+
+class RoadMap:
+  """Where the car is on the map, and whether the map can be believed. ``load(key)`` gives a stored tile or None, and
+  ``missing()`` a reason why there may be none."""
+
+  def __init__(self, load: Callable[[TileKey], Detail | None], missing: Callable[[], str] | None = None):
+    self._load, self._missing = load, missing or (lambda: "no map downloaded here")
+    self._asked, self._answer = -1e9, ""
+    self._tiles: dict[TileKey, Detail | None] = {}
+    self._retry: dict[TileKey, float] = {}
+    self.anchor: tuple[float, float] | None = None
+    self.place = np.zeros(2)
+    self.heading = 0.0
+    self.speed = 0.0
+    self._heading_known = False
+    self._fix_age = 1e9
+    self._stamp = 0
+    self.bias = np.zeros(2)  # what has to be added to the GPS place to fit the map to the cameras
+    self.twist = 0.0
+    self.clock = 0.0
+    self.roads: Roads | None = None
+    self.match: Match | None = None
+    self.score = 0.0
+    self.state, self.why = OFF, "no position yet"
+    self._judged, self._reason = 0.0, ""
+    self.picture: dict | None = None  # the newest drawing
+    self._half: float | None = None
+    self._lanes = 0
+    self._made_for: tuple = ()
+    self._number = 0
+    self._loaded: frozenset = frozenset()
+    self._sent = -1
+    self._sent_at = -1e9
+    self._seen_road = 0.0
+    self._need = 0.0  # m the map would have to move sideways to fit
+
+  # Where the car is
+
+  def move(self, speed: float, turn: float, dt: float) -> None:
+    self.clock += dt
+    self.speed = speed
+    self._fix_age += dt
+    middle = self.heading + turn * dt / 2
+    self.place += np.array((math.cos(middle), math.sin(middle))) * speed * dt
+    self.heading = turned(self.heading + turn * dt)
+
+  def fix(self, stamp: int, latitude: float, longitude: float, bearing: float | None, age: float = 0.0) -> None:
+    """A GPS fix, ``age`` seconds old. ``bearing`` is in degrees from north, clockwise."""
+    if stamp == self._stamp or not all(map(math.isfinite, (latitude, longitude))) or abs(latitude) > 84:
+      return
+    self._stamp = stamp
+    if self.anchor is None or self._far(latitude, longitude):
+      self._drop((latitude, longitude))
+    scale = meters_per_tile(self.anchor[0])
+    x, y = world_xy(latitude, longitude)
+    ax, ay = world_xy(*self.anchor)
+    seen = np.array(((x - ax) * scale, (ay - y) * scale))
+    if bearing is not None and math.isfinite(bearing) and self.speed > FIRST_BEARING:
+      way = turned(math.radians(90 - bearing))
+      if not self._heading_known:
+        self.heading, self._heading_known = way, True
+      else:
+        self.heading = turned(self.heading + turned(way - self.heading) * (1 - math.exp(-0.1 / BEARING_SETTLES)))
+    seen += np.array((math.cos(self.heading), math.sin(self.heading))) * self.speed * min(max(age, 0.0), 1.0)
+    jump = float(np.hypot(*(seen - self.place)))
+    if self._fix_age > GPS_KEEPS or jump > 40:
+      self.place = seen
+    else:
+      # Standing still the GPS wanders, and the car does not.
+      settles = GPS_SETTLES if self.speed > 1 else 8.0
+      self.place = self.place + (seen - self.place) * (1 - math.exp(-min(self._fix_age, 1.0) / settles))
+    self._fix_age = 0.0
+
+  def _far(self, latitude: float, longitude: float) -> bool:
+    x, y = world_xy(latitude, longitude)
+    ax, ay = world_xy(*self.anchor)
+    return math.hypot(x - ax, y - ay) > 6  # tiles, some 12 km: numbers stay small
+
+  def _drop(self, anchor: tuple[float, float]) -> None:
+    if self.anchor is not None:
+      # The same place, counted from a new anchor.
+      scale = meters_per_tile(anchor[0])
+      (x, y), (ax, ay) = world_xy(*anchor), world_xy(*self.anchor)
+      self.place = self.place - np.array(((x - ax) * scale, (ay - y) * scale))
+    self.anchor, self.roads, self.match, self.picture = anchor, None, None, None
+    self._made_for = ()
+
+  # The map around it
+
+  def _tile(self, key: TileKey) -> Detail | None:
+    if self._tiles.get(key) is None and self.clock >= self._retry.get(key, -1.0):
+      self._tiles[key] = self._load(key)
+      self._retry[key] = self.clock + 5.0
+    return self._tiles.get(key)
+
+  def _around(self) -> None:
+    """Make a new piece of map when the car has come far enough on the last one, or more tiles have arrived."""
+    scale = meters_per_tile(self.anchor[0])
+    ax, ay = world_xy(*self.anchor)
+    n = float(1 << DATA_ZOOM)
+    x, y = ax + self.place[0] / scale, ay - self.place[1] / scale
+    latitude = math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * y / n))))
+    keys = tiles_in_radius(latitude, x / n * 360 - 180, REACH * 1.45)
+    found = {key: tile for key in keys if (tile := self._tile(key)) is not None}
+    loaded = frozenset(found)
+    if len(self._tiles) > 24:
+      self._tiles = {key: tile for key, tile in self._tiles.items() if key in loaded}
+      self._retry = {key: when for key, when in self._retry.items() if key in keys}
+    if self.roads is not None and loaded == self._loaded and np.hypot(*(self.place - self.roads.around)) < AGAIN:
+      return
+    held = self._held_points()
+    self._loaded = loaded
+    self._number += 1
+    self.roads = Roads(found, self.anchor, self.place.copy(), self._number) if found else None
+    self._made_for = ()
+    self.match = self._again(held)
+
+  def _held_points(self):
+    if self.roads is None or self.match is None:
+      return None
+    chain = self.roads.chains[self.match.chain]
+    return self.roads.ahead(self.match.chain, self.match.start, self.match.way, np.zeros(1))[0], self.roads.heading(self.match.chain, self.match.start) * \
+           self.match.way, chain.one_way
+
+  def _again(self, held) -> Match | None:
+    """The road the car was on, in a new piece of map."""
+    if held is None or self.roads is None or not len(self.roads.starts):
+      return None
+    point, way, one_way = held
+    apart, along = self.roads.around_point(point)
+    cost = apart + 20 * (1 - abs(self.roads.ways @ way)) + 5.0 * (self.roads.one_way != one_way)
+    best = int(cost.argmin())
+    if cost[best] > 3:
+      return None
+    return Match(int(self.roads.owner[best]), float(along[best]), 1 if self.roads.ways[best] @ way >= 0 else -1, 0.0, 0.0, 0.0)
+
+  # Whether they agree
+
+  def update(self, view: View, dt: float) -> None:
+    """Compare with what the cameras see now."""
+    if self.anchor is None or self._fix_age > GPS_KEEPS:
+      return self._off("no GPS")
+    if not self._heading_known:
+      return self._off("waiting for a direction")
+    self._around()
+    if self.roads is None:
+      if self.clock - self._asked > 5:
+        self._asked, self._answer = self.clock, self._missing()
+      return self._off(self._answer)
+    self._seen_road += (float(view.road) - self._seen_road) * (1 - math.exp(-dt / 1.0))
+    self.bias *= math.exp(-dt / 90)
+    match = self._find(view)
+    if match is None:
+      if self._seen_road < 0.5:
+        return self._off("no mapped road here")  # such as on a parking lot
+      self.match = None
+      return self._judge(-1.0, "a road is seen that is not on the map", dt)
+    self.match = match
+    if view.turning:
+      return self._judge(0.0, self._reason, dt)
+    self._fit(view, dt)
+    good, why = self._compare(view)
+    self._learn(view, dt)
+    return self._judge(good, why, dt)
+
+  def _off(self, why: str) -> None:
+    self.state, self.why, self.score = OFF, why, 0.0
+    self._judged, self._reason = 0.0, ""
+    self.match = None
+
+  def _judge(self, good: float, why: str, dt: float) -> None:
+    self.score = min(max(self.score + good * dt * (0.8 if good > 0 else 1.1), 0.0), 1.0)
+    self._judged += dt
+    if good < 0:
+      self._reason = why
+    if self.score >= AGREE_AT:
+      self.state = AGREES
+    elif self.score <= DISAGREE_AT and (self.state != OFF or self._judged > DECIDES):
+      self.state = CONFLICT
+      if self.score <= 0:  # start over from the GPS place alone
+        self.bias *= math.exp(-dt / 2.0)
+        self.twist *= math.exp(-dt / 2.0)
+    self.why = {AGREES: "", CONFLICT: self._reason or why, OFF: "comparing"}[self.state]
+
+  def _find(self, view: View) -> Match | None:
+    """The road the car is on: near, in its direction, and preferably still the same one."""
+    roads = self.roads
+    if not len(roads.starts):
+      return None
+    place = self.place + self.bias
+    apart, along = roads.around_point(place)
+    heading = np.array((math.cos(self.heading), math.sin(self.heading)))
+    forward, across = roads.ways @ heading, roads.ways @ np.array((-heading[1], heading[0]))
+    # The road's direction from the car's, the way the car goes. One-way roads are only driven one way.
+    way = np.where(forward >= 0, 1, -1)
+    off = np.arctan2(across * way, abs(forward)) - view.heading
+    usable = (apart < SEARCH) & (abs(off) < WITHIN) & ~(roads.one_way & (forward < 0))
+    if not usable.any():
+      return None
+    cost = (np.maximum(apart - roads.halves, 0.0) / 4.0) ** 2 + (apart / 9.0) ** 2 + (off / math.radians(10)) ** 2
+    cost += np.where((roads.kinds == SERVICE) & (self.speed > 14), 6.0, 0.0) + np.where((roads.kinds > STREETS) & (self.speed > 24), 3.0, 0.0)
+    if self.match is not None:
+      cost = np.where(roads.owner == self.match.chain, cost - 2.5, cost)
+    cost = np.where(usable, cost, np.inf)
+    best = int(cost.argmin())
+    if apart[best] > LOST + roads.halves[best]:
+      return None
+    chain, start = int(roads.owner[best]), float(along[best])
+    point = roads.ahead(chain, start, 1, np.zeros(1))[0] - place
+    aside = float(-heading[1] * point[0] + heading[0] * point[1])
+    return Match(chain, start, int(way[best]), aside, float(np.arctan2(across[best] * way[best], abs(forward[best]))), float(cost[best]))
+
+  def _middle(self, view: View) -> tuple[float, float] | None:
+    """Where the cameras put the road's own line, to the left of the car, and how much that is worth."""
+    chain = self.roads.chains[self.match.chain]
+    left, right = view.edges
+    if chain.one_way:
+      if left is not None and right is not None and 4.0 < left - right < 26:
+        return (left + right) / 2, 1.0
+      return None
+    if view.yellow is not None:
+      return view.yellow, 1.0
+    if left is not None and right is not None and 5.0 < left - right < 26:
+      return (left + right) / 2, 0.6
+    return None
+
+  def _fit(self, view: View, dt: float) -> None:
+    """Move and turn the map to where the cameras see the road."""
+    match, chain = self.match, self.roads.chains[self.match.chain]
+    middle = self._middle(view)
+    if middle is not None:
+      need, worth = middle[0] - match.aside, middle[1]
+    else:
+      # At least the car is on the road, and on its own side of it.
+      half = float(np.interp(match.start, chain.along, chain.half))
+      low, high = (-half + 1.2, half - 1.2) if chain.one_way else (0.9, max(half - 1.0, 1.4))
+      need, worth = min(max(match.aside, low), high) - match.aside, 0.5
+    self._need = need
+    if abs(need) < BIAS_MOST:
+      step = need * worth * (1 - math.exp(-dt / 0.8))
+      # Left of the car on the map is where the road has to go; so the car has to go the other way.
+      side = np.array((-math.sin(self.heading), math.cos(self.heading)))
+      self.bias = self.bias - side * step
+      match.aside += step
+      size = float(np.hypot(*self.bias))
+      if size > BIAS_MOST:
+        self.bias *= BIAS_MOST / size
+    off = view.heading - match.heading
+    self.twist += (min(max(off, -TWIST_MOST), TWIST_MOST) - self.twist) * (1 - math.exp(-dt / 1.5))
+
+  def pose(self) -> tuple[float, float, float]:
+    """The car on the map as it is drawn."""
+    x, y = self.place + self.bias
+    return float(x), float(y), turned(self.heading - self.twist)
+
+  def to_car(self, points: np.ndarray) -> np.ndarray:
+    x, y, heading = self.pose()
+    c, s = math.cos(heading), math.sin(heading)
+    dx, dy = points[..., 0] - x, points[..., 1] - y
+    return np.stack((c * dx + s * dy, c * dy - s * dx), axis=-1)
+
+  def _compare(self, view: View) -> tuple[float, str]:
+    match = self.match
+    if abs(self._need) > BIAS_MOST:
+      return -1.0, f"road {abs(self._need):.0f} m beside where it is seen"
+    if abs(view.heading - match.heading) > math.radians(14):
+      return -1.0, "road runs another way than seen"
+    if len(view.path_x) < 2 or not view.road:
+      # Behind a truck at a light there is little to see, and nothing has changed.
+      return 0.3 if self._seen_road > 0.2 else 0.0 if self.speed < 4 else -0.15, "no road seen"
+    last = float(min(view.path_x[-1], 95.0))
+    places = np.arange(8.0, max(last, 9.0), 8.0)
+    line = self.to_car(self.roads.ahead(match.chain, match.start, match.way, np.arange(0.0, last + 25.0, 5.0)))
+    line = line[np.isfinite(line[:, 0])]
+    if len(line) < 2 or (np.diff(line[:, 0]) <= 0).any():
+      line = line[:int(np.argmax(np.diff(line[:, 0], append=-1.0) <= 0)) + 1]
+    if len(line) < 2:
+      return 0.0, "road ends here"
+    places = places[places < line[-1, 0]]
+    if not len(places):
+      return 0.3, ""
+    mapped = np.interp(places, line[:, 0], line[:, 1]) - np.interp(0.0, line[:, 0], line[:, 1])
+    seen = np.interp(places, view.path_x, view.path_y) - np.interp(0.0, view.path_x, view.path_y)
+    worst = float((abs(mapped - seen) / (1.0 + 0.03 * places + 0.0004 * places ** 2)).max())
+    if worst > 1.35:
+      return -1.0, "road bends differently than seen"
+    return 1.0 if worst < 1.0 else 0.0, ""
+
+  def _learn(self, view: View, dt: float) -> None:
+    """How wide our road is and how many lanes our side has, for what is out of sight."""
+    left, right = view.edges
+    if left is not None and right is not None and 5.0 < left - right < 24:
+      half = (left - right) / 2
+      self._half = half if self._half is None or abs(half - self._half) > 3 else self._half + (half - self._half) * (1 - math.exp(-dt / 4))
+    if view.lanes:
+      self._lanes = view.lanes
+
+  # What others want to know
+
+  def drawing(self) -> dict | None:
+    """The piece of map to draw, made anew when it changed."""
+    if self.state != AGREES or self.match is None:
+      return None
+    half = None if self._half is None else round(self._half * 2) / 2
+    made_for = self.roads.number, self.match.chain, half, self._lanes
+    if made_for != self._made_for:
+      first = self._made_for[:2] != made_for[:2]
+      if first or self.picture is None or self.clock - self._sent_at > 4:
+        self._made_for = made_for
+        self.picture = self.roads.drawing(self.match.chain, self.match.start, self.match.way, half, self._lanes)
+        self._number += 1
+        self.picture["id"] = self._number
+    return self.picture
+
+  def report(self) -> dict:
+    """For the screen: the state, where the car is, and the roads once for each piece of map and again every few seconds."""
+    result = {"state": self.state, "why": self.why}
+    picture = self.drawing()
+    if picture is not None:
+      x, y, heading = self.pose()
+      result["at"] = [round(x, 2), round(y, 2), round(heading, 4)]
+      result["id"] = picture["id"]
+      if picture["id"] != self._sent or self.clock - self._sent_at > 5:
+        self._sent, self._sent_at = picture["id"], self.clock
+        result["map"] = picture
+    return result
+
+  def way(self, x: float, y: float) -> tuple[float, int] | None:
+    """The direction of the mapped road at a place given from the car, and which way its traffic goes; None beside every road."""
+    if self.state != AGREES or self.roads is None:
+      return None
+    px, py, heading = self.pose()
+    c, s = math.cos(heading), math.sin(heading)
+    apart, _ = self.roads.around_point(np.array((px + c * x - s * y, py + s * x + c * y)))
+    inside = apart - self.roads.halves
+    best = int(inside.argmin())
+    if inside[best] > 1.5:
+      return None
+    way = self.roads.ways[best]
+    off = turned(math.atan2(way[1], way[0]) - heading)
+    ours = 1 if abs(off) <= math.pi / 2 else -1
+    if ours < 0:
+      off = turned(off + math.pi)
+    if self.roads.one_way[best]:
+      return off, ours
+    # Two-way: traffic keeps to the right of the road's line.
+    start = self.roads.starts[best]
+    across = way[0] * (py + s * x + c * y - start[1]) - way[1] * (px + c * x - s * y - start[0])  # left of the line, the way it runs
+    if abs(across) < 0.8:
+      return off, 0
+    return off, -1 if across * ours > 0 else 1

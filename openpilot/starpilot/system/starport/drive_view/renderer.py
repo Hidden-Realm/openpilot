@@ -9,7 +9,7 @@ import numpy as np
 
 from openpilot.starpilot.system.starport.drive_view import gl as api
 from openpilot.starpilot.system.starport.drive_view.scene import (ACTIVE, COLUMNS, DASHED, EDGE, IDLE, MAX_QUADS, MEDIAN, ROAD, ROWS, SHADOW, SOLID,
-                                                                  STOP, STRIP_VALUES, TINT_COUNT, TURN, YELLOW_PAINT, Scene)
+                                                                  STOP, STRIP_VALUES, SURFACE_ROWS, TINT_COUNT, TURN, WALK, YELLOW_PAINT, Scene)
 
 MODELS = Path(__file__).with_name("assets") / "models.npz"
 MODEL_STRIDE = 20
@@ -32,16 +32,17 @@ STRIP_VERTEX = """
 layout(location = 0) in vec3 position;
 layout(location = 1) in vec4 detail;
 uniform mat4 camera;
+uniform vec4 place;  // cosine and sine of its turn, then its shift
 out vec3 world;
 out vec2 cell;
 flat out int kind;
 out float alpha;
 void main() {
-  world = position;
+  world = vec3(position.x * place.x - position.y * place.y + place.z, position.x * place.y + position.y * place.x + place.w, position.z);
   cell = detail.xy;
   kind = int(detail.z + 0.5);
   alpha = detail.w;
-  gl_Position = camera * vec4(position, 1.0);
+  gl_Position = camera * vec4(world, 1.0);
 }
 """
 
@@ -50,7 +51,8 @@ in vec3 world;
 in vec2 cell;
 flat in int kind;
 in float alpha;
-uniform vec4 tint[11];
+uniform vec4 tint[12];
+uniform vec3 part;  // how clearly all of it is drawn, and from where to where our own mapped road begins
 out vec4 color;
 float dash(float along) {
   float phase = fract(along / 12.0) * 12.0;
@@ -58,8 +60,12 @@ float dash(float along) {
   return smoothstep(0.0, edge, phase) * (1.0 - smoothstep(4.5 - edge, 4.5, phase));
 }
 void main() {
+  int from = kind;
+  int kind = from & 31;
   vec4 c = tint[kind < 16 ? kind : (kind & 8) != 0 ? 10 : 1];
-  float a = alpha * c.a * clearness(world.xy);
+  float a = alpha * c.a * clearness(world.xy) * part.x;
+  if ((from & 32) != 0) c = vec4(c.rgb * 1.22, c.a);
+  if ((from & 64) != 0) a *= smoothstep(part.y, part.z, world.x);
   float across = abs(cell.x);
   float soft = max(fwidth(cell.x), 1e-4);
   if (kind >= 16) {
@@ -75,6 +81,10 @@ void main() {
     float line = max(fwidth(slant), 0.01);
     float stripe = smoothstep(0.0, line, fract(slant)) * (1.0 - smoothstep(0.22, 0.22 + line, fract(slant)));
     a *= mix(0.16, 1.0, stripe * (1.0 - smoothstep(0.25, 0.6, line)));
+  } else if (kind == 11) {
+    float bar = fract(cell.y / 1.2);
+    float line = max(fwidth(cell.y / 1.2), 0.01);
+    a *= mix(0.5, smoothstep(0.0, line, bar) * (1.0 - smoothstep(0.5, 0.5 + line, bar)), 1.0 - smoothstep(0.3, 0.8, line));
   } else if (kind == 8) {
     a *= 0.75 + 0.25 * across;
   } else if (kind == 0) {
@@ -189,7 +199,7 @@ void main() {
 
 TINTS = {ROAD: (0.140, 0.150, 0.172, 0.96), SOLID: (0.86, 0.89, 0.94, 0.95), DASHED: (0.86, 0.89, 0.94, 0.95), EDGE: (0.40, 0.44, 0.51, 0.75),
          ACTIVE: (0.18, 0.47, 1.0, 0.88), IDLE: (0.50, 0.55, 0.63, 0.34), STOP: (0.95, 0.97, 1.0, 0.98), SHADOW: (0.0, 0.0, 0.0, 0.62),
-         TURN: (0.95, 0.74, 0.22, 0.13), MEDIAN: (0.95, 0.74, 0.22, 0.42), YELLOW_PAINT: (0.98, 0.76, 0.20, 0.95)}
+         TURN: (0.95, 0.74, 0.22, 0.13), MEDIAN: (0.95, 0.74, 0.22, 0.42), YELLOW_PAINT: (0.98, 0.76, 0.20, 0.95), WALK: (0.86, 0.89, 0.94, 0.55)}
 
 
 def look_at(eye, target):
@@ -240,6 +250,8 @@ class Renderer:
       size = (ROWS * COLUMNS * 2 + MAX_QUADS * 4) * STRIP_VALUES * 4
       self.ground = self._own(api.Mesh(gl, STRIP_LAYOUT, STRIP_VALUES * 4, size,
                                        strip_indices(ROWS, COLUMNS, MAX_QUADS), dynamic=True))
+      self._layers: dict[tuple[str, int], api.Mesh] = {}  # the mapped and the remembered roads, each built once
+      self._closers.append(self._drop_layers)
       self.empty = self._own(api.Mesh(gl, ((1, api.FLOAT, 0, 0),), 4, np.zeros(1, np.float32), np.zeros(1, np.uint16)))
       # GLES guarantees gl_VertexID, so the background needs no vertices of its own.
       self._tints = np.zeros((TINT_COUNT, 4), np.float32)
@@ -334,7 +346,7 @@ class Renderer:
       gl.BlendFuncSeparate(api.SRC_ALPHA, api.ONE_MINUS_SRC_ALPHA, api.ONE, api.ONE_MINUS_SRC_ALPHA)
       gl.UseProgram(self.strips.id)
       gl.UniformMatrix4fv(self.strips["camera"], 1, 0, matrix.ctypes.data)
-      self.ground.draw((ROWS * (COLUMNS - 1) + quads) * 6)
+      self._ground(scene, quads)
 
       gl.Enable(api.DEPTH_TEST)
       gl.Enable(api.CULL_FACE)
@@ -368,6 +380,58 @@ class Renderer:
       return self.target.texture
     finally:
       api.restore(gl)
+
+  def _ground(self, scene: Scene, quads: int) -> None:
+    """Everything flat, from the bottom up: mapped roads, remembered ones, the road that is seen now with what is remembered of
+    its paint, then its own paint, shadows and crosswalks."""
+    mapped = scene.mapped
+    layers = {("map", mapped.number): mapped, **{("kept", old.scene.number): old.scene for old in scene.kept}}
+    self._drop_layers(keep=layers.keys())
+    for name, layer in layers.items():
+      if name not in self._layers and layer.triangles is not None:
+        self._layers[name] = api.Mesh(self.gl, STRIP_LAYOUT, STRIP_VALUES * 4, layer.triangles.vertices, layer.triangles.indices)
+    whole = 1 << 30
+    if mapped.triangles is not None:
+      self._layer("map", mapped, mapped.alpha, 0, mapped.triangles.over)
+    for old in scene.kept:
+      self._layer("kept", old.scene, old.scene.alpha, 0, old.scene.triangles.over)
+      self._remembered(old, 1.0)
+    surfaces = SURFACE_ROWS * (COLUMNS - 1) * 6
+    self._here()
+    self.ground.draw(surfaces)
+    for old in scene.kept:
+      self._remembered(old, old.paint)
+    self._here()
+    self.ground.draw((ROWS * (COLUMNS - 1) + quads) * 6 - surfaces, first=surfaces)
+    if mapped.triangles is not None:
+      self._layer("map", mapped, mapped.alpha, mapped.triangles.over, whole)
+
+  def _here(self) -> None:
+    self.gl.Uniform4f(self.strips["place"], 1.0, 0.0, 0.0, 0.0)
+    self.gl.Uniform3f(self.strips["part"], 1.0, 0.0, 1.0)
+
+  def _remembered(self, old, paint: float) -> None:
+    """The painted lines of a road drawn before, neighbors that are equally clear in one go."""
+    row, first = (COLUMNS - 1) * 6, 0
+    for number in range(1, len(old.lines) + 1):
+      if number == len(old.lines) or abs(old.lines[number] - old.lines[first]) > 0.02:
+        start = old.scene.triangles.over
+        self._layer("kept", old.scene, old.scene.alpha * paint * float(old.lines[first]), start + first * row, start + number * row)
+        first = number
+
+  def _layer(self, kind: str, layer, alpha: float, first: int, last: int) -> None:
+    mesh = self._layers.get((kind, layer.number))
+    if mesh is None or alpha < 0.01:
+      return
+    last = min(last, mesh.count)
+    if last > first:
+      self.gl.Uniform4f(self.strips["place"], *layer.place)
+      self.gl.Uniform3f(self.strips["part"], alpha, layer.near, layer.far)
+      mesh.draw(last - first, first=first)
+
+  def _drop_layers(self, keep=()) -> None:
+    for name in [name for name in self._layers if name not in keep]:
+      self._layers.pop(name).close()
 
   def _number(self, program, thing) -> None:
     """The digits on a speed-limit sign."""

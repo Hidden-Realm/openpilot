@@ -1,9 +1,10 @@
 """Where a vehicle stands, from the box around it in the picture.
 
 A box alone does not say how far away something is, how large it is or which way it faces. But a vehicle
-stands on the road, has a usual size, and nearly always points along the road or across it. So for each
-of those cases a box of that size is moved over the road until its outline in the picture matches, and
-the case that matches best wins. What is drawn is then what the camera saw, by construction.
+stands on the road, has a usual size, and mostly points along the road or across it. So for each of
+those cases, and halfway between them when it looks that way, a box of that size is moved over the road
+until its outline in the picture matches, and the case that matches best wins. What is drawn is then
+what the camera saw, by construction.
 """
 
 from __future__ import annotations
@@ -17,9 +18,12 @@ import numpy as np
 SIZES = {"car": (4.7, 1.85, 1.53), "pickup": (5.7, 2.0, 1.88), "van": (5.7, 2.05, 2.45), "truck": (8.5, 2.5, 3.4), "bus": (11.5, 2.55, 3.1),
          "motorcycle": (2.2, 0.8, 1.6), "bicycle": (1.8, 0.6, 1.7), "person": (0.5, 0.6, 1.7)}
 # What a detector's word can stand for, and how much worse than the others it must fit to be ruled out by habit.
-MEANINGS = {"car": (("car", 0.0), ("van", 14.0)), "truck": (("pickup", 0.0), ("truck", 0.0), ("van", 1.0)), "bus": (("bus", 0.0), ("van", 1.0))}
+MEANINGS = {"car": (("car", 0.0), ("van", 14.0), ("pickup", 14.0)),
+            "truck": (("pickup", 0.0), ("truck", 0.0), ("van", 1.0)), "bus": (("bus", 0.0), ("van", 1.0))}
 VARIES = {"car": 0.08, "pickup": 0.06, "van": 0.10, "truck": 0.18, "bus": 0.10}  # how much sizes differ
-ACROSS_IS_RARE = 1.5
+SAID = 3.0  # how much the word of the network that looks at one vehicle alone counts
+EIGHTH = math.pi / 4  # directions are counted in eighths of a full turn, to the left from the road's own
+STRAIGHT = (0, 2)  # along and across; 1 and 3 are the diagonals
 NOD = 0.0035  # radians the camera nods over bumps
 STEPS = 5
 
@@ -36,13 +40,12 @@ BODIES = {"car": SEDAN, "pickup": SEDAN}
 @dataclass
 class Fit:
   kind: str
-  across: bool  # it stands across the road
+  turn: int  # eighths it is turned to the left from the road's direction; its front and back look alike here, so 0 to 3
   x: float  # its middle
   y: float
   cover: np.ndarray  # how unsure x and y are
   scale: float  # its size against the usual one
   misfit: float
-  other: Fit | None = None  # the same turned the other way
 
 
 def outlines(camera, x, y, scale, yaw, size, body, shift):
@@ -58,20 +61,27 @@ def outlines(camera, x, y, scale, yaw, size, body, shift):
   return np.stack((u.min(axis=1), v.min(axis=1), u.max(axis=1), v.max(axis=1)), axis=1)
 
 
-def fit(boxes: np.ndarray, seen: np.ndarray, kinds: list[str], guess: np.ndarray, camera, road_heading, shift: float, leads) -> list[Fit]:
+def fit(boxes: np.ndarray, seen: np.ndarray, kinds: list[str], guess: np.ndarray, camera, way, shift: float, leads,
+        turns: list[tuple[int, ...]] | None = None, said: list[dict[str, float] | None] | None = None) -> list[list[Fit]]:
   """``boxes`` (n, 4) with ``seen`` telling which sides are not cut off by the picture's edge; ``guess`` is a first distance along the ray.
 
-  ``shift`` is how many picture points the horizon is lower than the calibration says. ``leads`` holds a
-  surer distance of the middle for some of them, or None."""
-  rows, names, across, habit = [], [], [], []
+  ``way(x, y)`` is the road's direction there, and ``turns`` which ways of standing to try for each box. ``shift`` is
+  how many picture points the horizon is lower than the calibration says. ``leads`` holds a surer distance of the
+  middle for some of them, or None, and ``said`` how likely each kind is by its looks. Returns one ``Fit`` for each way of standing, the best first."""
+  rows, names, turn, habit = [], [], [], []
   for number, kind in enumerate(kinds):
+    looks = said[number] if said is not None else None
     for name, cost in MEANINGS[kind]:
-      for side in (False, True):
+      if looks is not None:
+        cost = 0.5 * cost - SAID * max(looks[name], -4.0)
+      elif name == "pickup" and kind == "car":
+        continue  # too alike in outline to be told apart by that alone
+      for side in STRAIGHT if turns is None else turns[number]:
         rows.append(number)
         names.append(name)
-        across.append(side)
-        habit.append(cost + ACROSS_IS_RARE * side)
-  rows, across, habit = np.array(rows), np.array(across), np.array(habit)
+        turn.append(side)
+        habit.append(cost)
+  rows, turn, habit = np.array(rows), np.array(turn), np.array(habit)
   if not len(rows):
     return []
   target, use = boxes[rows], seen[rows].astype(float)
@@ -81,7 +91,7 @@ def fit(boxes: np.ndarray, seen: np.ndarray, kinds: list[str], guess: np.ndarray
   middle = (boxes[:, 0] + boxes[:, 2]) / 2
   bearing = np.array([math.atan2(*camera.direction(u, camera.height / 2)[1::-1]) for u in middle])[rows]
   x, y, scale = guess[rows] * np.cos(bearing), guess[rows] * np.sin(bearing), np.ones(len(rows))
-  yaw = np.array([road_heading(value) for value in x]) + across * math.pi / 2
+  yaw = np.array([way(*place)[0] for place in zip(x.tolist(), y.tolist(), strict=True)]) + turn * EIGHTH
   wide, tall = target[:, 2] - target[:, 0], target[:, 3] - target[:, 1]
   # How exactly each side can be compared: the detector's own error, and for the bottom the camera's nodding.
   loose = np.stack((0.035 * wide + 1.5, 0.05 * tall + 1.5, 0.035 * wide + 1.5, np.hypot(0.035 * tall + 1.5, camera.focal * NOD)), axis=1)
@@ -113,13 +123,12 @@ def fit(boxes: np.ndarray, seen: np.ndarray, kinds: list[str], guess: np.ndarray
   error = (target - outlines(camera, x, y, scale, yaw, size, body, shift)) * weight
   misfit = (error ** 2).sum(axis=1) + ((scale - 1) / varies) ** 2 + habit
   cover = np.linalg.inv(normal)[:, :2, :2]
-  result: list[Fit] = []
+  result: list[list[Fit]] = []
   for number in range(len(kinds)):
     mine = np.flatnonzero(rows == number)
-    best = mine[misfit[mine].argmin()]
-    # The same vehicle turned the other way, for a track that already knows better.
-    turned = next(m for m in mine if across[m] != across[best] and names[m] == names[best])
-    one, two = (Fit(names[m], bool(across[m]), float(x[m]), float(y[m]), cover[m], float(scale[m]), float(misfit[m])) for m in (best, turned))
-    one.other = two
-    result.append(one)
+    options = []
+    for side in np.unique(turn[mine]):
+      best = min(mine[turn[mine] == side], key=lambda m: misfit[m])
+      options.append(Fit(names[best], int(side), float(x[best]), float(y[best]), cover[best], float(scale[best]), float(misfit[best])))
+    result.append(sorted(options, key=lambda option: option.misfit))
   return result

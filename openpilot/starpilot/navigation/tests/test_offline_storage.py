@@ -134,11 +134,12 @@ def test_promotion_keeps_storage_totals_exact_and_uses_saved_tile_first(tmp_path
   data = d.fetcher.fetch(key, 'pk.test')
   assert data is not None
   assert d._store('cache', key, data)
-  assert d.sizes['cache'] == len(data)
+  both = len(data) + len(d.fetcher.detail)  # the lines and what the 3D view knows about them go together
+  assert d.sizes['cache'] == both
   assert d._promote('driven', key)
-  assert d.sizes == {'saved': 0, 'driven': len(data), 'cache': 0}
+  assert d.sizes == {'saved': 0, 'driven': both, 'cache': 0}
   assert d._promote('saved', key)
-  assert d.sizes == {'saved': len(data), 'driven': 0, 'cache': 0}
+  assert d.sizes == {'saved': both, 'driven': 0, 'cache': 0} and d.store.read_detail(key) == d.fetcher.detail
   assert d.store.find(key) == d.store.path('saved', key)
   assert d.store.read(key) == data
 

@@ -14,9 +14,17 @@ START_AGAIN = 10.0  # s
 MESSAGE_BYTES = 1 << 17
 
 
+def keep_roads(earlier: dict, later: dict) -> None:
+  """A piece of the map is sent once: it may not get lost with a report that is passed over for a newer one."""
+  before, after = earlier.get("map"), later.get("map")
+  if before and after and "map" in before and "map" not in after and before.get("id") == after.get("id"):
+    after["map"] = before["map"]
+
+
 class CameraReader:
-  def __init__(self, *, larger: bool = False, report: Callable[[str], None] = print, start: Callable | None = None):
-    self._larger, self._report = larger, report
+  def __init__(self, *, cameras: bool = True, larger: bool = False, roads: bool = True, report: Callable[[str], None] = print, start: Callable | None = None):
+    self._options = ["--no-cameras"] * (not cameras) + ["--larger"] * larger + ["--no-map"] * (not roads)
+    self._report = report
     self._start = start or self._launch
     self._socket: socket.socket | None = None
     self._process = None
@@ -27,7 +35,7 @@ class CameraReader:
 
   def _launch(self, theirs: socket.socket):
     command = [sys.executable, "-m", "openpilot.starpilot.system.starport.drive_view.sense.worker", str(theirs.fileno())]
-    return subprocess.Popen(command + ["--larger"] * self._larger, pass_fds=(theirs.fileno(),), stdin=subprocess.DEVNULL)
+    return subprocess.Popen(command + self._options, pass_fds=(theirs.fileno(),), stdin=subprocess.DEVNULL)
 
   def read(self, now: float) -> dict | None:
     """A report that has not been read before, or None. ``at`` in it is when its picture was taken."""
@@ -62,6 +70,8 @@ class CameraReader:
       if "note" in message:
         self._report(f"drive view: {message['note']}")
       else:
+        if newest is not None:
+          keep_roads(newest, message)
         newest = message
     if newest is not None:
       newest["at"] = now - min(max(float(newest.get("age", 0.0)), 0.0), 1.0)

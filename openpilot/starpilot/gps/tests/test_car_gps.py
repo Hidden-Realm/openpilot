@@ -189,7 +189,7 @@ def test_actual_card_publishes_fault_companion_before_matching_car_state(brand, 
   from openpilot.selfdrive.car.card import Car
 
   card = cast(Any, Car.__new__(Car))
-  card.CP = SimpleNamespace(brand=brand)
+  card.CP = SimpleNamespace(brand=brand, carFingerprint='', transmissionType=None)
   card.CI = SimpleNamespace(CS=SimpleNamespace(steering_authority=SimpleNamespace(enabled=enabled, latched=True)))
   card.pm = Messages()
   card.sm = SimpleNamespace(frame=1, all_checks=lambda _services: True)

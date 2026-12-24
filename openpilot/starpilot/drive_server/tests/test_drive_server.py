@@ -56,6 +56,7 @@ def test_a_silent_comma_is_not_parked():
 def disk(tmp_path, monkeypatch):
   monkeypatch.setenv("LOG_ROOT", str(tmp_path / "realdata"))
   monkeypatch.setenv("DRIVE_SERVER_DIR", str(tmp_path / "server"))
+  monkeypatch.setattr(server.shutil, "disk_usage", lambda _path: SimpleNamespace(free=60, total=100))
   for route, count in ((OLD, 1), (NEW, 3)):
     for number in range(count):
       folder = tmp_path / "realdata" / f"{route}--{number}"

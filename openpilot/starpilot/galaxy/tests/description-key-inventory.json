@@ -400,6 +400,7 @@
   "starport:drive_view",
   "starport:drive_view_cameras",
   "starport:drive_view_larger",
+  "starport:drive_view_map",
   "steering_delay",
   "steering_delay_reset",
   "torque:automatic_delay:value",

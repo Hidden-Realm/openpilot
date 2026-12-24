@@ -23,6 +23,7 @@ MOST = 18  # things drawn at once, the nearest
 LIGHT_HEIGHT = (3.0, 5.6)  # m, kept in the picture
 SPARE = 0.12  # m that two drawn vehicles may touch, all around
 SLIP, SPIN = 0.7, 0.6  # m/s sideways and radians/s at which a drawn vehicle is corrected at most
+ASIDE = 0.06  # m
 SETTLE = 0.28  # s over which a new report corrects a place
 
 
@@ -46,7 +47,8 @@ class Seen:
   off: tuple[float, float, float] = (0.0, 0.0, 0.0)
   fade: float = 0.0
   present: bool = True
-  hidden: bool = False  # drawn as something else, such as the car being followed, or in the way of something surer
+  hidden: bool = False  # in the way of something surer
+  instead: float = 0.0  # how much of it is drawn as something else, the car being followed
   looks: int = 0
 
   @property
@@ -117,16 +119,21 @@ class SeenThings:
     for number, seen in list(self.known.items()):
       seen.move(speed, turn, dt)
       there = seen.present and self.alive and not seen.hidden
-      seen.fade += ((1.0 if there else 0.0) - seen.fade) * (1 - math.exp(-dt / 0.25))
+      seen.fade += ((1.0 if there else 0.0) - seen.fade) * (1 - math.exp(-dt / (0.07 if seen.hidden else 0.25)))
       if (not seen.present or not self.alive) and seen.fade < 0.02:
         del self.known[number]
 
   def make_room(self, taken: list[Box]) -> None:
     """Nothing is drawn inside something else: of two vehicles in one place, the one seen longer stays."""
     taken = list(taken)
-    vehicles = [seen for seen in self.known.values() if seen.kind in LENGTHS and not seen.hidden]
+    vehicles = [seen for seen in self.known.values() if seen.kind in LENGTHS and not seen.hidden and not seen.instead]
+    own = taken[0]
     for seen in sorted(vehicles, key=lambda seen: (not seen.present, -seen.looks)):
-      if any(overlap(seen.box, box, SPARE) for box in taken):
+      # Beside us it is hardly in any picture, but surely not in our own place: it gives way a little with every frame.
+      beside = abs(seen.y - own[1]) > 0.9
+      if beside and overlap(seen.box, own, SPARE):
+        seen.y += math.copysign(ASIDE, seen.y - own[1])
+      if any(overlap(seen.box, box, SPARE) for box in (taken[1:] if beside else taken)):
         seen.hidden = True
       else:
         taken.append(seen.box)
@@ -144,7 +151,7 @@ class SeenThings:
 
   def things(self, over) -> list[Thing]:
     """``over(x, y)`` tells whether a place is above the road."""
-    shown = sorted((seen for seen in self.known.values() if seen.fade > 0.02), key=lambda seen: math.hypot(seen.x, seen.y))[:MOST]
+    shown = sorted((seen for seen in self.known.values() if seen.fade * (1 - seen.instead) > 0.02), key=lambda seen: math.hypot(seen.x, seen.y))[:MOST]
     result = []
     for seen in shown:
       if seen.kind == "light":
@@ -155,6 +162,6 @@ class SeenThings:
                             scale=1.25, glow=glow))
         continue
       lit = (0.14, 0.0, 0.0, 0.55) if seen.moving else (0.0, 0.0, 0.0, 0.0)
-      result.append(Thing(MODELS.get(seen.kind, seen.kind), seen.x, seen.y, yaw=seen.yaw, fade=seen.fade,
+      result.append(Thing(MODELS.get(seen.kind, seen.kind), seen.x, seen.y, yaw=seen.yaw, fade=seen.fade * (1 - seen.instead),
                            scale=seen.scale, glow=lit, shadow=SHADOWS.get(seen.kind)))
     return result

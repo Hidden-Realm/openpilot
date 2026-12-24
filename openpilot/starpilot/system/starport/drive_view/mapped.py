@@ -1,0 +1,210 @@
+"""The mapped roads as the 3D view draws them: cross streets, junctions, the other side of a divided road, the road beyond what the cameras see.
+
+``sense/roadmap.py`` matches the map to the cameras in the reader's process and sends each piece of it once, in
+meters east and north of a fixed point, and with every report where the car is on it. Here a piece becomes
+one set of triangles that stays on the graphics chip as it is; only the car's place on it changes from frame
+to frame. What the cameras see is drawn over it.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+
+import numpy as np
+
+from openpilot.starpilot.system.starport.drive_view.scene import (DOUBLE, EDGE, LEFT_DASHED, MAPPED, OURS, PAINT, RIGHT_DASHED, ROAD, STRIP_VALUES,
+                                                                  WALK, YELLOW, MapScene, Thing)
+
+OUR_ROAD, OPPOSITE, ONE_WAY, RAMP, SMALL, LANE = 1, 2, 4, 8, 16, 32  # a road's flags
+SURFACE, LEFT, MIDDLE, RIGHT = 8, 4, 2, 1  # what of it is there at a point
+LANE_WIDTH = 3.6
+EDGE_HALF, DASH_HALF, DOUBLE_HALF, WALK_HALF = 0.15, 0.13, 0.24, 1.3  # wider than real: they are far off to the side
+MOST_VERTICES = 60_000
+SETTLE, JUMP = 0.5, 6.0  # s over which a new place is taken on; m from which it is another place
+KEEP = 2.0  # s without a report before the map fades
+LIGHT_HEIGHT, LIGHT_SCALE = 3.1, 1.5
+LIGHTS_AHEAD = (4.0, 105.0)
+STATES = ("red", "yellow", "green")
+
+
+def turned(angle: float) -> float:
+  return (angle + math.pi) % (2 * math.pi) - math.pi
+
+
+@dataclass
+class Triangles:
+  vertices: np.ndarray  # (n, STRIP_VALUES)
+  indices: np.ndarray
+  over: int  # the first index of what lies on top of everything else on the ground: crosswalks
+
+
+class _Builder:
+  def __init__(self):
+    self.vertices: list[np.ndarray] = []
+    self.indices: list[np.ndarray] = []
+    self.count = 0
+
+  def ribbon(self, points: np.ndarray, side: np.ndarray, half, kind: int, alpha: np.ndarray, along: np.ndarray) -> None:
+    n = len(points)
+    if n < 2 or self.count + 2 * n > MOST_VERTICES or not alpha.any():
+      return
+    block = np.zeros((n, 2, STRIP_VALUES), np.float32)
+    reach = side * (half[:, None] if isinstance(half, np.ndarray) else half)
+    block[:, 0, :2], block[:, 1, :2] = points + reach, points - reach
+    block[:, 0, 3], block[:, 1, 3] = 1.0, -1.0
+    block[..., 4], block[..., 5], block[..., 6] = along[:, None], kind, alpha[:, None]
+    first = np.arange(n - 1) * 2 + self.count
+    self.vertices.append(block.reshape(-1, STRIP_VALUES))
+    self.indices.append(np.stack((first, first + 2, first + 1, first + 1, first + 2, first + 3), axis=1).reshape(-1))
+    self.count += 2 * n
+
+  def drawn(self) -> int:
+    return sum(len(part) for part in self.indices)
+
+  def done(self, over: int) -> Triangles | None:
+    if not self.count:
+      return None
+    return Triangles(np.concatenate(self.vertices), np.concatenate(self.indices).astype(np.uint16), over)
+
+
+def build(drawing: dict) -> Triangles | None:
+  """Triangles of one piece of map: all surfaces, then the paint, and crosswalks last."""
+  builder, painted = _Builder(), []
+  for road in reversed(drawing["roads"]):  # the nearest and our own on top
+    points = np.array(road["p"], np.float64).reshape(-1, 2) / 10
+    half = np.array(road["w"], np.float64) / 10
+    there = np.array([int(value, 16) for value in road["m"]])
+    if len(points) < 2 or not len(points) == len(half) == len(there):
+      continue
+    step = np.gradient(points, axis=0)
+    size = np.maximum(np.hypot(step[:, 0], step[:, 1]), 1e-6)
+    side = np.stack((-step[:, 1], step[:, 0]), axis=1) / size[:, None]
+    along = np.concatenate(([0.0], np.cumsum(np.hypot(*np.diff(points, axis=0).T))))
+    flags = road["f"]
+    mark = MAPPED | (OURS if flags & OUR_ROAD else 0)
+    surface = (there & SURFACE > 0).astype(float)
+    builder.ribbon(points, side, half, ROAD | mark, surface * (0.62 if flags & SMALL else 1.0), along)
+    painted.append((points, side, half, there, surface, along, flags, mark, road.get("n", 0)))
+  for points, side, half, there, surface, along, flags, mark, lanes in painted:
+    clear = 0.35 if flags & SMALL else 1.0
+    for bit, sign in ((LEFT, 1.0), (RIGHT, -1.0)):
+      builder.ribbon(points + side * (sign * (half - EDGE_HALF))[:, None], side, EDGE_HALF, EDGE | mark, surface * clear * (there & bit > 0), along)
+    middle = surface * (there & MIDDLE > 0)
+    if not flags & (ONE_WAY | SMALL | LANE | RAMP):
+      builder.ribbon(points, side, DOUBLE_HALF, PAINT | DOUBLE | YELLOW | mark, middle, along)
+    elif flags & ONE_WAY and lanes > 1:
+      # Lanes are not in the map: as many as our own side has, which is seen, and only where there is room for them.
+      for number in range(1, lanes):
+        offset = (number - lanes / 2) * LANE_WIDTH
+        room = half - abs(offset) > 0.8
+        builder.ribbon(points + side * offset, side, DASH_HALF, PAINT | LEFT_DASHED | RIGHT_DASHED | mark, middle * room, along)
+  over = builder.drawn()
+  for x1, y1, x2, y2 in drawing.get("walks", ()):
+    a, b = np.array((x1, y1)), np.array((x2, y2))
+    length = float(np.hypot(*(b - a)))
+    if length > 1:
+      way = (b - a) / length
+      builder.ribbon(np.stack((a, b)), np.tile((-way[1], way[0]), (2, 1)), WALK_HALF, WALK | MAPPED, np.ones(2), np.array((0.0, length)))
+  return builder.done(over)
+
+
+class MapLayer:
+  def __init__(self):
+    self.scene = MapScene()
+    self.state = STATES[0]
+    self.why = ""
+    self.fade = 0.0
+    self._age = 1e3
+    self._id = None
+    self._next: tuple[int, Triangles | None, list] | None = None
+    self._x = self._y = self._heading = 0.0
+    self._off = (0.0, 0.0, 0.0)
+    self._placed = False
+    self._lights: list = []
+    self._ours: tuple[np.ndarray, np.ndarray] | None = None  # points of our own road, and where its left edge, right edge and lane lines are there
+
+  def report(self, report: dict, age: float, speed: float, turn: float) -> None:
+    """What the reader says about a picture taken ``age`` seconds ago."""
+    state = report.get("state")
+    self.state, self.why = state if state in STATES else STATES[0], str(report.get("why", ""))
+    self._age = 0.0
+    if (drawing := report.get("map")) is not None and drawing["id"] != self._id:
+      self._id, self._lights = drawing["id"], drawing["lights"]
+      self.scene.triangles, self.scene.number = build(drawing), self.scene.number + 1
+      self._ours = self._own_paint(drawing)
+    if "at" not in report or report.get("id") != self._id:
+      return
+    x, y, heading = report["at"]
+    middle = heading + turn * age / 2
+    x, y, heading = x + math.cos(middle) * speed * age, y + math.sin(middle) * speed * age, heading + turn * age
+    if not self._placed or self.fade < 0.05 or math.hypot(x - self._x, y - self._y) > JUMP:
+      if self._placed and self.fade > 0.05:
+        self.fade = 0.05  # another place: come back there instead of sliding over
+      self._x, self._y, self._heading, self._off, self._placed = x, y, heading, (0.0, 0.0, 0.0), True
+    else:
+      self._off = x - self._x, y - self._y, turned(heading - self._heading)
+
+  def advance(self, speed: float, turn: float, dt: float) -> None:
+    self._age += dt
+    if self._age > KEEP:
+      self.state, self.why = STATES[0], "no reports"
+    middle = self._heading + turn * dt / 2
+    part = 1 - math.exp(-dt / SETTLE)
+    dx, dy, way = (value * part for value in self._off)
+    self._x += math.cos(middle) * speed * dt + dx
+    self._y += math.sin(middle) * speed * dt + dy
+    self._heading = turned(self._heading + turn * dt + way)
+    self._off = tuple(value * (1 - part) for value in self._off)
+    shown = self.state == STATES[2] and self._placed and self.scene.triangles is not None
+    self.fade += ((1.0 if shown else 0.0) - self.fade) * (1 - math.exp(-dt / (0.5 if shown else 0.3)))
+    c, s = math.cos(self._heading), math.sin(self._heading)
+    # From the map to the car: turned back by its heading.
+    self.scene.place = c, -s, -(c * self._x + s * self._y), s * self._x - c * self._y
+    self.scene.alpha = self.fade if self.fade > 0.01 else 0.0
+
+  @staticmethod
+  def _own_paint(drawing: dict):
+    for road in drawing["roads"]:
+      if road["f"] & OUR_ROAD:
+        there = np.array([int(value, 16) for value in road["m"]])
+        left, right = there & LEFT > 0, there & RIGHT > 0
+        return np.array(road["p"], np.float64).reshape(-1, 2) / 10, np.stack((left, right, left | right)).astype(float)
+    return None
+
+  def openings(self, places: np.ndarray) -> np.ndarray | None:
+    """Where other roads join ours: how much of our left edge, right edge and lane lines remains at ``places`` meters ahead. (3, n)"""
+    if self._ours is None or self.fade < 0.05:
+      return None
+    points, there = self._ours
+    c, s = math.cos(self._heading), math.sin(self._heading)
+    dx, dy = points[:, 0] - self._x, points[:, 1] - self._y
+    ahead, left = c * dx + s * dy, c * dy - s * dx
+    if ahead[-1] < ahead[0]:  # drawn against the way we go
+      ahead, left, there = ahead[::-1], left[::-1], there[[1, 0, 2]][:, ::-1]
+    near = int(np.hypot(ahead, left).argmin())
+    first, last = near, near + 1
+    while first > 0 and ahead[first - 1] < ahead[first]:
+      first -= 1
+    while last < len(ahead) and ahead[last] > ahead[last - 1]:
+      last += 1
+    if last - first < 2:
+      return None
+    return np.stack([1 - self.fade * (1 - np.interp(places, ahead[first:last], row[first:last])) for row in there])
+
+  def begin(self, near: float, far: float) -> None:
+    """Our own road is drawn from the map where what is seen of it ends: from ``near``, fully from ``far``, in meters ahead."""
+    self.scene.near, self.scene.far = near, max(far, near + 0.5)
+
+  def lights(self) -> list[Thing]:
+    """Traffic lights known from the map; whether they are red it does not say, so they are dark."""
+    if self.fade < 0.05:
+      return []
+    c, s = math.cos(self._heading), math.sin(self._heading)
+    found = []
+    for x, y, way in self._lights:
+      dx, dy = x - self._x, y - self._y
+      ahead, left = c * dx + s * dy, c * dy - s * dx
+      if LIGHTS_AHEAD[0] < ahead < LIGHTS_AHEAD[1] and abs(left) < 40:
+        found.append(Thing("traffic_light", ahead, left, z=LIGHT_HEIGHT, yaw=turned(way - self._heading), fade=self.fade, scale=LIGHT_SCALE))
+    return found

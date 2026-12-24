@@ -6,6 +6,8 @@ Sources, and what each one can and cannot say:
 * ``radarState``: the car being followed. That is the only vehicle ahead openpilot reports.
 * ``sense``, a small reader of the comma's own cameras that only runs while this view is open: how each lane
   line is painted, further lanes, vehicles of all kinds standing, passing and oncoming, people, traffic lights.
+* ``sense["map"]``, the mapped roads around the car once they agree with the cameras (``mapped``): cross streets,
+  junctions, the other side of a divided road, and our own road beyond what the cameras see of it.
 * On radarless Hondas and Acuras, the factory camera's own list of vehicles in all lanes (``nearby``).
 * ``carState`` blind-spot flags or StarPilot's V-ASM: a car beside, side only, so it is drawn in
   the usual blind-spot position rather than at a measured one.
@@ -28,11 +30,13 @@ import math
 import numpy as np
 
 from openpilot.starpilot.system.starport.drive_view.lines import Markings
+from openpilot.starpilot.system.starport.drive_view.mapped import MapLayer
+from openpilot.starpilot.system.starport.drive_view.memory import Memory
 from openpilot.starpilot.system.starport.drive_view.nearby import real_side
 from openpilot.starpilot.system.starport.drive_view.orbit import Orbit
 from openpilot.starpilot.system.starport.drive_view.scene import (ACTIVE, COLUMNS, DISTANCE, DOUBLE, EDGE, IDLE, LANES, PAINT, ROAD, ROW_EDGES,
                                                                   ROW_EDGES_BEHIND, ROW_LANES, ROW_LANES_BEHIND, ROW_MEDIAN, ROW_MEDIAN_BEHIND,
-                                                                  ROW_PATH, ROW_ROAD, ROW_ROAD_BEHIND, ROW_STOPS, SOLID, STOP, TURN, Scene, Thing,
+                                                                  ROW_PATH, ROW_ROAD, ROW_ROAD_BEHIND, ROW_STOPS, SOLID, STOP, TURN, Remembered, Scene, Thing,
                                                                   band, ribbon)
 from openpilot.starpilot.system.starport.drive_view.seen import LENGTHS, MODELS, SHADOWS, WIDTHS, SeenThings
 
@@ -269,8 +273,12 @@ class Trail:
 class World:
   def __init__(self):
     self.scene = Scene()
+    self.mapped = MapLayer()
+    self.scene.mapped = self.mapped.scene
     self.orbit = Orbit()
     self.trail = Trail()
+    self.memory = Memory()
+    self._renumbered = False
     self.clock = 0.0
     self.speed = self.turn = 0.0
     self.lead = Follow()
@@ -365,13 +373,17 @@ class World:
     for shift, new, old in ((1, 2, 1), (-1, 1, 2)):
       if abs(lines[new][0] - held[old]) < 0.7 and abs(lines[1][0] - held[1]) > 1.6:
         self.markings.renumber(shift)
+        self._renumbered = True
         return
 
   def read_sense(self, sense: dict, age: float) -> None:
     """A report of the camera reader about a picture taken ``age`` seconds ago."""
     age = min(max(age, 0.0), 1.0)
-    self.seen.report(sense["things"], age, self.speed, self.turn)
-    self.markings.report(sense["lines"], self.speed * age)
+    if "things" in sense:
+      self.seen.report(sense["things"], age, self.speed, self.turn)
+      self.markings.report(sense["lines"], self.speed * age)
+    if "map" in sense:
+      self.mapped.report(sense["map"], age, self.speed, self.turn)
 
   @staticmethod
   def planned_stop(model) -> float | None:
@@ -496,10 +508,11 @@ class World:
   def _match(self, dt: float) -> None:
     """One vehicle, one drawing: the followed car comes from openpilot, which places it best, in the shape the camera reader saw."""
     for seen in self.seen.known.values():
-      seen.hidden = False
+      seen.hidden, seen.instead = False, 0.0
     taken = [(OWN_X, 0.0, 0.0, OWN_LENGTH, 1.83)]
-    if self.lead.fade > 0.3:
+    if self.lead.fade > 0.02:
       self._match_lead(dt)
+    if self.lead.fade > 0.3:
       x = self.lead.x + LENGTHS[self.lead_kind] / 2
       taken.append((x, self.lead.y, self._heading(x), LENGTHS[self.lead_kind], WIDTHS[self.lead_kind]))
     else:
@@ -510,7 +523,7 @@ class World:
     match = self.seen.near(self.lead.x + LENGTHS[self.lead_kind] / 2, self.lead.y, 5.0 + 0.12 * self.lead.x, 1.9)
     if match is None:
       return
-    match.hidden = True
+    match.instead = self.lead.fade  # shown again as the followed car fades, not after it
     same = match.kind == self.lead_kind
     self._lead_votes = 0.0 if same else self._lead_votes + dt
     if self._lead_votes > 0.8 or self.lead.fade < 0.5 and not same:
@@ -552,6 +565,7 @@ class World:
     live = self._model_age < MODEL_STALE
     self.markings.move(speed * dt, dt)
     self.seen.advance(speed, self.turn, dt)
+    self.mapped.advance(speed, self.turn, dt)
     if sense is not None:
       self.read_sense(sense, sense_age)
     self.road_fade = ease(self.road_fade, 1.0 if live else 0.0, dt, 0.35)
@@ -642,6 +656,10 @@ class World:
       self._end = max(min(ends), 2.0)
     if self._cut > 0.01:
       fade = fade * (1 - self._cut * (1 - np.clip((self._end + 7.0 - DISTANCE) / 6.0, 0, 1)))
+    # Where that ends the mapped road goes on; with no road to be seen at all, all of it is the map's.
+    first = self._reach + (self._end - self._reach) * self._cut if self._cut > 0.01 else self._reach
+    seen_road = self.road_fade * self.road_there
+    self.mapped.begin(*((first - 2.0, first + 14.0) if seen_road > 0.5 else (-140.0, -120.0)))
 
     # How sure the model is of a line or an edge decides how clearly it is drawn.
     marks, there = self.markings, self.road_there
@@ -666,13 +684,14 @@ class World:
       whole[12:] = 3.6 * math.floor(self.trail.travel / 3.6)
     along = (clocks - whole)[:, None] + DISTANCE * scales[:, None]
     fade = fade * there
+    clear = self._openings(lines, shown)
     x = np.broadcast_to(DISTANCE, (LANES, COLUMNS))
     band(strips, ROW_ROAD, (DISTANCE, lines[0]), (DISTANCE, lines[1]), ROAD, fade, 0.0)
     band(strips, ROW_MEDIAN, (DISTANCE, lines[12]), (DISTANCE, lines[13]), between, shown[12] * fade, along[12])
-    ribbon(strips, ROW_EDGES, x[:2], lines[2:4], EDGE_HALF, EDGE, shown[2:4, None] * fade, 0.0)
-    ribbon(strips, ROW_LANES, x, lines[4:12], halves, kinds[4:12, None], shown[4:12, None] * fade, along[4:12])
+    ribbon(strips, ROW_EDGES, x[:2], lines[2:4], EDGE_HALF, EDGE, shown[2:4, None] * fade * clear[2:4], 0.0)
+    ribbon(strips, ROW_LANES, x, lines[4:12], halves, kinds[4:12, None], shown[4:12, None] * fade * clear[4:12], along[4:12])
 
-    now = shown * (self.road_fade * there)
+    now = shown * (self.road_fade * there) * clear[:, 0]
     slopes = (lines[:, 8] - lines[:, 0]) / DISTANCE[8]
     if self.road_fade > 0.05:
       self.trail.record(lines[:, 0], slopes, now, kinds, clocks)
@@ -684,6 +703,8 @@ class World:
     ribbon(strips, ROW_EDGES_BEHIND, past_x[2:4], past_y[2:4], EDGE_HALF, EDGE, alpha[2:4], 0.0)
     double = (kind[4:12] >= PAINT) & (kind[4:12].astype(int) & DOUBLE > 0)
     ribbon(strips, ROW_LANES_BEHIND, past_x[4:12], past_y[4:12], np.where(double, DOUBLE_HALF, LINE_HALF), kind[4:12], alpha[4:12], along[4:12])
+
+    self._remember(scene, shown, seen_road, dt)
 
     # The planned path, from the bumper to the car ahead, the stop line or its own end.
     end = 100.0
@@ -708,6 +729,29 @@ class World:
       self._bar(stops, row, item.x, item.y, item.yaw, item.reach, item.fade)
     if (line := self.stop_line) is not None:
       self._bar(stops, 0, line.x, line.y, line.yaw, line.reach, line.fade * self.road_fade)
+
+  def _remember(self, scene: Scene, shown: np.ndarray, seen_road: float, dt: float) -> None:
+    """Keep the road where it was drawn while less of it is seen, such as in a turn or a lane change."""
+    worth = seen_road * float(0.4 + shown[5] + shown[6] + 0.5 * (shown[4] + shown[7]) + 0.6 * (shown[2] + shown[3]))
+    trail = self.trail
+    self.memory.update(scene.strips, worth, (float(trail.position[0]), float(trail.position[1]), trail.heading), dt, self._renumbered)
+    self._renumbered = False
+    scene.kept = [Remembered(item.scene, float(item.paint), item.shown) for item in self.memory.kept]
+
+  def _openings(self, lines: np.ndarray, shown: np.ndarray) -> np.ndarray:
+    """Where the map says that another road joins, our own has no edge there, and a crossing has no lane lines. (LINES, COLUMNS)"""
+    clear = np.ones((Trail.LINES, COLUMNS))
+    if (openings := self.mapped.openings(DISTANCE)) is None:
+      return clear
+    clear[2], clear[3] = openings[:2]
+    clear[4:12] = openings[2]
+    for side in (0, 1):
+      # The outermost line is painted along the edge and ends with it.
+      sign = 1 - 2 * side
+      beside = [row for row in range(4, 12) if shown[row] > 0.3 and abs(lines[row, 0] - lines[side, 0]) < 1.5]
+      if beside:
+        clear[max(beside, key=lambda row: lines[row, 0] * sign)] = np.minimum(openings[side], openings[2])
+    return clear
 
   def _over_road(self, x: float, y: float) -> bool:
     left, right = (float(np.interp(min(x, 60.0), DISTANCE, side)) for side in self._sides)
@@ -752,4 +796,7 @@ class World:
     if (signal := self.signal) is not None and not self.stop.for_sign and not self.seen.lights():
       things.append(Thing("traffic_light", signal.x, signal.y, z=LIGHT_HEIGHT, yaw=signal.yaw, fade=signal.fade * self.road_fade, scale=LIGHT_SCALE,
                           glow=(1.0, 0.0, 0.0, 0.0)))
+    # Of a mapped light only the place is known: one that is seen, or that we stop for, is drawn instead.
+    near = [thing.x for thing in things if thing.model in ("traffic_light", "hanging_light")]
+    things += [light for light in self.mapped.lights() if not any(abs(light.x - x) < 45 for x in near)]
     return things

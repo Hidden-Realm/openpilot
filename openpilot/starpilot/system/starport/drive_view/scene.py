@@ -10,12 +10,14 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-# Strip kinds, which are also the shader's color numbers. TURN is a turn lane between yellow lines, MEDIAN a painted median.
-ROAD, SOLID, DASHED, EDGE, ACTIVE, IDLE, STOP, SHADOW, TURN, MEDIAN, YELLOW_PAINT = range(11)
-TINT_COUNT = 11
+# Strip kinds, which are also the shader's color numbers. TURN is a turn lane between yellow lines, MEDIAN a painted median, WALK a crosswalk.
+ROAD, SOLID, DASHED, EDGE, ACTIVE, IDLE, STOP, SHADOW, TURN, MEDIAN, YELLOW_PAINT, WALK = range(12)
+TINT_COUNT = 12
 # A line whose paint was read has kind PAINT plus these bits.
 PAINT = 16
 LEFT_DASHED, RIGHT_DASHED, DOUBLE, YELLOW = 1, 2, 4, 8
+# Of what comes from the map, and of our own road among that.
+MAPPED, OURS = 32, 64
 # Lane lines: the driving model's four from left to right, then up to two beyond them on the left and on the right.
 LANES = 8
 # Rows, in drawing order: the road ahead and behind, the area between two yellow lines, the road's edges, the lane lines,
@@ -23,6 +25,7 @@ LANES = 8
 ROW_ROAD, ROW_ROAD_BEHIND, ROW_MEDIAN, ROW_MEDIAN_BEHIND, ROW_EDGES, ROW_EDGES_BEHIND = 0, 1, 2, 3, slice(4, 6), slice(6, 8)
 ROW_LANES, ROW_LANES_BEHIND, ROW_PATH, ROW_STOPS = slice(8, 16), slice(16, 24), 24, slice(25, 28)
 ROWS = 28
+SURFACE_ROWS = 2  # the first ones, below all paint
 COLUMNS = 40
 STRIP_VALUES = 7  # x, y, z, across, along, kind, alpha
 MAX_QUADS = 40  # shadows
@@ -51,10 +54,32 @@ def _flat_shapes() -> np.ndarray:
 
 
 @dataclass
+class MapScene:
+  """The mapped roads, or a road that was drawn before: triangles that stay the same until ``number`` changes, and where they are now."""
+  triangles: object = None  # mapped.Triangles
+  number: int = 0
+  place: tuple[float, float, float, float] = (1.0, 0.0, 0.0, 0.0)  # cosine and sine of the turn, then the shift
+  alpha: float = 0.0
+  near: float = 0.0  # m ahead from where our own road is drawn from the map
+  far: float = 1.0
+
+
+@dataclass
+class Remembered:
+  """A road drawn before. ``paint`` is how much of its paint lies on top of the road that is seen now, ``lines`` how much of
+  each painted line is there at all."""
+  scene: MapScene
+  paint: float
+  lines: np.ndarray
+
+
+@dataclass
 class Scene:
   """``ground`` is what the renderer uploads: all strips, then room for the shadows. ``strips`` is its first part."""
   ground: np.ndarray = field(default_factory=_flat_shapes)
   things: list[Thing] = field(default_factory=list)
+  mapped: MapScene = field(default_factory=MapScene)
+  kept: list[Remembered] = field(default_factory=list)
   eye: tuple[float, float, float] = (-12.6, 0.0, 5.0)
   look: tuple[float, float, float] = (13.0, 0.0, 0.0)
 
