@@ -118,6 +118,7 @@ class AnalyticsWorker:
     self.last_poll = self.monotonic()
     self.last_persist = self.last_poll
     self.pending, self.initial_sent = False, False
+    self.sending = True
     self.awaiting_identity = False
     self.attempts, self.retry_at = 0, 0.0
 
@@ -206,7 +207,7 @@ class AnalyticsWorker:
     self.previous_started = started
     if now - self.last_persist >= 60:
       self.persist()
-    if not self.pending or self.attempts >= 5 or now < self.retry_at or not self.clock_valid() or not self.allowed():
+    if not self.sending or not self.pending or self.attempts >= 5 or now < self.retry_at or not self.clock_valid() or not self.allowed():
       return
     model_name = self.context.get('driving_model')
     if not isinstance(model_name, str) or model_name.strip().lower() in ('', 'unknown'):
@@ -293,10 +294,13 @@ def build_worker():
 
 
 def main():
+  from openpilot.starpilot.pine import reporting
+  sending = reporting.allowed()  # a fork counts for itself and sends nothing
   # Own process so the manager's heap stays small when it forks the onroad daemons.
   worker = build_worker()
   if worker is None:
     return
+  worker.sending = sending
   for sig in (signal.SIGINT, signal.SIGTERM):
     signal.signal(sig, lambda *_: worker.stop_event.set())
   worker.run()

@@ -148,3 +148,22 @@ openpilot/starpilot/ui/native/_ribbon.cpp
 
 # Bundled VASM DSP runtime required by the spot-monitor backend.
 !starpilot/assets/vision_models/vasm/*.so
+
+# Never anybody's recordings, logs, places or keys (tools/pine/privacy_check.py stops them too)
+qlog
+rlog
+qlog.zst
+qlog.bz2
+rlog.zst
+rlog.bz2
+*.hevc
+*.gpx
+*.kml
+*.pcap
+*.jsonl
+swaglog.[0-9]*
+private_words
+home_wifi.json
+.env*
+/realdata/
+/logs/

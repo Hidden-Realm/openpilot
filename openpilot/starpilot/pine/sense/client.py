@@ -34,14 +34,14 @@ class CameraReader:
     self._at = -1e9
 
   def _launch(self, theirs: socket.socket):
-    command = [sys.executable, "-m", "openpilot.starpilot.system.starport.drive_view.sense.worker", str(theirs.fileno())]
+    command = [sys.executable, "-m", "openpilot.starpilot.pine.sense.worker", str(theirs.fileno())]
     return subprocess.Popen(command + self._options, pass_fds=(theirs.fileno(),), stdin=subprocess.DEVNULL)
 
   def read(self, now: float) -> dict | None:
     """A report that has not been read before, or None. ``at`` in it is when its picture was taken."""
     if self._process is None or self._process.poll() is not None:
       if self._process is not None:
-        self._report(f"drive view: camera reader stopped ({self._process.returncode})")
+        self._report(f"pine: camera reader stopped ({self._process.returncode})")
         self._stop()
         self._again = now + START_AGAIN
       if self._starts >= STARTS or now < self._again:
@@ -53,7 +53,7 @@ class CameraReader:
         with theirs:
           self._process = self._start(theirs)
       except OSError as error:
-        self._report(f"drive view: no camera reader: {error}")
+        self._report(f"pine: no camera reader: {error}")
         self._stop()
         self._again = now + START_AGAIN
       return None
@@ -68,7 +68,7 @@ class CameraReader:
       except ValueError:
         continue
       if "note" in message:
-        self._report(f"drive view: {message['note']}")
+        self._report(f"pine: {message['note']}")
       else:
         if newest is not None:
           keep_roads(newest, message)

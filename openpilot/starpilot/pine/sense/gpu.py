@@ -48,7 +48,7 @@ class YoloGpu:
   name = "graphics chip"
 
   def __init__(self, path: Path | None = None, command: list[str] | None = None):
-    from openpilot.starpilot.system.starport.drive_view.sense.detector import ASSETS, anchors
+    from openpilot.starpilot.pine.sense.detector import ASSETS, anchors
     ours, theirs = socket.socketpair()
     self._socket = ours
     self._process = subprocess.Popen(command or [sys.executable, "-m", __name__, str(theirs.fileno()), str(path or ASSETS / "yolox_s.onnx")],
@@ -71,7 +71,7 @@ class YoloGpu:
     return self.ready
 
   def look(self, y: np.ndarray, uv: np.ndarray, far: tuple[float, float], twice: bool = False):
-    from openpilot.starpilot.system.starport.drive_view.sense.detector import layout, looked, read_boxes, shrink
+    from openpilot.starpilot.pine.sense.detector import layout, looked, read_boxes, shrink
     height, width = y.shape
     parts = layout(width, height, far, SHAPE, twice)
     self._socket.sendall(shrink(y, uv, parts, SHAPE).tobytes())

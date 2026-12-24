@@ -17,7 +17,7 @@ Jetlink's comma client is copyright (c) 2026 Zeph Leggett and distributed under 
 
 ## YOLOX
 
-The Android Auto 3D view finds vehicles, people and traffic lights with [YOLOX](https://github.com/Megvii-BaseDetection/YOLOX), copyright (c) 2021-2022 Megvii Inc., distributed under the Apache License 2.0. The license and the changes made are kept with the models in [`drive_view/sense/assets`](openpilot/starpilot/system/starport/drive_view/sense/assets/README.md). They were trained further on pictures from [comma10k](https://github.com/commaai/comma10k), copyright (c) 2020 comma.ai, distributed under the MIT License, labelled with [D-FINE](https://github.com/Peterande/D-FINE) (Apache License 2.0) and [OpenCLIP](https://github.com/mlfoundations/open_clip) (MIT License); no picture and no part of either is included.
+PINE, the Android Auto 3D view, finds vehicles, people and traffic lights with [YOLOX](https://github.com/Megvii-BaseDetection/YOLOX), copyright (c) 2021-2022 Megvii Inc., distributed under the Apache License 2.0. The license and the changes made are kept with the models in [`pine/sense/assets`](openpilot/starpilot/pine/sense/assets/README.md). They were trained further on pictures from [comma10k](https://github.com/commaai/comma10k), copyright (c) 2020 comma.ai, distributed under the MIT License, labelled with [D-FINE](https://github.com/Peterande/D-FINE) (Apache License 2.0) and [OpenCLIP](https://github.com/mlfoundations/open_clip) (MIT License); no picture and no part of either is included.
 
 ## Timezone boundaries
 

@@ -9,8 +9,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 
-from openpilot.starpilot.system.starport.drive_view.boxes import Box, overlap
-from openpilot.starpilot.system.starport.drive_view.scene import Thing
+from openpilot.starpilot.pine.boxes import Box, overlap
+from openpilot.starpilot.pine.scene import Thing
 
 MODELS = {"car": "vehicle", "light": "traffic_light"}  # the others are called what they are
 # Half length and half width of each shadow.

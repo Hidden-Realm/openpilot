@@ -14,8 +14,8 @@ import math
 
 import numpy as np
 
-from openpilot.starpilot.system.starport.drive_view.mapped import Triangles
-from openpilot.starpilot.system.starport.drive_view.scene import COLUMNS, DISTANCE, ROW_EDGES, ROW_LANES, ROW_MEDIAN, ROW_ROAD, STRIP_VALUES, MapScene
+from openpilot.starpilot.pine.mapped import Triangles
+from openpilot.starpilot.pine.scene import COLUMNS, DISTANCE, ROW_EDGES, ROW_LANES, ROW_MEDIAN, ROW_ROAD, STRIP_VALUES, MapScene
 
 LOOK_AGAIN = 0.35  # s between two pictures that may be kept
 RECENT = 5  # how many of them the best is chosen from

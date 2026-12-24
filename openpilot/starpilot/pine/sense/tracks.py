@@ -12,8 +12,8 @@ import math
 
 import numpy as np
 
-from openpilot.starpilot.system.starport.drive_view.boxes import overlap
-from openpilot.starpilot.system.starport.drive_view.sense.fit import BODIES, BRICK, EIGHTH, SIZES, outlines
+from openpilot.starpilot.pine.boxes import overlap
+from openpilot.starpilot.pine.sense.fit import BODIES, BRICK, EIGHTH, SIZES, outlines
 
 LIGHT_HOUSING = 1.05  # m, a three-lamp traffic light
 VEHICLES = ("car", "pickup", "van", "truck", "bus")

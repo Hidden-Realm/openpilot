@@ -8,10 +8,13 @@ import threading
 import zipfile
 
 import pytest
+import zstandard
 
+from openpilot.cereal import messaging
 from openpilot.starpilot.drive_server import bundle, compare, places, reach, server
 from openpilot.starpilot.drive_server.packed import Archive, Item, Same
-from openpilot.starpilot.drive_server.parked import HOME_WIFI, STILL_SECONDS, Parked
+from openpilot.starpilot.pine import settings
+from openpilot.starpilot.drive_server.parked import STILL_SECONDS, Parked
 
 NEW, OLD = "0000000d--ab12cd34ef", "0000000c--ab12cd34ef"
 
@@ -27,9 +30,19 @@ class Messages(dict):
     pass
 
 
+class Home:
+  def is_home(self, name):
+    return name == "home"
+
+  def parked_on(self, name, seconds):
+    pass
+
+  came_along = parked_on
+
+
 def after(messages, wifi="", seconds=STILL_SECONDS + 1):
   clock = [0.0]
-  parked = Parked(sm=messages, wifi=lambda: wifi, clock=lambda: clock[0])
+  parked = Parked(sm=messages, wifi=lambda: wifi, clock=lambda: clock[0], home=Home())
   parked()
   clock[0] = seconds
   return parked()
@@ -38,11 +51,32 @@ def after(messages, wifi="", seconds=STILL_SECONDS + 1):
 def test_parked_means_off_or_the_parking_brake_or_standing_at_home_and_never_the_gear():
   assert after(Messages(started=False))
   assert after(Messages(brake=True))
-  assert after(Messages(), wifi=HOME_WIFI)
+  assert after(Messages(), wifi="home")
   assert not after(Messages())  # its gear says park
   assert not after(Messages(), wifi="somewhere else")
-  assert not after(Messages(speed=2.0, brake=True)) and not after(Messages(speed=2.0), wifi=HOME_WIFI)
+  assert not after(Messages(speed=2.0, brake=True)) and not after(Messages(speed=2.0), wifi="home")
   assert not after(Messages(brake=True), seconds=STILL_SECONDS - 1)  # a moment at a light
+
+
+def test_the_comma_learns_its_home_while_the_car_is_off_and_knows_a_hotspot_by_its_coming_along():
+  class Diary(Home):
+    kept: list = []
+
+    def parked_on(self, name, seconds):
+      self.kept.append((name, seconds))
+
+    def came_along(self, name):
+      self.kept.append((name, "along"))
+  clock, diary, messages = [0.0], Diary(), Messages(started=False)
+  parked = Parked(sm=messages, wifi=lambda: "net", clock=lambda: clock[0], home=diary)
+  for _ in range(4):
+    assert parked()
+    clock[0] += 20.0
+  messages["deviceState"].started, messages["carState"].vEgo = True, 20.0
+  for _ in range(5):
+    clock[0] += 20.0
+    assert not parked()
+  assert diary.kept[:4] == [("net", 0.0), ("net", 20.0), ("net", 20.0), ("net", 20.0)] and set(diary.kept[4:]) == {("net", "along")}
 
 
 def test_a_silent_comma_is_not_parked():
@@ -64,6 +98,8 @@ def disk(tmp_path, monkeypatch):
       folder.mkdir(parents=True)
       for name in ("rlog.zst", "qlog.zst", "fcamera.hevc", "dcamera.hevc"):
         (folder / name).write_bytes(f"{route} {number} {name}".encode() * 50)
+      (folder / "qlog.zst").write_bytes(zstandard.ZstdCompressor().compress(b"".join(
+        messaging.new_message("carState", logMonoTime=number * 100 + step).to_bytes() for step in range(30))))
   (tmp_path / "realdata" / "clips").mkdir()
   live = places.live(NEW)
   live.parent.mkdir(parents=True)
@@ -106,7 +142,7 @@ def test_every_drive_is_listed_newest_first(ask):
   assert answer.status == 200 and [drive["route"] for drive in listed["drives"]] == [NEW, OLD]
   assert listed["drives"][0]["minutes"] == 3 and listed["drives"][0]["bytes"]["road"] > 0 and listed["drives"][0]["video"] == {"state": "none"}
   page, body = ask("/")
-  assert page.status == 200 and b"<title>Drives</title>" in body and "default-src 'none'" in page.headers["Content-Security-Policy"]
+  assert page.status == 200 and b"<title>PINE Drives</title>" in body and "default-src 'none'" in page.headers["Content-Security-Policy"]
 
 
 def test_logs_and_everything_come_as_one_file(ask):
@@ -143,7 +179,7 @@ def test_only_a_page_opened_from_the_comma_may_ask(ask):
   assert ask(f"/make/{NEW}", "POST", **{"X-Drive-Server": "1"})[0].status == 202 and ask.server.maker.asked == [NEW]
 
 
-def test_it_is_open_on_networks_shared_with_the_phone_and_no_others(monkeypatch):
+def test_it_is_open_on_networks_shared_with_the_phone_and_no_others(monkeypatch, tmp_path):
   from openpilot.starpilot.galaxy import mdns
   from openpilot.starpilot.galaxy.hotspot import ADDRESS
   from openpilot.system.ui.lib.wifi_manager import TETHERING_IP_ADDRESS
@@ -152,6 +188,10 @@ def test_it_is_open_on_networks_shared_with_the_phone_and_no_others(monkeypatch)
   monkeypatch.setattr(reach, "on_wifi", lambda: ("192.168.1.23",))
   assert reach.allowed("192.168.1.23", "192.168.1.23:8090", 8090) and reach.allowed("192.168.1.23", "galaxy.local:8090", 8090)
   assert reach.allowed(ADDRESS, f"{ADDRESS}:8090", 8090) and reach.allowed(CABLE_ADDRESS, "galaxy-2.local:8090", 8090)
+  settings.write(tmp_path / "pine.json", drives=False)  # the driver shares this Wi-Fi with strangers
+  monkeypatch.setattr(settings, "PATH", tmp_path / "pine.json")
+  assert not reach.allowed("192.168.1.23", "192.168.1.23:8090", 8090) and reach.allowed(ADDRESS, f"{ADDRESS}:8090", 8090)
+  settings.write(drives=True)
   assert not reach.allowed("192.168.1.23", "drives.evil.example:8090", 8090)  # a website that points at the comma
   assert not reach.allowed("192.168.1.23", "192.168.1.23:80", 8090) and not reach.allowed("192.168.1.23", "", 8090)
   assert not reach.allowed("10.0.0.7", "10.0.0.7:8090", 8090)  # the car's Android Auto network
@@ -389,7 +429,7 @@ def test_reports_are_given_back_when_they_arrived(disk):
 
 
 def test_the_view_keeps_its_reports_for_the_drive(disk, monkeypatch):
-  from openpilot.starpilot.system.starport.drive_view.record import Recorder
+  from openpilot.starpilot.pine.record import Recorder
   recorder = Recorder(route=lambda: OLD, clock=lambda: 123)
   recorder.keep({"age": 0.1, "lines": [], "things": []}, 1, 0.5)
   recorder.close()

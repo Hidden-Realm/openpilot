@@ -77,9 +77,9 @@ class Eyes:
   """Everything but the messages and cameras, so that recorded drives can be replayed through it."""
 
   def __init__(self, detector, faces=None, roads=None):
-    from openpilot.starpilot.system.starport.drive_view.sense.paint import PaintReader
-    from openpilot.starpilot.system.starport.drive_view.sense.place import Level
-    from openpilot.starpilot.system.starport.drive_view.sense.tracks import Tracker
+    from openpilot.starpilot.pine.sense.paint import PaintReader
+    from openpilot.starpilot.pine.sense.place import Level
+    from openpilot.starpilot.pine.sense.tracks import Tracker
     self.detector, self.faces, self.roads = detector, faces, roads
     self.paint, self.tracker = PaintReader(), Tracker()
     self.boxes: list[tuple[float, float, float, float]] = []
@@ -99,7 +99,7 @@ class Eyes:
 
   def model(self, lines, sure, edges, spread, path_x, path_y) -> None:
     """The driving model's newest view: ``lines`` (4, 33) and ``edges`` (2, 33) to the left at MODEL_X, and its planned path."""
-    from openpilot.starpilot.system.starport.drive_view.sense.paint import AHEAD
+    from openpilot.starpilot.pine.sense.paint import AHEAD
     values = [np.asarray(value, np.float64) for value in (lines, sure, edges, spread, path_x, path_y)]
     if not all(np.isfinite(value).all() for value in values):
       return
@@ -119,7 +119,7 @@ class Eyes:
       self.roads.update(view, dt)
 
   def _our_road(self):
-    from openpilot.starpilot.system.starport.drive_view.sense.roadmap import View
+    from openpilot.starpilot.pine.sense.roadmap import View
     if self._model is None:
       return None
     lines, sure, edges, spread, path_x, path_y = self._model
@@ -154,7 +154,7 @@ class Eyes:
 
   def _yellow(self, x: float) -> float | None:
     """How far left the yellow line is that divides us from oncoming traffic, or None when there is none."""
-    from openpilot.starpilot.system.starport.drive_view.sense.paint import YELLOW
+    from openpilot.starpilot.pine.sense.paint import YELLOW
     if self._model is None:
       return None
     lines = self._model[0]
@@ -184,8 +184,8 @@ class Eyes:
     return float(np.interp(x, self._model[4], self._model[5]))
 
   def look(self, picture, lead, dt: float) -> None:
-    from openpilot.starpilot.system.starport.drive_view.sense.place import place
-    from openpilot.starpilot.system.starport.drive_view.sense.tracks import READABLE, Window
+    from openpilot.starpilot.pine.sense.place import place
+    from openpilot.starpilot.pine.sense.tracks import READABLE, Window
     camera = picture.camera
     down = camera.focal * camera.up * self._level.off
     far, horizon, _ = camera.project(1e5, 0.0)
@@ -224,7 +224,7 @@ def _settle_in() -> None:
 
 
 def _picture(client, camera):
-  from openpilot.starpilot.system.starport.drive_view.sense.paint import Picture
+  from openpilot.starpilot.pine.sense.paint import Picture
   buffer = client.recv(100)
   if buffer is None or camera is None:
     return None
@@ -241,7 +241,7 @@ def stored_roads():
   from openpilot.starpilot.navigation.offline_roads import OfflineState, TileStore
   from openpilot.starpilot.navigation.road_detail import decode
   from openpilot.starpilot.navigation.road_tiles import TileFormatError
-  from openpilot.starpilot.system.starport.drive_view.sense.roadmap import RoadMap
+  from openpilot.starpilot.pine.sense.roadmap import RoadMap
   from openpilot.starpilot.navigation.state_roads import StateRoads
   store = TileStore()
   states = StateRoads(store.root)
@@ -269,15 +269,15 @@ def run(sock: socket.socket, *, cameras_on: bool = True, boost: bool = False, ro
   from msgq.visionipc import VisionIpcClient
   from openpilot.cereal.visionipc import VisionStreamType
   from openpilot.common.transformations.camera import DEVICE_CAMERAS
-  from openpilot.starpilot.system.starport.drive_view.sense.detector import YoloCpu
-  from openpilot.starpilot.system.starport.drive_view.sense.view_from import Camera
+  from openpilot.starpilot.pine.sense.detector import YoloCpu
+  from openpilot.starpilot.pine.sense.view_from import Camera
 
   sock.setblocking(False)
   parent = os.getppid()
   small, faces, gps, trouble = None, None, (), ""
   if cameras_on:
     try:
-      from openpilot.starpilot.system.starport.drive_view.sense.faces import Faces
+      from openpilot.starpilot.pine.sense.faces import Faces
       small, faces = YoloCpu(), Faces()
     except Exception as error:  # the map does not need it
       if not roads_on:
@@ -350,7 +350,7 @@ def run(sock: socket.socket, *, cameras_on: bool = True, boost: bool = False, ro
       large.close()
       large, eyes.detector = None, small
     if big_since is not None and not boost_failed and now - big_since > BIG_SETTLED:
-      from openpilot.starpilot.system.starport.drive_view.sense.gpu import YoloGpu
+      from openpilot.starpilot.pine.sense.gpu import YoloGpu
       try:
         large = large or YoloGpu()
         eyes.detector = large if large.poll() else small

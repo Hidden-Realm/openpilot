@@ -8,14 +8,14 @@ import pytest
 from openpilot.starpilot.navigation.road_detail import CLASSES, CROSSWALK, ONE_WAY, SIGNALS, Detail, decode, encode, read_tile
 from openpilot.starpilot.navigation.road_tiles import EXTENT, TileFormatError, TileKey, decode_mvt_roads, lat_lon, meters_per_tile, world_xy
 from openpilot.starpilot.navigation.tests.test_road_tiles import _field, _geometry, _varint
-from openpilot.starpilot.system.starport.drive_view import badge
-from openpilot.starpilot.system.starport.drive_view.mapped import LEFT, MIDDLE, OUR_ROAD, OPPOSITE, RIGHT, SURFACE, MapLayer, build
-from openpilot.starpilot.system.starport.drive_view.scene import (DISTANCE, DOUBLE, MAPPED, OURS, PAINT, ROAD, ROW_EDGES, ROW_LANES, ROW_STOPS, WALK,
+from openpilot.starpilot.pine import badge
+from openpilot.starpilot.pine.mapped import LEFT, MIDDLE, OUR_ROAD, OPPOSITE, RIGHT, SURFACE, MapLayer, build
+from openpilot.starpilot.pine.scene import (DISTANCE, DOUBLE, MAPPED, OURS, PAINT, ROAD, ROW_EDGES, ROW_LANES, ROW_STOPS, WALK,
                                                                   YELLOW, Scene)
-from openpilot.starpilot.system.starport.drive_view.sense.roadmap import AGREES, CONFLICT, OFF, RoadMap, Roads, View, _clip
-from openpilot.starpilot.system.starport.drive_view.sense.worker import Eyes
-from openpilot.starpilot.system.starport.drive_view.world import World
-from openpilot.starpilot.system.starport.tests.test_drive_view import drive, model, named
+from openpilot.starpilot.pine.sense.roadmap import AGREES, CONFLICT, OFF, RoadMap, Roads, View, _clip
+from openpilot.starpilot.pine.sense.worker import Eyes
+from openpilot.starpilot.pine.world import World
+from openpilot.starpilot.pine.tests.test_view import drive, model, named
 
 KEY = TileKey(14, 4210, 6500)
 HERE = lat_lon(KEY.x + 0.5, KEY.y + 0.5)  # the middle of a tile
@@ -374,7 +374,7 @@ def test_the_sign_keeps_clear_of_other_things_and_shows_its_color():
 
 def test_the_reader_says_why_there_is_no_map(tmp_path, monkeypatch):
   from openpilot.starpilot.navigation import offline_roads
-  from openpilot.starpilot.system.starport.drive_view.sense.worker import stored_roads
+  from openpilot.starpilot.pine.sense.worker import stored_roads
   monkeypatch.setattr(offline_roads, "roads_root", lambda: tmp_path)
   state = offline_roads.OfflineState(tmp_path)
 

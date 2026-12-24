@@ -12,7 +12,7 @@ import unittest
 from openpilot.common.params import Params
 from openpilot.starpilot.ui import display_compact
 from openpilot.starpilot.ui.display_owner import DisplayOwner
-from openpilot.starpilot.system.starport.drive_view.settings import SWITCHES as DRIVE_VIEW
+from openpilot.starpilot.pine.settings import SWITCHES as DRIVE_VIEW
 from openpilot.starpilot.ui.display_preferences import MASTER, RETAIN_CAMERA_SATURATION, SCREEN_OFF, read_choice, read_preferences
 from openpilot.starpilot.ui.feature_settings_state import (
   FEATURE_CONTROL_LEFT, FEATURE_CONTROL_RIGHT, FEATURE_ROW_HEIGHT, FEATURE_VISIBLE_ROWS,

@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Installed by tools/pine/privacy_check.py --install. Looks at every commit that is not on the remote yet.
+top=$(git rev-parse --show-toplevel)
+base=$(sed -n 's/^BASE = "\([0-9a-f]*\)".*/\1/p' "$top/tools/pine/privacy_check.py")
+zero=0000000000000000000000000000000000000000
+while read -r _ local _ remote; do
+  [ "$local" = "$zero" ] && continue
+  from=$base
+  if [ "$remote" != "$zero" ] && git merge-base --is-ancestor "$remote" "$local" 2>/dev/null; then from=$remote; fi
+  python3 "$top/tools/pine/privacy_check.py" --range "$from..$local" || exit 1
+done

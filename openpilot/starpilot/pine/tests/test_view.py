@@ -1,4 +1,4 @@
-"""The 3D drive view: its switch, its fallbacks, and what it shows for a given set of messages."""
+"""PINE on the car screen: its switch, its fallbacks, and what it shows for a given set of messages."""
 import ctypes
 import json
 import math
@@ -10,14 +10,14 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from openpilot.starpilot.system.starport.drive_view import settings
-from openpilot.starpilot.system.starport.drive_view.button import SIZE, ViewButton, overlaps, position
-from openpilot.starpilot.system.starport.drive_view.nearby import ADDRESS, NearbyVehicles, Vehicle, decode, real_side
-from openpilot.starpilot.system.starport.drive_view.orbit import HIGHEST, LOWEST, VIEWS, Orbit
-from openpilot.starpilot.system.starport.drive_view.scene import (ACTIVE, DASHED, DISTANCE, IDLE, ROW_LANES, ROW_LANES_BEHIND, ROW_PATH,
+from openpilot.starpilot.pine import settings
+from openpilot.starpilot.pine.button import SIZE, ViewButton, overlaps, position
+from openpilot.starpilot.pine.nearby import ADDRESS, NearbyVehicles, Vehicle, decode, real_side
+from openpilot.starpilot.pine.orbit import HIGHEST, LOWEST, VIEWS, Orbit
+from openpilot.starpilot.pine.scene import (ACTIVE, DASHED, DISTANCE, IDLE, ROW_LANES, ROW_LANES_BEHIND, ROW_PATH,
                                                                   ROW_STOPS)
-from openpilot.starpilot.system.starport.drive_view.view import FAILED, LOG_BYTES, LOG_NAME, SLOW, DriveView, keep
-from openpilot.starpilot.system.starport.drive_view.world import MODEL_X, World
+from openpilot.starpilot.pine.view import FAILED, LOG_BYTES, LOG_NAME, SLOW, PineView, keep
+from openpilot.starpilot.pine.world import MODEL_X, World
 
 VIEWPORT = (1920, 1080)
 MODELS = Path(settings.__file__).with_name("assets") / "models.npz"
@@ -247,7 +247,7 @@ def test_a_speed_sign_appears_once_per_new_reading_with_its_number():
 
 def test_standing_things_turn_with_the_road():
   world = World()
-  from openpilot.starpilot.system.starport.drive_view.world import Fixed
+  from openpilot.starpilot.pine.world import Fixed
   world.fixed.append(Fixed("stop_sign", 40.0, 0.0))
   drive(world, 0.05, speed=0.1)
   # Turning right, something straight ahead moves toward the left.
@@ -396,7 +396,7 @@ class Rig:
       if load_error is not None:
         raise load_error
       return self.renderer, World()
-    self.view = DriveView(native, VIEWPORT, render_size=(1280, 720), path=self.path, report=self.reports.append, load=load, clock=lambda: self.now)
+    self.view = PineView(native, VIEWPORT, render_size=(1280, 720), path=self.path, report=self.reports.append, load=load, clock=lambda: self.now)
     self.state = SimpleNamespace(engaged=True, lateral_active=True, customization={"layouts": {"large": {
       "car_exit": {"x": 30, "y": 954, "enabled": True, "opacity": 75}}}})
 
@@ -472,12 +472,12 @@ def test_off_never_imports_the_3d_code(tmp_path):
   code = f"""
 import sys
 from types import SimpleNamespace
-from openpilot.starpilot.system.starport.drive_view.view import DriveView
+from openpilot.starpilot.pine.view import PineView
 native = SimpleNamespace(rl=None, ui_state=SimpleNamespace(started=True))
-view = DriveView(native, (1920, 1080), path={str(tmp_path / 'off.json')!r})
+view = PineView(native, (1920, 1080), path={str(tmp_path / 'off.json')!r})
 view.prepare(None)
 assert not view.draw()
-loaded = [name for name in sys.modules if "drive_view." in name]
+loaded = [name for name in sys.modules if "starpilot.pine." in name]
 assert not any(name.endswith((".renderer", ".world", ".scene", ".gl", ".nearby", ".client", ".worker")) for name in loaded), loaded
 """
   subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
@@ -538,7 +538,7 @@ def test_a_drag_or_a_cancel_is_not_a_tap():
 
 def test_saved_choices_survive_damage(tmp_path):
   path = tmp_path / "deeper" / "drive_view.json"
-  rest = {"cameras": True, "larger": True, "map": True}
+  rest = {"cameras": True, "larger": True, "map": True, "drives": True}
   assert settings.read(path) == {"enabled": True, "shown": False, **rest}
   assert settings.write(path, enabled=False) and settings.read(path) == {"enabled": False, "shown": False, **rest}
   assert settings.write(path, shown=True) and settings.read(path) == {"enabled": False, "shown": True, **rest}
@@ -556,7 +556,7 @@ def test_device_setting_controls_it_only_while_parked(tmp_path):
   from openpilot.starpilot.ui.feature_settings_state import row_change
   from openpilot.starpilot.ui.presentation import Profile
   parked = True
-  owner = DisplayOwner(Params(), lambda: parked, gpu_capable=False, drive_view_path=tmp_path / "drive_view.json")
+  owner = DisplayOwner(Params(), lambda: parked, gpu_capable=False, pine_path=tmp_path / "drive_view.json")
 
   def row():
     return next(item for item in owner.snapshot(Profile.COMPACT).rows if item.key == settings.KEY)
@@ -605,7 +605,7 @@ def gles():
     context = egl.eglCreateContext(display, config, None, ctypes.cast((ctypes.c_int * 3)(0x3098, 3, 0x3038), pointer))
     if not context or not egl.eglMakeCurrent(display, None, None, context):
       pytest.skip("No OpenGL ES 3 context")
-    from openpilot.starpilot.system.starport.drive_view import gl
+    from openpilot.starpilot.pine import gl
     library = gl.load()
   except (OSError, AttributeError, RuntimeError):
     pytest.skip("No OpenGL ES here")
@@ -618,29 +618,29 @@ def test_the_reason_is_kept_where_the_logs_download_finds_it(tmp_path):
   from openpilot.starpilot.system.starport.compat_report import EXTRA_LOGS
   assert LOG_NAME in EXTRA_LOGS
   path = tmp_path / LOG_NAME
-  keep("drive view: first", path)
-  keep("drive view: second", path)
-  assert [line.split(" ", 2)[2] for line in path.read_text().splitlines()] == ["drive view: first", "drive view: second"]
+  keep("pine: first", path)
+  keep("pine: second", path)
+  assert [line.split(" ", 2)[2] for line in path.read_text().splitlines()] == ["pine: first", "pine: second"]
   path.write_text("x" * LOG_BYTES)
-  keep("drive view: third", path)
-  assert path.read_text().endswith("drive view: third\n") and path.stat().st_size < 100
+  keep("pine: third", path)
+  assert path.read_text().endswith("pine: third\n") and path.stat().st_size < 100
   keep("no folder is fine", tmp_path / "missing" / LOG_NAME)
 
 
 def test_an_error_left_by_something_else_does_not_stop_the_view(gles):
   # What kept it from starting on the car: one check read an error the rest of the screen had left behind.
-  from openpilot.starpilot.system.starport.drive_view.renderer import Renderer
+  from openpilot.starpilot.pine.renderer import Renderer
   reports = []
   gles.Enable(0x1234)
   renderer = Renderer(320, 180, report=reports.append)
   try:
-    assert renderer.draw(drive(World(), 0.5)) and reports == ["drive view: earlier graphics errors ignored: 0x500"]
+    assert renderer.draw(drive(World(), 0.5)) and reports == ["pine: earlier graphics errors ignored: 0x500"]
   finally:
     renderer.close()
 
 
 def test_without_smooth_edges_it_still_draws(gles, monkeypatch):
-  from openpilot.starpilot.system.starport.drive_view import gl, renderer as module
+  from openpilot.starpilot.pine import gl, renderer as module
   target, reports = gl.Target, []
 
   def refuse(library, width, height, samples):
@@ -656,7 +656,7 @@ def test_without_smooth_edges_it_still_draws(gles, monkeypatch):
 
 
 def test_a_blank_first_picture_is_an_error(gles, monkeypatch):
-  from openpilot.starpilot.system.starport.drive_view.renderer import Renderer
+  from openpilot.starpilot.pine.renderer import Renderer
   renderer = Renderer(320, 180, report=lambda text: None)
   monkeypatch.setattr(renderer.target, "resolve", lambda: None)
   try:
@@ -667,7 +667,7 @@ def test_a_blank_first_picture_is_an_error(gles, monkeypatch):
 
 
 def test_renderer_draws_the_scene_and_leaves_raylibs_state(gles):
-  from openpilot.starpilot.system.starport.drive_view.renderer import Renderer
+  from openpilot.starpilot.pine.renderer import Renderer
   renderer = Renderer(320, 180)
   try:
     assert renderer.draw(drive(World(), 1.0, lead=(20.0, 0.0, 13.0, 0.0))) == renderer.texture

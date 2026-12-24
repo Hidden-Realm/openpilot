@@ -29,16 +29,16 @@ import math
 
 import numpy as np
 
-from openpilot.starpilot.system.starport.drive_view.lines import Markings
-from openpilot.starpilot.system.starport.drive_view.mapped import MapLayer
-from openpilot.starpilot.system.starport.drive_view.memory import Memory
-from openpilot.starpilot.system.starport.drive_view.nearby import real_side
-from openpilot.starpilot.system.starport.drive_view.orbit import Orbit
-from openpilot.starpilot.system.starport.drive_view.scene import (ACTIVE, COLUMNS, DISTANCE, DOUBLE, EDGE, IDLE, LANES, PAINT, ROAD, ROW_EDGES,
+from openpilot.starpilot.pine.lines import Markings
+from openpilot.starpilot.pine.mapped import MapLayer
+from openpilot.starpilot.pine.memory import Memory
+from openpilot.starpilot.pine.nearby import real_side
+from openpilot.starpilot.pine.orbit import Orbit
+from openpilot.starpilot.pine.scene import (ACTIVE, COLUMNS, DISTANCE, DOUBLE, EDGE, IDLE, LANES, PAINT, ROAD, ROW_EDGES,
                                                                   ROW_EDGES_BEHIND, ROW_LANES, ROW_LANES_BEHIND, ROW_MEDIAN, ROW_MEDIAN_BEHIND,
                                                                   ROW_PATH, ROW_ROAD, ROW_ROAD_BEHIND, ROW_STOPS, SOLID, STOP, TURN, Remembered, Scene, Thing,
                                                                   band, ribbon)
-from openpilot.starpilot.system.starport.drive_view.seen import LENGTHS, MODELS, SHADOWS, WIDTHS, SeenThings
+from openpilot.starpilot.pine.seen import LENGTHS, MODELS, SHADOWS, WIDTHS, SeenThings
 
 MODEL_X = 192.0 * (np.arange(33) / 32.0) ** 2
 CAMERA_TO_BUMPER = 1.52  # m, the windshield camera to the front bumper; radar distances start at the bumper

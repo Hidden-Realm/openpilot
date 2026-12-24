@@ -13,7 +13,7 @@ import math
 
 import numpy as np
 
-from openpilot.starpilot.system.starport.drive_view.scene import (DOUBLE, EDGE, LEFT_DASHED, MAPPED, OURS, PAINT, RIGHT_DASHED, ROAD, STRIP_VALUES,
+from openpilot.starpilot.pine.scene import (DOUBLE, EDGE, LEFT_DASHED, MAPPED, OURS, PAINT, RIGHT_DASHED, ROAD, STRIP_VALUES,
                                                                   WALK, YELLOW, MapScene, Thing)
 
 OUR_ROAD, OPPOSITE, ONE_WAY, RAMP, SMALL, LANE = 1, 2, 4, 8, 16, 32  # a road's flags

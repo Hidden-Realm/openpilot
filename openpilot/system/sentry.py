@@ -15,6 +15,7 @@ from openpilot.common.hardware.hw import Paths
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.version import get_build_metadata
+from openpilot.starpilot.pine import reporting
 from openpilot.system.crash_storage import writer, write_text
 
 
@@ -41,7 +42,7 @@ def _load_sdk() -> ModuleType:
 
 def init(project: SentryProject = SentryProject.SELFDRIVE) -> bool:
   global sdk, _initialized_pid
-  if PC:
+  if PC or not reporting.allowed():
     return False
   fresh = _initialized_pid != os.getpid()
   try:

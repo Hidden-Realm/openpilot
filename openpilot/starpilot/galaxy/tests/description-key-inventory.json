@@ -399,6 +399,7 @@
   "sounds:auto:WarningSoftVolume",
   "starport:drive_view",
   "starport:drive_view_cameras",
+  "starport:drive_view_drives",
   "starport:drive_view_larger",
   "starport:drive_view_map",
   "steering_delay",

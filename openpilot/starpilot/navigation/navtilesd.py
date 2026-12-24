@@ -704,7 +704,7 @@ def _map_enabled() -> bool:
 
 def _view_enabled() -> bool:
   """Whether the 3D view wants the map; where the car is parked matters even when the last drive did not show it."""
-  from openpilot.starpilot.system.starport.drive_view import settings
+  from openpilot.starpilot.pine import settings
   choices = settings.read()
   return choices["enabled"] and choices["map"]
 

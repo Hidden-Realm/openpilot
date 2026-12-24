@@ -10,7 +10,7 @@ const CARDS = {
     card("driving", "Driving Screen & Indicators", "bi-window-fullscreen", ["CameraView", "DriverCamera", "HideLeadMarker", "LeadInfo",
       "ShowBrakeStatus", "WheelBrakeLights", "RetainCameraSaturation", "DeveloperSidebar", "StockConfidenceBallWidget", "HidePersonalityAlerts",
       "starport:drive_view", "starport:drive_view_cameras", "starport:drive_view_map",
-      "starport:drive_view_larger"]),
+      "starport:drive_view_larger", "starport:drive_view_drives"]),
     card("border", "Border & Motion", "bi-border-outer", ["BlindSpotMetrics", "SignalMetrics", "DisableBorderAnimations", "ReduceBorderAnimations"],
       { collapsed: true, desc: "Colored border signals and how much they animate." }),
   ],

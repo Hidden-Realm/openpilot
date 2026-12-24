@@ -1,5 +1,7 @@
 # Usage statistics
 
+Nothing described here is sent by a fork: only StarPilot's own releases report (`pine/reporting.py`). A fork keeps the counters on the comma.
+
 The manager worker reports to `stats.firestar.link` after a drive and
 once after startup with a valid clock and a previously verified model.
 Fresh installs wait for an observed running model before reporting; a saved

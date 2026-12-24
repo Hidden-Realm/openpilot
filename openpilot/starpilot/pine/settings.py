@@ -1,10 +1,11 @@
-"""The drive view's saved switch: one small file of its own, so no openpilot setting is added or changed.
+"""PINE's saved switches: one small file of its own, so no openpilot setting is added or changed.
 
 ``enabled`` is the device setting. Off, the car screen never loads any of the 3D code, and its
 button is not drawn. ``shown`` remembers whether the last drive used the 3D view. ``cameras`` lets the
 view look for lane markings and traffic in the comma's own cameras. ``map`` adds the roads of the downloaded
 Mapbox data. ``larger`` lets it use a larger
-detector while a Chestnut or Jetlink runs the driving model and the comma's own GPU has room.
+detector while a Chestnut or Jetlink runs the driving model and the comma's own GPU has room. ``drives`` opens the page
+with recorded drives (drive_server) to everybody on the Wi-Fi the comma has joined.
 """
 
 from __future__ import annotations
@@ -18,9 +19,9 @@ from openpilot.starpilot.system.starport.identity import DATA_DIR
 
 KEY = "starport:drive_view"
 # The device settings: key, saved choice.
-SWITCHES = {KEY: "enabled", KEY + "_cameras": "cameras", KEY + "_map": "map", KEY + "_larger": "larger"}
+SWITCHES = {KEY: "enabled", KEY + "_cameras": "cameras", KEY + "_map": "map", KEY + "_larger": "larger", KEY + "_drives": "drives"}
 PATH = DATA_DIR / "drive_view.json"
-DEFAULT = {"enabled": True, "shown": False, "cameras": True, "larger": True, "map": True}
+DEFAULT = {"enabled": True, "shown": False, "cameras": True, "larger": True, "map": True, "drives": True}
 MAX_BYTES = 1024
 
 

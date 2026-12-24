@@ -5,10 +5,10 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from openpilot.starpilot.system.starport.drive_view.memory import FAR, Memory
-from openpilot.starpilot.system.starport.drive_view.scene import MAPPED, ROW_LANES, ROW_ROAD, SURFACE_ROWS
-from openpilot.starpilot.system.starport.drive_view.world import World
-from openpilot.starpilot.system.starport.tests.test_drive_view import MODEL_X, TIMES, drive, model, named
+from openpilot.starpilot.pine.memory import FAR, Memory
+from openpilot.starpilot.pine.scene import MAPPED, ROW_LANES, ROW_ROAD, SURFACE_ROWS
+from openpilot.starpilot.pine.world import World
+from openpilot.starpilot.pine.tests.test_view import MODEL_X, TIMES, drive, model, named
 
 
 def road(offsets, heading, sure, speed, turn, spread=0.4):

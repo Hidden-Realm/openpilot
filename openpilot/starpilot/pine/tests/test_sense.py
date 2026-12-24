@@ -8,21 +8,21 @@ import sys
 import numpy as np
 import pytest
 
-from openpilot.starpilot.system.starport.drive_view.lines import Markings
-from openpilot.starpilot.system.starport.drive_view.scene import (DASHED, DISTANCE, DOUBLE, LEFT_DASHED, MEDIAN, PAINT, RIGHT_DASHED, ROW_LANES,
+from openpilot.starpilot.pine.lines import Markings
+from openpilot.starpilot.pine.scene import (DASHED, DISTANCE, DOUBLE, LEFT_DASHED, MEDIAN, PAINT, RIGHT_DASHED, ROW_LANES,
                                                                   ROW_LANES_BEHIND, ROW_MEDIAN, ROW_ROAD, TURN, YELLOW)
-from openpilot.starpilot.system.starport.drive_view.sense import client as client_module, paint
-from openpilot.starpilot.system.starport.drive_view.sense.client import CameraReader
-from openpilot.starpilot.system.starport.drive_view.sense.detector import ASSETS, Found, YoloCpu, layout, read_boxes
-from openpilot.starpilot.system.starport.drive_view.sense.paint import AHEAD, PaintReader, Picture
-from openpilot.starpilot.system.starport.drive_view.sense.faces import Faces, cut
-from openpilot.starpilot.system.starport.drive_view.sense.fit import SIZES
-from openpilot.starpilot.system.starport.drive_view.sense.place import Level, _on_road, lit, place
-from openpilot.starpilot.system.starport.drive_view.sense.tracks import Sighting, Tracker, Window
-from openpilot.starpilot.system.starport.drive_view.sense.view_from import Camera
-from openpilot.starpilot.system.starport.drive_view.sense.worker import HOT, REST, RESTS, Throttle
-from openpilot.starpilot.system.starport.drive_view.world import World
-from openpilot.starpilot.system.starport.tests.test_drive_view import Rig, drive, model, named
+from openpilot.starpilot.pine.sense import client as client_module, paint
+from openpilot.starpilot.pine.sense.client import CameraReader
+from openpilot.starpilot.pine.sense.detector import ASSETS, Found, YoloCpu, layout, read_boxes
+from openpilot.starpilot.pine.sense.paint import AHEAD, PaintReader, Picture
+from openpilot.starpilot.pine.sense.faces import Faces, cut
+from openpilot.starpilot.pine.sense.fit import SIZES
+from openpilot.starpilot.pine.sense.place import Level, _on_road, lit, place
+from openpilot.starpilot.pine.sense.tracks import Sighting, Tracker, Window
+from openpilot.starpilot.pine.sense.view_from import Camera
+from openpilot.starpilot.pine.sense.worker import HOT, REST, RESTS, Throttle
+from openpilot.starpilot.pine.world import World
+from openpilot.starpilot.pine.tests.test_view import Rig, drive, model, named
 
 WIDTH, HEIGHT = 1344, 760
 CAMERA = Camera.mounted(WIDTH, HEIGHT, 1141.5, (0.0, 0.02, -0.01), 1.22)
@@ -104,7 +104,7 @@ def test_an_unpainted_road_has_no_line_styles():
 
 def box(kind, x, y, turned=0.0, camera=CAMERA):
   """What a perfect detector returns for something standing at ``x``, ``y``: the outline of its real shape."""
-  from openpilot.starpilot.system.starport.drive_view.sense.fit import BODIES, BRICK, outlines
+  from openpilot.starpilot.pine.sense.fit import BODIES, BRICK, outlines
   one = np.ones(1)
   left, top, right, bottom = outlines(camera, x * one, y * one, one, turned * one, np.array([SIZES[kind]]), BODIES.get(kind, BRICK)[None], 0.0)[0]
   return Found({"pickup": "truck", "van": "bus"}.get(kind, kind), 0.8, max(left, 0.0), max(top, 0.0), min(right, WIDTH), min(bottom, HEIGHT))
@@ -165,7 +165,7 @@ def test_one_picture_tells_where_a_vehicle_stands_what_it_is_and_which_way(kind,
 
 
 def test_a_row_of_parked_cars_never_overlaps_and_hidden_sides_do_not_mislead():
-  from openpilot.starpilot.system.starport.drive_view.boxes import overlap
+  from openpilot.starpilot.pine.boxes import overlap
   row = [("car", 22.0 + 5.4 * number, -5.0, 0.0, 0.0) for number in range(5)]
   tracker, now = follow(row, seconds=2.0, speed=6.0)
   known = tracker.result()
@@ -431,7 +431,7 @@ def test_the_newest_report_is_taken_and_a_reader_that_keeps_dying_is_left_alone(
   os.write(started[0].sock, json.dumps({"note": "resting"}).encode())
   report = reader.read(10.0)
   assert report["at"] == pytest.approx(9.9) and reader.read(10.1) is None
-  assert notes == ["drive view: resting"]
+  assert notes == ["pine: resting"]
   now = 20.0
   for _ in range(40):
     if started[-1].running:
@@ -473,7 +473,7 @@ def test_the_view_starts_the_reader_a_little_later_and_stops_it(tmp_path):
   for _ in range(60):
     assert rig.frame()
   assert made[0].larger and named(rig.view._world.scene, "van")
-  from openpilot.starpilot.system.starport.drive_view import settings
+  from openpilot.starpilot.pine import settings
   settings.write(rig.path, larger=False)
   rig.frame(1.1)
   assert made[0].closed and not made[1].larger
@@ -505,7 +505,7 @@ def test_seen_things_are_drawn_as_what_they_are():
 
 
 def test_nothing_is_drawn_inside_something_else():
-  from openpilot.starpilot.system.starport.drive_view.boxes import overlap
+  from openpilot.starpilot.pine.boxes import overlap
   assert overlap((0, 0, 0, 4, 2), (3.5, 0, 0, 4, 2)) and not overlap((0, 0, 0, 4, 2), (4.5, 0, 0, 4, 2))
   assert not overlap((0, 0, 0, 4, 2), (3.2, 0, math.pi / 2, 4, 2)) and overlap((0, 0, 0, 4, 2), (2.8, 0, math.pi / 2, 4, 2))
   things = [thing(1, "car", 20.0, 3.6), thing(2, "van", 22.0, 4.2), thing(3, "car", 0.0, 0.5), thing(4, "car", 33.0, 0.6)]
@@ -604,7 +604,7 @@ def test_unknown_paint_is_guessed_from_the_lines_beyond_it():
 def test_the_reader_alone_never_loads_the_screen():
   code = """
 import sys
-import openpilot.starpilot.system.starport.drive_view.sense.worker
+import openpilot.starpilot.pine.sense.worker
 assert not any(name.endswith(("pyray", ".renderer", ".world")) or name.startswith("tinygrad") for name in sys.modules)
 """
   subprocess.run([sys.executable, "-c", code], check=True, timeout=60)

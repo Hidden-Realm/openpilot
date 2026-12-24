@@ -86,7 +86,7 @@ class LiveReports:
     return len(seconds) / max((end - begin) / 1e9, 1.0)
 
   def read(self, now: float) -> dict | None:
-    from openpilot.starpilot.system.starport.drive_view.sense.client import keep_roads
+    from openpilot.starpilot.pine.sense.client import keep_roads
     newest = None
     while self._next < len(self._reports) and self._reports[self._next][0] <= now * 1e9:
       following = self._reports[self._next]
@@ -108,9 +108,9 @@ class ReadAgain:
   view = 0
 
   def __init__(self):
-    from openpilot.starpilot.system.starport.drive_view.sense.detector import YoloCpu
-    from openpilot.starpilot.system.starport.drive_view.sense.faces import Faces
-    from openpilot.starpilot.system.starport.drive_view.sense.worker import Eyes, stored_roads
+    from openpilot.starpilot.pine.sense.detector import YoloCpu
+    from openpilot.starpilot.pine.sense.faces import Faces
+    from openpilot.starpilot.pine.sense.worker import Eyes, stored_roads
     self._eyes = Eyes(YoloCpu(), Faces(), stored_roads())
     self._camera = None
     self._frame, self._last, self._model = 0, None, 0
@@ -119,9 +119,9 @@ class ReadAgain:
   def feed(self, sm: Messages, y: np.ndarray, uv: np.ndarray, taken: float) -> None:
     from openpilot.common.transformations.camera import DEVICE_CAMERAS
     from openpilot.starpilot.gps.source import bearing
-    from openpilot.starpilot.system.starport.drive_view.sense.paint import Picture
-    from openpilot.starpilot.system.starport.drive_view.sense.view_from import Camera
-    from openpilot.starpilot.system.starport.drive_view.sense.worker import _mount
+    from openpilot.starpilot.pine.sense.paint import Picture
+    from openpilot.starpilot.pine.sense.view_from import Camera
+    from openpilot.starpilot.pine.sense.worker import _mount
     if not sm.seen["modelV2"] or not sm.seen["carState"]:
       return
     if self._camera is None or self._frame % 40 == 0:
@@ -176,9 +176,9 @@ class Screen:
   """The car screen's own 3D view, without the car screen."""
 
   def __init__(self, reports, scratch: Path):
-    from openpilot.starpilot.system.starport.drive_view import settings
-    from openpilot.starpilot.system.starport.drive_view.nearby import NearbyVehicles
-    from openpilot.starpilot.system.starport.drive_view.view import DriveView
+    from openpilot.starpilot.pine import settings
+    from openpilot.starpilot.pine.nearby import NearbyVehicles
+    from openpilot.starpilot.pine.view import PineView
     from openpilot.starpilot.ui.runtime_snapshot import display_message
     self._context = self._open()
     self.now, self.sm = 0, Messages()
@@ -189,7 +189,7 @@ class Screen:
     self._ui = SimpleNamespace(started=True, started_frame=0, is_metric=False, CP=None, params=None, sm=self.sm)
     from openpilot.starpilot.ui.raylib import rl
     native = SimpleNamespace(rl=rl, ui_state=self._ui, display_message=display_message, clock_pair_ns=lambda: (self.now, self.now))
-    self.view = DriveView(native, (WIDTH, HEIGHT), path=path, clock=lambda: self.now / 1e9, now_ns=lambda: self.now, read_cameras=lambda *wanted: reports,
+    self.view = PineView(native, (WIDTH, HEIGHT), path=path, clock=lambda: self.now / 1e9, now_ns=lambda: self.now, read_cameras=lambda *wanted: reports,
                           record=lambda: SimpleNamespace(keep=lambda *args: None, close=lambda: None))
 
     def drain(_socket):
@@ -220,7 +220,7 @@ class Screen:
 
   def picture(self, now: int) -> np.ndarray | None:
     """The 3D view at that moment as RGBA, or None when it could not be drawn."""
-    from openpilot.starpilot.system.starport.drive_view import gl as api
+    from openpilot.starpilot.pine import gl as api
     self.now = self.sm.now = now
     for _ in range(5):
       if self.view.orbit.view == self.reports.view:

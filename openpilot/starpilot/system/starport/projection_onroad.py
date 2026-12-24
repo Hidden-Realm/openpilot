@@ -92,7 +92,7 @@ def native_dependencies():
   from openpilot.starpilot.system.starport.projection_favorites import ProjectionFavorites
   from openpilot.starpilot.system.starport.projection_now_playing import ProjectionNowPlayingFeed
   from openpilot.starpilot.system.starport.media_audio import music_control
-  from openpilot.starpilot.system.starport.drive_view.view import DriveView
+  from openpilot.starpilot.pine.view import PineView
   from openpilot.starpilot.models.jetlink_status import JetlinkStatusFeed
   from openpilot.starpilot.ui.onroad_jetlink import gpu_inputs
 
@@ -155,7 +155,7 @@ def native_dependencies():
                          alert=OnroadAlert, alert_size=AlertSize, map_overlay=live_overlay, map_feed=MapFeed,
                          favorites=ProjectionFavorites, standby_logo=standby_logo, now_playing_feed=ProjectionNowPlayingFeed,
                          now_playing_control=music_control, jetlink_feed=JetlinkStatusFeed, gpu_inputs=gpu_inputs,
-                         drive_view=DriveView)
+                         pine=PineView)
 
 
 class ProjectionOnroad:
@@ -216,11 +216,11 @@ class ProjectionOnroad:
         self.jetlink_feed = native.jetlink_feed()
         self._resources.callback(self.jetlink_feed.close)
       self.exit = ProjectionExit(native.rl, lambda: self.native_focus())
-      # The optional 3D view (its switch is in the comma's Display settings) shares the exit button's layer.
-      self.drive_view = None
-      if getattr(native, 'drive_view', None) is not None:
-        self.drive_view = native.drive_view(native, viewport, render_size=render_size, fonts=self.fonts)
-        self._resources.callback(self.drive_view.close)
+      # PINE, the optional 3D view (its switch is in the comma's Display settings) shares the exit button's layer.
+      self.pine = None
+      if getattr(native, 'pine', None) is not None:
+        self.pine = native.pine(native, viewport, render_size=render_size, fonts=self.fonts)
+        self._resources.callback(self.pine.close)
       self.onroad.projection_exit_layer = self._corner_buttons
       self.monitor = native.monitor(native.profile.LARGE)
       self._monitor_pair = None
@@ -290,11 +290,11 @@ class ProjectionOnroad:
 
   def _corner_buttons(self, state):
     self.exit.render(state)
-    if self.drive_view is not None:
-      self.drive_view.draw_button(state)
+    if self.pine is not None:
+      self.pine.draw_button(state)
 
   def _camera_layer(self, rect, state):
-    if self.drive_view is not None and self.drive_view.draw():
+    if self.pine is not None and self.pine.draw():
       self.camera_stream = self.camera.stream_type  # still paced by the camera, whose frames the model runs on
       return
     from openpilot.starpilot.ui.path_markers import path_markers
@@ -375,8 +375,8 @@ class ProjectionOnroad:
   def prepare(self):
     """Before the frame's render target is bound: offscreen map work happens here."""
     self._check_layout()
-    if self.drive_view is not None:
-      self.drive_view.prepare(self._state)
+    if self.pine is not None:
+      self.pine.prepare(self._state)
     if self.now_playing_feed is not None:
       placed = (self.customization or {}).get('widgets', {}).get('now_playing', {})
       self.now_playing_feed.set_enabled(bool(placed.get('enabled')))
@@ -508,15 +508,15 @@ class ProjectionOnroad:
     return replace(state, alert=self.native.alert(size=sizes.SMALL, text1='Bookmark Saved',
                                                   alert_type='androidAutoBookmark/saved'))
 
-  def _with_drive_view_notice(self, state, now_ns):
+  def _with_pine_notice(self, state, now_ns):
     """Say why the 3D view switched itself off; a real alert always wins."""
-    notice = self.drive_view.notice if self.drive_view is not None else None
+    notice = self.pine.notice if self.pine is not None else None
     if notice is None or now_ns >= notice[1]:
       return state
     sizes = self.native.alert_size
     if state.alert.size != sizes.NONE:
       return state
-    return replace(state, alert=self.native.alert(size=sizes.MID, text1=notice[0], text2=notice[2], alert_type='androidAutoDriveView/off'))
+    return replace(state, alert=self.native.alert(size=sizes.MID, text1=notice[0], text2=notice[2], alert_type='androidAutoPine/off'))
 
   def _with_mode_notice(self, state, now_ns):
     """Show the new driving mode briefly when it changes during a drive; a real alert always wins."""
@@ -600,7 +600,7 @@ class ProjectionOnroad:
       if state.viewport_width != self.width:
         state = replace(state, viewport_width=self.width)
       state = self._with_certificate_notice(self._with_reconnect_notice(state, now_ns), now_ns)
-      state = self._with_drive_view_notice(self._with_bookmark_notice(state, now_ns), now_ns)
+      state = self._with_pine_notice(self._with_bookmark_notice(state, now_ns), now_ns)
       self._state = self._with_mode_notice(state, now_ns)
       if self._slc_input is not None:
         self._state = self._slc_input.present(self._state)
@@ -608,8 +608,8 @@ class ProjectionOnroad:
       self.fonts.draw('StarPilot', self.native.font_role.BRAND, 30, self.width - 210, self.height - 90)
     else:
       self._state = None
-      if self.drive_view is not None:
-        self.drive_view.hide()
+      if self.pine is not None:
+        self.pine.hide()
       if self.favorites is not None:
         self.favorites.cancel()
       self._certificate_notice_until_ns = None  # the next drive shows the heads-up again
@@ -632,7 +632,7 @@ class ProjectionOnroad:
         if self.favorites is not None:
           self.favorites.cancel()
         continue
-      if self.drive_view is not None and self.drive_view.touch(event.kind, x, y):
+      if self.pine is not None and self.pine.touch(event.kind, x, y):
         if self.favorites is not None:
           self.favorites.cancel()
         continue
@@ -676,12 +676,12 @@ class ProjectionOnroad:
 
   def _orbit_touch(self, kind, x, y) -> bool:
     """Dragging the 3D view turns it around the car; a press on any other control is left alone."""
-    if self.drive_view is None:
+    if self.pine is None:
       return False
     if kind == 'down' and (self._state is None or
                            self.favorites is not None and self.favorites.hit(x, y, self._state) is not None):
       return False
-    return self.drive_view.drag(kind, x, y)
+    return self.pine.drag(kind, x, y)
 
   def _slc_touch(self, kind, x, y) -> bool:
     """Speed-limit confirmation taps; True while one owns the touch."""
@@ -726,8 +726,8 @@ class ProjectionOnroad:
     if getattr(self.onroad, 'uniden', None):
       self.onroad.uniden.touch('cancel', 0, 0, None)
     self.exit.cancel()
-    if self.drive_view is not None:
-      self.drive_view.cancel_touch()
+    if self.pine is not None:
+      self.pine.cancel_touch()
     if self.now_playing_touch is not None:
       self.now_playing_touch.cancel()
     if self._slc_input is not None:

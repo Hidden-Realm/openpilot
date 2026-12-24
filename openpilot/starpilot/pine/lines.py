@@ -6,7 +6,7 @@ import math
 
 import numpy as np
 
-from openpilot.starpilot.system.starport.drive_view.scene import DASHED, DOUBLE, LANES, LEFT_DASHED, MEDIAN, PAINT, RIGHT_DASHED, SOLID, TURN, YELLOW
+from openpilot.starpilot.pine.scene import DASHED, DOUBLE, LANES, LEFT_DASHED, MEDIAN, PAINT, RIGHT_DASHED, SOLID, TURN, YELLOW
 
 PERIOD = 12.0  # m between dashes in the shader's own measure
 DASH_MIDDLE = 2.25  # where in that measure the middle of a dash is

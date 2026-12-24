@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+from openpilot.starpilot.pine import reporting
 from openpilot.starpilot.system.starport.bugsink_transport import Sender, configured_sender
 
 
@@ -51,8 +52,9 @@ def test_server_acknowledgement_and_stable_retry_id(endpoint):
   assert 'never-send' not in json.dumps(received)
 
 
-def test_default_project_unless_disabled_or_overridden(tmp_path):
+def test_default_project_unless_disabled_or_overridden(tmp_path, monkeypatch):
   path = tmp_path / 'bugsink.json'
+  monkeypatch.setattr(reporting, 'allowed', lambda: True)
   sender = configured_sender(path)
   assert sender.endpoint == 'https://bugsink.firestar.link/api/3/store/'
   path.write_text(json.dumps({'dsn': 'https://key@example.com/7'}))

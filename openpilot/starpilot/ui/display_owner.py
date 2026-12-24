@@ -10,7 +10,7 @@ from openpilot.starpilot.ui.display_preferences import (
 )
 from openpilot.starpilot.ui.feature_settings_state import FeatureRow, FeatureSettingsRequest, FeatureSettingsState
 from openpilot.starpilot.ui.presentation import Profile
-from openpilot.starpilot.system.starport.drive_view import settings as drive_view
+from openpilot.starpilot.pine import settings as pine
 
 
 LABELS = {
@@ -23,16 +23,18 @@ LABELS = {
   SCREEN_OFF_MINUTES: "On-Road Screen Off Timer",
   GPU_LOADING: "Keep Screen On While eGPU Loads",
   RETAIN_CAMERA_SATURATION: "Retain color saturation through all engagement levels",
-  drive_view.KEY: "Android Auto 3D View",
-  drive_view.KEY + "_cameras": "3D View: Find Traffic & Lane Markings",
-  drive_view.KEY + "_map": "3D View: Mapped Roads",
-  drive_view.KEY + "_larger": "3D View: Larger Detector With Jetlink",
+  pine.KEY: "PINE 3D Road View",
+  pine.KEY + "_cameras": "PINE: Find Traffic & Lane Markings",
+  pine.KEY + "_map": "PINE: Mapped Roads",
+  pine.KEY + "_larger": "PINE: Larger Detector With Jetlink",
+  pine.KEY + "_drives": "PINE: Drive Downloads On Wi-Fi",
 }
-DRIVE_VIEW_REASONS = {
-  drive_view.KEY: "Adds a button to the car screen that swaps the camera for a 3D driving view. Off removes the button and loads none of it.",
-  drive_view.KEY + "_cameras": "Reads the comma's cameras while the 3D view is open. It rests by itself when driving needs the comma.",
-  drive_view.KEY + "_map": "Adds roads from Mapbox when they agree with the cameras. Needs a Mapbox key in Galaxy's navigation settings.",
-  drive_view.KEY + "_larger": "Sees farther while a Jetlink or Chestnut runs the driving model. Uses the comma's own GPU.",
+PINE_REASONS = {
+  pine.KEY: "Adds a button to the car screen that swaps the camera for PINE's 3D road. Off removes the button and loads none of it.",
+  pine.KEY + "_cameras": "Reads the comma's cameras while PINE is open. It rests by itself when driving needs the comma.",
+  pine.KEY + "_map": "Adds roads from Mapbox when they agree with the cameras. Needs a Mapbox key in Galaxy's navigation settings.",
+  pine.KEY + "_larger": "Sees farther while a Jetlink or Chestnut runs the driving model. Uses the comma's own GPU.",
+  pine.KEY + "_drives": "Anyone on the same Wi-Fi can open galaxy.local:8090 and download drives. Off leaves the comma's hotspot and Jetlink's cable.",
 }
 AUTO_PREFIX = "display:auto:"
 INDEPENDENT = (SCREEN_OFF, SCREEN_OFF_MINUTES, GPU_LOADING, RETAIN_CAMERA_SATURATION)
@@ -53,12 +55,12 @@ def _display(key: str, value: int | None, valid: bool, unsupported: bool) -> str
 
 
 class DisplayOwner:
-  def __init__(self, params, parked: Callable[[], bool], *, gpu_capable=None, drive_view_path=None):
+  def __init__(self, params, parked: Callable[[], bool], *, gpu_capable=None, pine_path=None):
     from openpilot.common.hardware import HARDWARE
     self.gpu_capable = HARDWARE.get_device_type() in ("tici", "mici") if gpu_capable is None else bool(gpu_capable)
     self.params = params
     self.parked = parked
-    self.drive_view_path = drive_view_path
+    self.pine_path = pine_path
 
   def snapshot(self, profile: Profile) -> FeatureSettingsState:
     large = profile == Profile.LARGE
@@ -115,17 +117,17 @@ class DisplayOwner:
     defaults = {key: ('Off' if key in DISPLAY_SWITCHES else 'Auto' if key in BRIGHTNESS else str(default_value(key, large=large)))
                 for key in KEYS}
     rows = tuple(replace(row, default_value=defaults[row.key]) if row.key in defaults else row for row in rows)
-    # Kept in its own small file, beside StarPort's other data: see drive_view/settings.py.
-    choices = drive_view.read(self.drive_view_path)
+    # Kept in its own small file, beside StarPort's other data: see pine/settings.py.
+    choices = pine.read(self.pine_path)
     rows += tuple(FeatureRow(key, LABELS[key], "On" if choices[choice] else "Off", choices=("Off", "On"), available=parked, default_value="On",
-                             reason=DRIVE_VIEW_REASONS[key]) for key, choice in drive_view.SWITCHES.items())
+                             reason=PINE_REASONS[key]) for key, choice in pine.SWITCHES.items())
     return FeatureSettingsState(page="display", title="Display", subtitle="Saved brightness and interaction timing.",
                                 rows=tuple(rows), parked=parked)
 
   def apply(self, request: FeatureSettingsRequest) -> bool:
-    if request.key in drive_view.SWITCHES:
+    if request.key in pine.SWITCHES:
       return (request.value in ("Off", "On") and self.parked() and
-              drive_view.write(self.drive_view_path, **{drive_view.SWITCHES[request.key]: request.value == "On"}))
+              pine.write(self.pine_path, **{pine.SWITCHES[request.key]: request.value == "On"}))
     key = request.key.removeprefix(AUTO_PREFIX)
     if key not in KEYS or not self.parked() or key == GPU_LOADING and not self.gpu_capable:
       return False

@@ -14,10 +14,10 @@ from pathlib import Path
 import time
 
 from openpilot.starpilot.drive_state.forward import FORWARD_GEARS
-from openpilot.starpilot.system.starport.drive_view import settings
-from openpilot.starpilot.system.starport.drive_view.badge import MapBadge
-from openpilot.starpilot.system.starport.drive_view.button import SIZE, ViewButton, position
-from openpilot.starpilot.system.starport.drive_view.orbit import Orbit
+from openpilot.starpilot.pine import settings
+from openpilot.starpilot.pine.badge import MapBadge
+from openpilot.starpilot.pine.button import SIZE, ViewButton, position
+from openpilot.starpilot.pine.orbit import Orbit
 from openpilot.starpilot.system.starport.identity import LOG_DIR
 
 NOTICE_NS = 8_000_000_000
@@ -28,10 +28,10 @@ SLOW_INTERVAL = 0.110  # s between frames; the camera delivers one every 0.050 s
 READER_WAITS = 2.0  # s after the view opens before the camera reader starts loading
 SETTLE_SECONDS = 3.0  # the first seconds include loading
 
-FAILED = "3D View Off: It Could Not Start"
-SLOW = "3D View Off: The comma Is Busy"
+FAILED = "PINE Off: It Could Not Start"
+SLOW = "PINE Off: The comma Is Busy"
 REASON_LENGTH = 60  # shown under the notice, so a photo of the screen is enough to find the cause
-LOG_NAME = "drive_view.txt"
+LOG_NAME = "pine.txt"
 LOG_BYTES = 64 << 10
 
 
@@ -47,7 +47,7 @@ def keep(text: str, path: Path | None = None) -> None:
     pass
 
 
-class DriveView:
+class PineView:
   def __init__(self, native, viewport, *, render_size=None, fonts=None, path=None, report: Callable[[str], None] | None = None,
                load: Callable | None = None, read_cameras: Callable | None = None, record: Callable | None = None, jetlink=None,
                clock: Callable[[], float] = time.monotonic, now_ns: Callable[[], int] = time.monotonic_ns):
@@ -105,7 +105,7 @@ class DriveView:
 
   def give_up(self, notice: str, reason: str) -> None:
     """Back to the camera until the driver presses the button again."""
-    self.report(f"drive view: {reason}")
+    self.report(f"pine: {reason}")
     self._failed, self.shown = True, False
     self.notice = notice, int(self.clock() * 1e9) + NOTICE_NS, reason[:REASON_LENGTH]
     settings.write(self.path, shown=False)
@@ -125,22 +125,22 @@ class DriveView:
         try:
           resource.close()
         except Exception as error:
-          self.report(f"drive view: {type(resource).__name__} did not close: {error}")
+          self.report(f"pine: {type(resource).__name__} did not close: {error}")
 
   close = unload
 
   def _load_renderer(self, width: int, height: int):
-    from openpilot.starpilot.system.starport.drive_view.renderer import Renderer
-    from openpilot.starpilot.system.starport.drive_view.world import World
+    from openpilot.starpilot.pine.renderer import Renderer
+    from openpilot.starpilot.pine.world import World
     return Renderer(width, height, report=self.report), World()
 
   def _start_reader(self, cameras: bool, larger: bool, roads: bool):
-    from openpilot.starpilot.system.starport.drive_view.sense.client import CameraReader
+    from openpilot.starpilot.pine.sense.client import CameraReader
     return CameraReader(cameras=cameras, larger=larger, roads=roads, report=self.report)
 
   @staticmethod
   def _start_recorder():
-    from openpilot.starpilot.system.starport.drive_view.record import Recorder
+    from openpilot.starpilot.pine.record import Recorder
     return Recorder()
 
   def _sense(self, now: float) -> dict | None:
@@ -162,7 +162,7 @@ class DriveView:
 
   @staticmethod
   def _find_nearby(ui):
-    from openpilot.starpilot.system.starport.drive_view.nearby import NearbyVehicles
+    from openpilot.starpilot.pine.nearby import NearbyVehicles
     return NearbyVehicles() if NearbyVehicles.supported(getattr(ui, "CP", None)) else None
 
   # One frame

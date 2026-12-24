@@ -4,7 +4,7 @@
 * the comma's Galaxy hotspot, and its plain tethering;
 * the USB cable to an iPad or iPhone that runs Jetlink, by far the fastest.
 
-Never the car's Android Auto network, mobile data or the internet.
+Never the car's Android Auto network, mobile data or the internet. The driver can also turn off the first (pine/settings.py).
 """
 
 from __future__ import annotations
@@ -13,6 +13,8 @@ import fcntl
 from ipaddress import IPv4Address, ip_network
 import socket
 import struct
+
+from openpilot.starpilot.pine import settings
 
 PRIVATE = tuple(ip_network(value) for value in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 WIFI = ("wlan0", "eth0")
@@ -55,4 +57,4 @@ def allowed(here: str, host: str, port: int) -> bool:
     name, asked = host, "80"
   if asked != str(port) or name.lower().rstrip(".") not in (here, *NAMES):
     return False
-  return here in HOTSPOTS or here in on_wifi()
+  return here in HOTSPOTS or here in on_wifi() and settings.read()["drives"]

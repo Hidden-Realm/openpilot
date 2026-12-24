@@ -1,0 +1,23 @@
+name: privacy
+
+# No recording, log, place, name, address or key of anybody gets into PINE. See tools/pine/privacy_check.py.
+
+on:
+  push:
+    branches: ['pine*', 'integra*']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  privacy:
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+        filter: blob:none
+    - run: |
+        base=$(sed -n 's/^BASE = "\([0-9a-f]*\)".*/\1/p' tools/pine/privacy_check.py)
+        python3 tools/pine/privacy_check.py --range "$base..HEAD"

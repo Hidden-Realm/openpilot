@@ -1,4 +1,4 @@
-# Drive server
+# PINE Drives
 
 A page with every recorded drive: watch it with the 3D view next to the real road, or download the full video and every log.
 
@@ -6,7 +6,7 @@ A page with every recorded drive: watch it with the 3D view next to the real roa
 
 1. **Drive.** Everything is recorded by itself. For a comparison of the 3D view as it ran, have it open on the car screen.
 2. **Park.** Parked means any of: the car is off, it stands still with the parking brake on, or it stands still and the comma is
-   on the home Wi-Fi network (`HOME_WIFI` in `parked.py`). The gear is never asked.
+   on your home Wi-Fi. The comma learns which network that is after an hour parked on it (`home_wifi.py`). The gear is never asked.
 3. **Put the phone and the comma on the same network** and open `http://galaxy.local:8090`. Type the `http://`.
 
 | Network | Address | |
@@ -17,18 +17,22 @@ A page with every recorded drive: watch it with the 3D view next to the real roa
 | The comma's hotspot | `http://172.31.254.1:8090` | Slow: the comma's radio also serves the car screen and its own Wi-Fi |
 
 Galaxy's **Routes** page has a button to it, and the page names the comma's addresses on the network it was opened on.
-Anybody on the same network can open it. It never answers on mobile data, the internet or the car's own network.
+**Anybody on the same network can open it**, as with Galaxy's own recordings. On a network you share with strangers, turn off
+"PINE: Drive Downloads On Wi-Fi" in the comma's display settings: the comma's hotspot and Jetlink's cable go on working. The
+page never answers on mobile data, the internet or the car's own network.
 
 | Button | What it is |
 | --- | --- |
-| Small log | The most telling logs squeezed into at most 24 MB, to attach to a message. Works while driving too |
+| Small log | The most telling logs in at most 24 MB, cleaned so that they can be posted in public. Works while driving too |
 | Side by side | Road camera on the left, 3D view on the right, one video |
 | Road, Wide, Cabin video | The full recording in original quality, all minutes joined |
 | All logs | Every rlog and qlog of the drive, the comma's system, Jetlink and Android Auto logs, and what the 3D view saw |
 | Everything | All of the above in one zip. An hour can be many gigabytes |
 | Single files | Each minute's files, for sending just one |
 
-Logs and videos show where you drove and who was in the car. Share them only with people who may know that.
+Only the small log is cleaned (`cleaned.py`): location, street names, the comma's and the car's serial numbers, network names,
+e-mail addresses, keys and most settings are taken out, and kinds of messages nobody has checked are left out. Still look at a log
+before posting it. Every other download shows where you drove and who was in the car.
 
 ## How it works
 

@@ -11,6 +11,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from openpilot.starpilot.pine import reporting
 from openpilot.starpilot.system.starport import identity
 from openpilot.starpilot.system.starport.bugsink_diagnosis import sanitize
 
@@ -108,5 +109,7 @@ def configured_sender(path: Path = CONFIG_PATH, *, active=lambda: True, **sender
   except FileNotFoundError:
     config = {}
   if not isinstance(config, dict) or config.get("enabled") is False:
+    return None
+  if not config.get("dsn") and not reporting.allowed():  # StarPilot's own server is for StarPilot
     return None
   return Sender(config.get("dsn") or DEFAULT_DSN, metadata=device_metadata(), allow_http=config.get("allow_http") is True, active=active, **sender_options)

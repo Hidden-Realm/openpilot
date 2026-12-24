@@ -1,14 +1,110 @@
-# StarPilot
+<h1 align="center">🌲 PINE</h1>
+<p align="center"><b>Perception-Integrated Navigation Environment</b><br>
+What your comma's cameras see and what the map knows, merged into one live 3D picture of the road.</p>
+<p align="center"><b>Public Alpha 1</b> · built on <a href="https://github.com/StarPilotHQ/StarPilot">StarPilot</a> and <a href="https://github.com/commaai/openpilot">openpilot</a></p>
 
+![PINE on a three-lane road: cars in the next lanes, oncoming trucks across the median, green lights over the junction ahead](docs/pine/road.png)
 
-[![Ask DeepWiki](https://img.shields.io/badge/Ask-DeepWiki-blue?logo=readthedocs&logoColor=white)](https://deepwiki.com/StarPilotHQ/StarPilot)
-[![Discord](https://img.shields.io/discord/1387432184121393333?label=Discord)](https://firestar.link/discord)
-[![Last Updated](https://img.shields.io/github/last-commit/StarPilotHQ/StarPilot)](https://github.com/StarPilotHQ/StarPilot)
-[![Wiki](https://img.shields.io/badge/Wiki-StarPilot-blue?logo=wiki)](https://wiki.firestar.link)
-[![App Store](https://img.shields.io/badge/App_Store-black?logo=apple&logoColor=white)](https://firestar.link/ios)
-[![Google Play](https://img.shields.io/badge/Google_Play-green?logo=googleplay&logoColor=white)](https://firestar.link/android)
+> [!WARNING]
+> PINE is an alpha for people who like to test. It draws a picture; **it never steers or brakes**, and the picture can be wrong or late. The driving underneath
+> is StarPilot's, a driver assistance system: watch the road and be ready to take over at any time. Driver monitoring stays on.
 
-StarPilot is an open source driver assistance system for comma 3, 3X, and 4. This branch is where you can try StarPilot 7.0.
+## Install
+
+On the comma's setup screen choose **Custom Software** and enter:
+
+```
+installer.comma.ai/Hidden-Realm/pine
+```
+
+Already running another fork? Uninstall it first (**Settings → Software → Uninstall**), then enter the address above. Updates arrive by themselves on Wi-Fi. No account,
+no GitHub and no computer needed.
+
+| You need | |
+| --- | --- |
+| A comma 3, 3X or four | as for StarPilot |
+| A [car StarPilot supports](docs/VEHICLE_COMPATIBILITY.md) | PINE adds one: the 6-speed manual 2023-26 Acura Integra. Everything else drives exactly as in StarPilot's testing branch |
+| An Android Auto car screen | that is where PINE is drawn, through StarPilot's [StarPort](https://wiki.firestar.link) |
+| A free [Mapbox](https://account.mapbox.com) key | only for mapped roads. Enter it in Galaxy's navigation settings. It stays on your comma |
+
+Then open the road view on the car screen and press the **road button** beside the exit button. The second button and your finger turn the view.
+
+## See it
+
+| | |
+| --- | --- |
+| ![Waiting at a junction, seen from above and behind](docs/pine/junction.png) **Junctions.** Cross streets, turn lanes, medians and lights come from the map; cars, buses and people from the cameras. | ![Seen from high above](docs/pine/above.png) **Any angle.** Drag to look from above, the side or the front. |
+| ![The same road without map data](docs/pine/cameras_only.png) **Cameras alone.** No map, no key, no internet: your own road, its lane paint and the traffic around you. | ![The same road with map data](docs/pine/road.png) **With the map.** The other side of the road, the cross street ahead and real lane counts join in. |
+
+<sub>These pictures are drawn by PINE's own renderer from a made-up town (<a href="tools/pine/pictures.py">tools/pine/pictures.py</a>). No recorded drive is in this repository.</sub>
+
+## What it does
+
+- **Sees traffic.** Cars, pickups, vans, trucks, buses, motorcycles, bicycles and people, with the direction they face, in every lane, oncoming too. Drawn vehicles
+  never overlap, slide sideways or spin on the spot.
+- **Reads paint.** Dashed, solid, double and yellow lines, turn lanes and medians, as they are on the road.
+- **Knows the road.** Matches GPS, cameras and map, and shows mapped roads only while they agree. A small sign says which: 🟢 both agree, 🟡 the map does not fit,
+  🔴 no map here.
+- **Counts lanes.** Mapbox does not, OpenStreetMap does. PINE matches the two and draws each road as wide as it is.
+- **Works offline.** Pick a state under *Speed Limit & Lane Maps* in Galaxy and its roads are kept on the comma. In a new area it fetches what is around you, over
+  LTE too, and remembers roads you drive often.
+- **Runs on the comma alone.** One spare processor core. It slows down, then rests, whenever driving needs the comma. With a [Jetlink](openpilot/starpilot/models/JETLINK.md) or Chestnut
+  running the driving model, PINE uses the freed graphics chip for a detector that sees farther.
+- **Keeps your drives.** `http://galaxy.local:8090` on your own Wi-Fi: every drive as video, all logs, and the 3D view side by side with the real road.
+  [More](openpilot/starpilot/drive_server/README.md)
+
+## How it works
+
+```mermaid
+flowchart LR
+  C[Road cameras] --> D[Vehicle detector] --> T[Tracker]
+  C --> P[Paint reader]
+  M[Mapbox roads] --> R[Map matcher]
+  O[OpenStreetMap lane counts] --> R
+  G[GPS] --> R
+  P --> R
+  T --> W[One steady road]
+  P --> W
+  R --> W
+  L[Driving model: lanes and path] --> W
+  W --> S[3D view on the car screen]
+```
+
+Everything runs in its own low-priority process and only ever reads what driving publishes. If PINE is slow or fails, the screen returns to the camera and says why.
+The code lives in [`openpilot/starpilot/pine`](openpilot/starpilot/pine/__init__.py); the maps in [`openpilot/starpilot/navigation`](openpilot/starpilot/navigation).
+
+All switches are on the comma under **Settings → Device → System → Display**: *PINE 3D Road View*, *Find Traffic & Lane Markings*, *Mapped Roads*, *Larger Detector With Jetlink* and
+*Drive Downloads On Wi-Fi*.
+
+## Your privacy
+
+- **PINE sends nothing about you to its makers.** There is no PINE server. StarPilot's crash reports and usage statistics are switched off in this fork.
+- Map requests go to Mapbox under your own key, and to the lane map archive; both can tell roughly where you are. Turn off *Mapped Roads* and downloads to stop them.
+- Uploads to comma connect or another service you pair work as in StarPilot and are up to you.
+- Drives stay on the comma. Anyone **on the same Wi-Fi** can open the drive page, as with Galaxy's own recordings: turn off *Drive Downloads On Wi-Fi* on networks you
+  share with strangers.
+- Need help? The drive page's **Small log** has location, names, serial numbers and keys taken out. Look through it before you post it, and never post the other files.
+
+**Contributors:** no recordings, logs, coordinates, names, keys or addresses of anybody may enter this repository, also not in tests. Run
+`python3 tools/pine/privacy_check.py --install` once in your clone; it stops such commits and pushes, and GitHub checks again.
+
+## Known limits of this alpha
+
+- Lights, signs and vehicles far away, in rain or against low sun are often missed. Do not rely on the picture for anything.
+- Lane counts are as good as OpenStreetMap's. Many small streets have none.
+- Whole states take hours of parked Wi-Fi and a good part of Mapbox's monthly free tiles. PINE stops at 80 % of them.
+- The manual Integra support, its higher steering limit and its dash drawing come from a single car. Treat them as experimental.
+
+Found something? [Open an issue](../../issues) with what you saw, your comma, your car and the small log.
+
+---
+
+# Built on StarPilot
+
+Everything below is StarPilot's. For its features, setup and help see the [StarPilot wiki](https://wiki.firestar.link) and [Discord](https://firestar.link/discord); please
+report PINE's problems here and not there.
+
+StarPilot is an open source driver assistance system for comma 3, 3X, and 4. PINE follows its testing branch.
 
 ## What's on testing
 
@@ -24,7 +120,7 @@ StarPilot is an open source driver assistance system for comma 3, 3X, and 4. Thi
 
 **Galaxy** lets you change settings, download models, update StarPilot, run diagnostics, and manage dashcam footage from your phone. The native apps connect over Wi-Fi, Firestar Link (HTTPS), or Bluetooth. [Download for iOS](https://firestar.link/ios) · [Download for Android](https://firestar.link/android)
 
-## Getting started
+## StarPilot's own guides
 
 Find supported hardware, installation steps, and settings in the [StarPilot wiki](https://wiki.firestar.link). Ask questions in the [community Discord](https://firestar.link/discord) or [open a driving support ticket](https://firestar.link/logs).
 

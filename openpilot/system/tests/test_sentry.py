@@ -25,6 +25,7 @@ def reporting(monkeypatch, tmp_path):
   monkeypatch.setattr(socket.socket, 'connect', deny_network)
   monkeypatch.setattr(socket.socket, 'connect_ex', deny_network)
   monkeypatch.setattr(sentry, 'PC', False)
+  monkeypatch.setattr(sentry.reporting, 'allowed', lambda: True)
   monkeypatch.setattr(sentry.Paths, 'log_root', lambda: str(tmp_path))
   metadata = SimpleNamespace(canonical='0.0-test-' + 'a' * 40 + '-test', channel='testing', openpilot=SimpleNamespace(version='0.0-test',
                              git_origin='github.com/test/project', git_commit='a' * 40, is_dirty=False))

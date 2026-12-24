@@ -7,8 +7,8 @@ from pathlib import Path
 
 import numpy as np
 
-from openpilot.starpilot.system.starport.drive_view import gl as api
-from openpilot.starpilot.system.starport.drive_view.scene import (ACTIVE, COLUMNS, DASHED, EDGE, IDLE, MAX_QUADS, MEDIAN, ROAD, ROWS, SHADOW, SOLID,
+from openpilot.starpilot.pine import gl as api
+from openpilot.starpilot.pine.scene import (ACTIVE, COLUMNS, DASHED, EDGE, IDLE, MAX_QUADS, MEDIAN, ROAD, ROWS, SHADOW, SOLID,
                                                                   STOP, STRIP_VALUES, SURFACE_ROWS, TINT_COUNT, TURN, WALK, YELLOW_PAINT, Scene)
 
 MODELS = Path(__file__).with_name("assets") / "models.npz"
@@ -238,7 +238,7 @@ class Renderer:
     self._checked = False
     # Errors the rest of the screen left behind are not ours and must not stop the view.
     if errors := api.take_errors(gl):
-      report(f"drive view: earlier graphics errors ignored: {self._codes(errors)}")
+      report(f"pine: earlier graphics errors ignored: {self._codes(errors)}")
     try:
       self.target = self._own(self._make_target(samples))
       self.sky = self._own(api.Program(gl, SKY_VERTEX, SKY_FRAGMENT))
@@ -266,7 +266,7 @@ class Renderer:
       gl.Uniform3f(self.sky["back"], *BACKGROUND)
       if errors := api.take_errors(gl):
         # The first picture decides whether this matters.
-        report(f"drive view: graphics errors during setup: {self._codes(errors)}")
+        report(f"pine: graphics errors during setup: {self._codes(errors)}")
     except BaseException:
       self.close()
       raise
@@ -290,7 +290,7 @@ class Renderer:
       target.close()
     if not samples:
       raise RuntimeError(f"No render target: {reason} {self._codes(errors)}".strip())
-    self._report(f"drive view: no smooth edges: {reason} {self._codes(errors)}".strip())
+    self._report(f"pine: no smooth edges: {reason} {self._codes(errors)}".strip())
     return self._make_target(0)
 
   def _own(self, resource):
@@ -376,7 +376,7 @@ class Renderer:
         if self.target.blank():
           raise RuntimeError(f"Nothing was drawn {self._codes(errors)}".strip())
         if errors:
-          self._report(f"drive view: graphics errors in the first picture: {self._codes(errors)}")
+          self._report(f"pine: graphics errors in the first picture: {self._codes(errors)}")
       return self.target.texture
     finally:
       api.restore(gl)

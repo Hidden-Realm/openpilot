@@ -1,5 +1,5 @@
 """The logs that belong to a drive but are not in its folders, held still while they are downloaded, and a small
-file with the most telling of all logs, for asking somebody for help.
+file with the most telling of all logs, for asking somebody for help. That one is cleaned (cleaned.py): it may be posted in public.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ import threading
 import time
 import zipfile
 
-from openpilot.starpilot.drive_server import drives, places
+from openpilot.starpilot.drive_server import cleaned, drives, places
 from openpilot.starpilot.drive_server.packed import Item
 
 HELD = 1800.0  # s the copies stay the same, so that a download can be continued
@@ -101,7 +101,7 @@ def about(drive: drives.Drive) -> dict:
     told["jetlink"]["says"] = str(error)
   try:
     from openpilot.starpilot.navigation.offline_roads import OfflineState, TileStore
-    told["map"] = OfflineState(TileStore().root).status()
+    told["map"] = {key: value for key, value in (OfflineState(TileStore().root).status() or {}).items() if key not in ("areas", "states", "position")}
   except Exception as error:
     told["map"] = str(error)
   return told
@@ -134,9 +134,9 @@ def quick(drive: drives.Drive) -> Path:
           if archive.fp.tell() + (size if packed else size // 6) > QUICK_MOST or size > MOST_OF_ONE:
             left_out.append(name)
             continue
-          archive.write(path, f"{drive.route}/{name}", zipfile.ZIP_STORED if packed else None)
-        except (OSError, ValueError):
+          archive.writestr(f"{drive.route}/{name}", cleaned.file(path), zipfile.ZIP_STORED if packed else None)
+        except (OSError, ValueError, MemoryError):
           left_out.append(name)
-      archive.writestr(f"{drive.route}/about.json", json.dumps({**about(drive), "left_out": left_out}, indent=1, default=str))
+      archive.writestr(f"{drive.route}/about.json", cleaned.text(json.dumps({**about(drive), "left_out": left_out}, indent=1, default=str)))
     os.replace(part, result)
   return result

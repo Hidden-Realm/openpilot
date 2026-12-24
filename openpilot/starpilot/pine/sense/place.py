@@ -6,9 +6,9 @@ import math
 
 import numpy as np
 
-from openpilot.starpilot.system.starport.drive_view.sense.detector import Found
-from openpilot.starpilot.system.starport.drive_view.sense.fit import EIGHTH, SIZES, STRAIGHT, Fit, fit
-from openpilot.starpilot.system.starport.drive_view.sense.tracks import FAR, LIGHT_HOUSING, NEAR, VEHICLES, WOBBLE, Sighting
+from openpilot.starpilot.pine.sense.detector import Found
+from openpilot.starpilot.pine.sense.fit import EIGHTH, SIZES, STRAIGHT, Fit, fit
+from openpilot.starpilot.pine.sense.tracks import FAR, LIGHT_HOUSING, NEAR, VEHICLES, WOBBLE, Sighting
 
 LEVEL_LIMIT = 0.02  # 1 / m
 WORST = 40.0  # a box that no vehicle fits is something else
