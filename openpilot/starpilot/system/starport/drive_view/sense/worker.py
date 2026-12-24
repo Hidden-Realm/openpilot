@@ -270,10 +270,15 @@ def run(sock: socket.socket, *, cameras_on: bool = True, boost: bool = False, ro
 
   sock.setblocking(False)
   parent = os.getppid()
-  small, faces, gps = None, None, ()
+  small, faces, gps, trouble = None, None, (), ""
   if cameras_on:
-    from openpilot.starpilot.system.starport.drive_view.sense.faces import Faces
-    small, faces = YoloCpu(), Faces()
+    try:
+      from openpilot.starpilot.system.starport.drive_view.sense.faces import Faces
+      small, faces = YoloCpu(), Faces()
+    except Exception as error:  # the map does not need it
+      if not roads_on:
+        raise
+      small, cameras_on, trouble = None, False, f"detector off, map only: {type(error).__name__}: {error}"
   if roads_on:
     from openpilot.starpilot.gps.source import GPS_SERVICES, bearing, select_location
     gps = GPS_SERVICES
@@ -297,6 +302,8 @@ def run(sock: socket.socket, *, cameras_on: bool = True, boost: bool = False, ro
     except BlockingIOError:
       pass  # the view is busy; the next message says the same, but newer
 
+  if trouble:
+    say(note=trouble)
   while os.getppid() == parent:
     if not narrow.is_connected() and not narrow.connect(False):
       time.sleep(0.2)
@@ -371,9 +378,13 @@ def run(sock: socket.socket, *, cameras_on: bool = True, boost: bool = False, ro
       began = time.monotonic()
       try:
         eyes.look(view, lead, min(now - last_look, 1.0))
-      except (OSError, RuntimeError, TimeoutError, EOFError) as error:
+      except Exception as error:
         if eyes.detector is small:
-          raise
+          if not roads_on:
+            raise
+          cameras_on, boost_failed = False, True  # the map goes on without it
+          say(note=f"detector off, map only: {type(error).__name__}: {error}")
+          continue
         boost_failed = True
         large.close()
         large, eyes.detector = None, small

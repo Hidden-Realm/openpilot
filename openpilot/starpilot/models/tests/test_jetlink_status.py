@@ -102,3 +102,36 @@ def test_feed_stale_and_failed_reads_drop_latency_and_port():
   feed.read = lambda: 1 / 0
   feed.poll()
   assert feed.snapshot() == JetlinkStatus(state='unavailable')
+
+
+@pytest.mark.parametrize('kw,extra,words,problem', [
+  ({'active': True, 'active_model': 'Fairy Tale'}, {}, 'Fairy Tale is driving', False),
+  ({'present': False, 'port_state': 'empty', 'mode': 'ios'}, {}, 'No iPad/iPhone plugged in', True),
+  ({'present': False, 'port_state': 'device', 'mode': 'ios'}, {}, 'does not answer', True),
+  ({'mode': 'ios', 'running': 'joining'}, {}, 'Open Jetlink on the iPad', True),
+  ({'mode': 'ios', 'running': 'joining'}, {'net': "error: dnsmasq would not start on usb0"}, 'network did not start', True),
+  ({'mode': 'ios', 'running': 'joining'}, {'peer': '192.168.60.23'}, 'Connecting', False),
+  ({'mode': 'ios', 'running': 'joining'}, {'peer': '192.168.60.23', 'speed': 'high-speed'}, 'USB 3 cable', True),
+  ({'mode': 'ios', 'running': 'ready'}, {'peer': 'x', 'note': 'The two models disagree'}, 'The two models disagree', False),
+  ({'mode': 'ios', 'running': 'ready'}, {'peer': 'x'}, 'Taking over', False),
+  ({'mode': 'ios', 'running': 'retrying'}, {'peer': 'x', 'note': 'Big model too slow'}, 'Big model too slow. Trying again', False),
+  ({'progress': {'code': 'build', 'msg': 'about 2 min left'}}, {}, 'Preparing the big model: about 2 min left', False),
+  ({'running': 'joining', 'progress': {'code': 'model_unsupported', 'msg': 'update jetlink on the device'}}, {}, 'update jetlink', True),
+  ({'ready': True}, {}, 'Big model ready', False),
+  ({'reason': "USB gadget 'g1' already holds the device controller (a600000.dwc3); tear it down first"}, {}, 'Turn ADB off', True),
+  ({'reason': 'service stopped'}, {}, 'starts again by itself', False),
+  ({'reason': 'no warp built for this camera'}, {}, 'No warp built', True),
+])
+def test_the_driver_is_told_what_stands_in_the_way(kw, extra, words, problem):
+  text, asks = jetlink_status.in_words(status(**{'active_model': None, **kw}), **extra)
+  assert words in text and asks is problem
+
+
+def test_a_late_status_keeps_what_it_said_for_a_while():
+  feed = JetlinkStatusFeed(read=lambda: JetlinkStatus('iPhone', 'ready', text='Big model ready'))
+  feed._enabled = True
+  feed.poll()
+  feed._read_at = time.monotonic_ns() - 5_000_000_000
+  assert feed.snapshot().state == 'ready'
+  feed._read_at = time.monotonic_ns() - 11_000_000_000
+  assert feed.snapshot().state == 'unavailable' and feed.snapshot().text

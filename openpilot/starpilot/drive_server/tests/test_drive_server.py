@@ -9,7 +9,8 @@ import zipfile
 
 import pytest
 
-from openpilot.starpilot.drive_server import compare, places, server
+from openpilot.starpilot.drive_server import bundle, compare, places, reach, server
+from openpilot.starpilot.drive_server.packed import Archive, Item, Same
 from openpilot.starpilot.drive_server.parked import HOME_WIFI, STILL_SECONDS, Parked
 
 NEW, OLD = "0000000d--ab12cd34ef", "0000000c--ab12cd34ef"
@@ -83,7 +84,7 @@ class FakeMaker:
 
 @pytest.fixture
 def ask(disk):
-  running = server.Server(FakeMaker(), port=0, addresses=("127.0.0.1",), bind="127.0.0.1")
+  running = server.Server(FakeMaker(), port=0, allowed=lambda here, host, port: host == f"127.0.0.1:{port}", bind="127.0.0.1")
   threading.Thread(target=running.serve_forever, daemon=True).start()
 
   def request(path, method="GET", **headers):
@@ -136,20 +137,155 @@ def test_nothing_else_can_be_read(ask, disk, path):
   assert ask(path)[0].status == 404
 
 
-def test_only_a_page_opened_on_the_hotspot_may_ask(ask):
+def test_only_a_page_opened_from_the_comma_may_ask(ask):
   assert ask("/drives", Host="evil.example:80")[0].status == 403
   assert ask(f"/make/{NEW}", "POST")[0].status == 403 and not ask.server.maker.asked  # another site cannot send this header
   assert ask(f"/make/{NEW}", "POST", **{"X-Drive-Server": "1"})[0].status == 202 and ask.server.maker.asked == [NEW]
-  ask.server.addresses = server.ADDRESSES
-  assert ask("/drives")[0].status == 403  # the home network
+
+
+def test_it_is_open_on_networks_shared_with_the_phone_and_no_others(monkeypatch):
+  from openpilot.starpilot.galaxy import mdns
   from openpilot.starpilot.galaxy.hotspot import ADDRESS
   from openpilot.system.ui.lib.wifi_manager import TETHERING_IP_ADDRESS
-  assert set(server.ADDRESSES) == {ADDRESS, TETHERING_IP_ADDRESS}
+  from jetlink.transport.tcp import CABLE_ADDRESS
+  assert set(reach.HOTSPOTS) == {ADDRESS, TETHERING_IP_ADDRESS, CABLE_ADDRESS} and reach.NAMES == mdns.NAMES
+  monkeypatch.setattr(reach, "on_wifi", lambda: ("192.168.1.23",))
+  assert reach.allowed("192.168.1.23", "192.168.1.23:8090", 8090) and reach.allowed("192.168.1.23", "galaxy.local:8090", 8090)
+  assert reach.allowed(ADDRESS, f"{ADDRESS}:8090", 8090) and reach.allowed(CABLE_ADDRESS, "galaxy-2.local:8090", 8090)
+  assert not reach.allowed("192.168.1.23", "drives.evil.example:8090", 8090)  # a website that points at the comma
+  assert not reach.allowed("192.168.1.23", "192.168.1.23:80", 8090) and not reach.allowed("192.168.1.23", "", 8090)
+  assert not reach.allowed("10.0.0.7", "10.0.0.7:8090", 8090)  # the car's Android Auto network
+  assert not reach.allowed("100.71.2.3", "100.71.2.3:8090", 8090)  # mobile data
+
+
+def test_only_private_addresses_of_wifi_count(monkeypatch):
+  addresses = {"wlan0": "172.20.10.4", "eth0": "8.8.8.8"}
+  monkeypatch.setattr(reach, "_address", lambda name: addresses[name])
+  assert reach.on_wifi() == ("172.20.10.4",)  # an iPhone's hotspot
+  addresses.pop("wlan0")
+  monkeypatch.setattr(reach, "_address", lambda name: addresses[name] if name in addresses else (_ for _ in ()).throw(OSError()))
+  assert reach.on_wifi() == ()
 
 
 def test_large_downloads_wait_until_parked(ask):
   ask.server.maker.is_parked = False
   assert ask(f"/all/{NEW}")[0].status == 409 and ask("/drives")[0].status == 200
+  assert ask(f"/small/{NEW}")[0].status == 200
+
+
+# Downloads that break off
+
+@pytest.mark.parametrize("path", (f"/logs/{NEW}", f"/all/{NEW}", f"/small/{NEW}"))
+def test_a_download_says_its_size_and_continues_where_it_broke_off(ask, path):
+  answer, whole = ask(path)
+  tag = answer.headers["ETag"]
+  assert answer.status == 200 and int(answer.headers["Content-Length"]) == len(whole) and answer.headers["Accept-Ranges"] == "bytes" and tag
+  assert "no-store" not in answer.headers["Cache-Control"]
+  for begin in (0, 1, 29, 31, 700, len(whole) // 2, len(whole) - 30, len(whole) - 1):
+    part, rest = ask(path, Range=f"bytes={begin}-", **{"If-Range": tag})
+    assert part.status == 206 and rest == whole[begin:] and part.headers["ETag"] == tag, begin
+  assert ask(path, Range="bytes=100-199")[1] == whole[100:200]
+  again, body = ask(path, Range="bytes=100-", **{"If-Range": '"something else"'})
+  assert again.status == 200 and len(body) == len(whole)  # it changed meanwhile: all of it, from the start
+  size, nothing = ask(path, "HEAD")
+  assert size.headers["Content-Length"] == str(len(whole)) and nothing == b""
+
+
+def test_logs_that_go_on_growing_do_not_change_a_download(ask, disk, monkeypatch):
+  log = disk / "comma.log"
+  log.write_text("one\n")
+  monkeypatch.setattr(bundle.drives, "system_logs", lambda _drive: [("system/comma.log", log)])
+  first = ask(f"/logs/{NEW}")
+  with open(log, "a") as handle:
+    handle.write("two\n")
+  second = ask(f"/logs/{NEW}")
+  assert first[1] == second[1] and first[0].headers["ETag"] == second[0].headers["ETag"]
+  assert zipfile.ZipFile(io.BytesIO(first[1])).read(f"{NEW}/system/comma.log") == b"one\n"
+
+
+def test_the_small_log_fits_a_message_and_says_what_is_missing(ask, disk, monkeypatch):
+  folder = disk / "realdata" / f"{NEW}--1"
+  (folder / "qlog.zst").write_bytes(b"x" * 3000)
+  monkeypatch.setattr(bundle, "QUICK_MOST", 2500)
+  small = zipfile.ZipFile(io.BytesIO(ask(f"/small/{NEW}")[1]))
+  names = small.namelist()
+  assert f"{NEW}/{NEW}--2/qlog.zst" in names and f"{NEW}/3d_view/camera_reports.jsonl" in names
+  assert not any("camera.hevc" in name or "rlog" in name for name in names)
+  about = json.loads(small.read(f"{NEW}/about.json"))
+  assert f"{NEW}--1/qlog.zst" in about["left_out"] and about["minutes"] == 3 and "jetlink" in about
+  text = json.dumps(about).lower()
+  assert "mapbox" not in text and "token" not in text and "password" not in text
+
+
+def test_an_archive_is_a_plain_zip_whatever_its_size(tmp_path):
+  items = []
+  for number in range(5):
+    path = tmp_path / f"{number}.bin"
+    path.write_bytes(bytes([number]) * (number * 1000))
+    items.append(Item.of(f"folder/caf\u00e9 {number}.bin", path))
+  archive = Archive(items)
+  whole = b"".join(archive.read())
+  assert len(whole) == archive.size
+  opened = zipfile.ZipFile(io.BytesIO(whole))
+  assert opened.testzip() is None and opened.read("folder/caf\u00e9 4.bin") == b"\4" * 4000
+  items[3].path.unlink()  # deleted to make room while it is sent: the rest stays right
+  assert len(b"".join(Archive(items).read())) == archive.size
+
+
+def test_an_archive_beyond_four_gigabytes(tmp_path, monkeypatch):
+  """Its files are holes: nothing that large is written."""
+  from openpilot.starpilot.drive_server import packed
+  items = []
+  for number in range(3):
+    path = tmp_path / f"{number}.hevc"
+    with open(path, "wb") as handle:
+      handle.truncate(2_000_000_000)
+    items.append(Item.of(path.name, path))
+  (tmp_path / "last").write_bytes(b"here")
+  items.append(Item.of("last", tmp_path / "last"))
+  monkeypatch.setattr(packed, "checksum", lambda item: packed.zlib.crc32(b"here") if item.name == "last" else 0)
+  archive = Archive(items)
+  assert archive.size > 6_000_000_000
+
+  class Sent(io.RawIOBase):
+    """The archive as a file, read through the same door as a phone continuing a download."""
+    at = 0
+
+    def seekable(self):
+      return True
+
+    def readable(self):
+      return True
+
+    def tell(self):
+      return self.at
+
+    def seek(self, offset, whence=0):
+      self.at = {0: 0, 1: self.at, 2: archive.size}[whence] + offset
+      return self.at
+
+    def readinto(self, buffer):
+      data = next((piece for piece in archive.read(self.at) if piece), b"")[:len(buffer)] if self.at < archive.size else b""
+      buffer[:len(data)] = data
+      self.at += len(data)
+      return len(data)
+  opened = zipfile.ZipFile(Sent())
+  assert opened.namelist() == ["0.hevc", "1.hevc", "2.hevc", "last"] and opened.read("last") == b"here"
+
+
+def test_what_a_program_writes_can_be_continued():
+  same = Same("tag", lambda: iter((b"abc", b"defg", b"h")))
+  assert same.measure() == 8
+  assert [b"".join(same.read(begin)) for begin in (0, 2, 3, 5, 7)] == [b"abcdefgh", b"cdefgh", b"defgh", b"fgh", b"h"]
+  assert not list(same.read(8))
+
+
+def test_the_video_waits_while_something_is_downloaded(disk):
+  process = Process(20)
+  made, started, clock = maker(process, lambda now: True)
+  made.busy = lambda: 5 <= clock[0] < 200  # longer than driving off would be waited for
+  made.step()
+  assert started == [NEW] and process.signals == [signal.SIGSTOP, signal.SIGCONT] and process.returncode == 0
 
 
 # Making videos

@@ -86,6 +86,8 @@ class HomeState:
   temperature_metric: bool = False
   temperature_high: bool = False
   jetlink: str = "off"
+  jetlink_text: str = ""  # what Jetlink does, or what stands in its way; empty with it off
+  jetlink_problem: bool = False  # the driver can do something about it
   drive_label: str = "State unavailable"
   drive_menu_available: bool = False
   journal_open: bool = False

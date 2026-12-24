@@ -2,7 +2,7 @@ import ast
 import logging
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
@@ -290,3 +290,33 @@ def test_a_built_engine_removes_the_commas_copy(tmp_path):
   assert (tmp_path / "jetlink" / f"{other[:16]}.onnx").exists()
   assert stored[-1] == ("JetlinkSpec", {"sha256": sha, "ready": True})
   assert adapter.drop_comma_copy(tmp_path, "not-a-sha") is False
+
+
+def test_jetlink_joins_with_starpilots_joining_model(tmp_path, monkeypatch):
+  """The bundled Jetlink asks the adapter for it: an update that drops the line would bring back a big model that never drives beside lane keep."""
+  from jetlink.comma import gadget
+  from jetlink.openpilot import joining
+  from openpilot.starpilot.models.jetlink_steady import SteadyJoiningModelState
+  monkeypatch.setattr(gadget, 'MODELD', tmp_path / 'modeld.json')
+  monkeypatch.setattr(gadget, 'host_attached', lambda: True)
+  made = Mock(return_value='joined')
+  op = SimpleNamespace(model_face=lambda: None, joining_model=made, in_control='asked')
+  parts = SimpleNamespace(op=op, log=Mock(), progress='progress', settings=SimpleNamespace(mode=lambda: 'ios'),
+                          models=SimpleNamespace(name_for='named'))
+  assert joining.join(parts, 1344, 760, 'small') == 'joined'
+  args, kwargs = made.call_args
+  assert args[0] == 'small' and {'reset_small', 'progress', 'log', 'in_control', 'name'} == set(kwargs)
+  model = adapter.adapter().joining_model(SimpleNamespace(), lambda stop=None: (_ for _ in ()).throw(OSError()), Mock(), None, Mock(),
+                                                 progress=Mock(), log=Mock(), in_control=lambda: True, name=None)
+  try:
+    assert isinstance(model, SteadyJoiningModelState)
+  finally:
+    model.close()
+
+
+def test_a_gadget_that_is_not_there_yet_does_not_cost_the_drive():
+  from jetlink import openpilot as jo
+  parts = SimpleNamespace(log=Mock(), settings=SimpleNamespace(mode=lambda: 'ios'), enabled=lambda mode: True, warps=SimpleNamespace(built=lambda: True))
+  with patch('jetlink.comma.gadget.link_configured', return_value=False), patch('jetlink.comma.gadget.gadget_error', return_value=None), \
+       patch('jetlink.openpilot.warp.init_device'):
+    assert jo.Jetlink(parts).prepare() is True

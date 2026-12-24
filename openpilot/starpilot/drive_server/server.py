@@ -1,16 +1,18 @@
-"""The drive server: a page on the comma's own hotspot with every drive's video and logs to watch or download.
+"""The drive server: a page with every drive's video and logs to watch or download.
 
-It answers only on the hotspot's addresses, never on the home network or the internet. The openpilot logger
-already saves each drive from start to finish; this lists those files, joins them, and while the car is
-parked makes a video of each drive with the 3D view next to the real road (see compare.py).
+It answers on the networks the comma shares with the driver's phone: home Wi-Fi, the phone's hotspot, the comma's own
+hotspot and Jetlink's cable (see reach.py), never on the car's network, mobile data or the internet. The openpilot
+logger already saves each drive from start to finish; this lists those files, joins them, and while the car is parked
+makes a video of each drive with the 3D view next to the real road (see compare.py).
 """
 
 from __future__ import annotations
 
-from contextlib import suppress
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import io
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -23,21 +25,22 @@ import tempfile
 import threading
 import time
 import urllib.parse
-import zipfile
 
-from openpilot.starpilot.drive_server import drives, places
+from openpilot.starpilot.drive_server import bundle, drives, places, reach
 from openpilot.starpilot.drive_server.compare import FPS, RESULT, tool
+from openpilot.starpilot.drive_server.packed import Archive, Item, Same
 from openpilot.starpilot.drive_server.parked import Parked
 
 PORT = 8090
-ADDRESSES = ("172.31.254.1", "192.168.43.1")  # Galaxy's hotspot, and the comma's own tethering
 PAGE = Path(__file__).with_name("page.html")
 NEWEST = 3  # drives whose video is made without asking
 ROOM = 0.15  # of the disk kept free: below it, no new video, and the oldest ones go
 LOOK_EVERY = 3.0  # s
 GIVE_UP = 60.0  # s of not being parked after which a paused video is stopped and continued another time
 CHUNK = 1 << 20
-DOWNLOADS = 3
+DOWNLOADS = 6
+PATIENCE = 600  # s a phone may stop taking bytes before the connection is dropped; it can continue later
+ELSEWHERE = "Open this page with the phone on the same Wi-Fi as the comma"
 FILE = re.compile(r"[A-Za-z0-9_.]{1,40}\Z")
 
 
@@ -54,6 +57,7 @@ class Maker(threading.Thread):
     self.working: str | None = None
     self.is_parked = False
     self.why = ""
+    self.busy: Callable[[], bool] = lambda: False  # is somebody downloading: that goes first
 
   def ask(self, route: str) -> None:
     with self._lock:
@@ -118,22 +122,25 @@ class Maker(threading.Thread):
       self._sleep(LOOK_EVERY)
 
   def step(self) -> None:
-    if not self._look() or not self.make_room() or (route := self._next()) is None:
+    if not self._look() or self.busy() or not self.make_room() or (route := self._next()) is None:
       return
     self.working = route
-    process, left = self._start(route), None
+    process, left, held = self._start(route), None, False
     try:
       while process.poll() is None:
         self._sleep(1.0)
-        if self._look():
-          if left is not None:
-            self._signal(process, signal.SIGCONT)
-            left = None
-        elif left is None:
-          self._signal(process, signal.SIGSTOP)
-          left = self._clock()
-        elif self._clock() - left > GIVE_UP:
-          return  # driving again: the minutes already finished are kept
+        parked, hold = self._look(), False
+        if not parked:
+          left = self._clock() if left is None else left
+          if self._clock() - left > GIVE_UP:
+            return  # driving again: the minutes already finished are kept
+          hold = True
+        else:
+          left = None
+          hold = self.busy()
+        if hold != held:
+          self._signal(process, signal.SIGSTOP if hold else signal.SIGCONT)
+          held = hold
       if process.returncode != 0:
         self._failed.add(route)
     finally:
@@ -148,28 +155,6 @@ class Maker(threading.Thread):
       os.killpg(process.pid, number)
 
 
-class _Stream(io.RawIOBase):
-  """A download as a file that can only be written, for zipfile."""
-
-  def __init__(self, handler):
-    super().__init__()
-    self._handler, self._at = handler, 0
-
-  def writable(self) -> bool:
-    return True
-
-  def write(self, data) -> int:
-    self._handler.wfile.write(data)
-    self._at += len(data)
-    return len(data)
-
-  def tell(self) -> int:
-    return self._at
-
-  def seekable(self) -> bool:
-    return False
-
-
 class Handler(BaseHTTPRequestHandler):
   protocol_version = "HTTP/1.1"
   server_version, sys_version = "DriveServer", ""
@@ -181,15 +166,13 @@ class Handler(BaseHTTPRequestHandler):
   # Who may ask
 
   def _allowed(self) -> bool:
-    """Only through a hotspot, and only a page opened from this address: other sites cannot use the phone to read drives."""
-    here = self.connection.getsockname()[0]
-    host = (self.headers.get("Host") or "").rpartition(":")
-    return here in self.server.addresses and host[0] == here and host[2] == str(self.server.server_port)
+    """Only on a network shared with the phone, and only a page opened from here: other sites cannot use the phone to read drives."""
+    return self.server.allowed(self.connection.getsockname()[0], self.headers.get("Host") or "", self.server.server_port)
 
   def _refuse(self, status: HTTPStatus, text: str) -> None:
     body = json.dumps({"error": text}).encode()
     self._head(status, "application/json", len(body))
-    self.wfile.write(body)
+    self._body(body)
 
   def _head(self, status: HTTPStatus, kind: str, length: int | None, *, name: str = "", **more: str) -> None:
     self.send_response(status)
@@ -201,7 +184,8 @@ class Handler(BaseHTTPRequestHandler):
       self.send_header("Content-Length", str(length))
     if name:
       self.send_header("Content-Disposition", f'attachment; filename="{name}"')
-    self.send_header("Cache-Control", "no-store")
+    # A download that breaks off is only continued when the browser may remember what it was.
+    self.send_header("Cache-Control", "private, no-cache" if name else "no-store")
     self.send_header("X-Content-Type-Options", "nosniff")
     self.send_header("Referrer-Policy", "no-referrer")
     for key, value in more.items():
@@ -212,25 +196,29 @@ class Handler(BaseHTTPRequestHandler):
     with suppress(ConnectionError, TimeoutError):
       self.close_connection = True
       if not self._allowed() or self.headers.get("X-Drive-Server") != "1":
-        return self._refuse(HTTPStatus.FORBIDDEN, "Open this page through the comma's hotspot")
+        return self._refuse(HTTPStatus.FORBIDDEN, ELSEWHERE)
       parts = urllib.parse.urlsplit(self.path).path.strip("/").split("/")
       if len(parts) == 2 and parts[0] == "make" and drives.find(parts[1]) is not None:
         self.server.maker.ask(parts[1])
         return self._refuse(HTTPStatus.ACCEPTED, "")
       self._refuse(HTTPStatus.NOT_FOUND, "No such drive")
 
+  def do_HEAD(self) -> None:
+    """A phone's download manager asks for the size first."""
+    self.do_GET()
+
   def do_GET(self) -> None:
     with suppress(ConnectionError, TimeoutError):
       if not self._allowed():
         self.close_connection = True
-        return self._refuse(HTTPStatus.FORBIDDEN, "Open this page through the comma's hotspot")
+        return self._refuse(HTTPStatus.FORBIDDEN, ELSEWHERE)
       parts = urllib.parse.urlsplit(self.path).path.strip("/").split("/")
       if parts == [""]:
         body = PAGE.read_bytes()
         self._head(HTTPStatus.OK, "text/html; charset=utf-8", len(body),
                    Content_Security_Policy="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; " +
                                            "media-src 'self'; img-src data:; form-action 'none'; frame-ancestors 'none'; base-uri 'none'")
-        self.wfile.write(body)
+        self._body(body)
         return None
       if parts == ["drives"]:
         return self._list()
@@ -239,22 +227,26 @@ class Handler(BaseHTTPRequestHandler):
         return self._refuse(HTTPStatus.NOT_FOUND, "No such drive")
       if parts[0] in ("watch", "side_by_side"):
         return self._file(places.made(drive.route) / RESULT, "video/mp4", f"{drive.route}_side_by_side.mp4" if parts[0] == "side_by_side" else "")
-      if not self.server.maker.is_parked:
+      if not self.server.maker.is_parked and parts[0] != "small":
         # Reading gigabytes would slow the recording of the drive that is going on.
         return self._refuse(HTTPStatus.CONFLICT, "Full recordings can be downloaded once the car is parked")
       if not self.server.downloads.acquire(blocking=False):
-        return self._refuse(HTTPStatus.SERVICE_UNAVAILABLE, "Three downloads are already running")
-      try:
+        return self._refuse(HTTPStatus.SERVICE_UNAVAILABLE, "Several downloads are already running")
+      with self.server.counted():
         return self._recording(parts[0], drive, parts[2:])
-      finally:
-        self.server.downloads.release()
+
+  def _body(self, data: bytes) -> None:
+    if self.command != "HEAD":
+      self.wfile.write(data)
 
   def _list(self) -> None:
     maker = self.server.maker
     body = json.dumps({"parked": maker.is_parked, "why": maker.why, "working": maker.working, "waiting": maker.waiting(),
+                       "addresses": [f"http://{name}:{self.server.server_port}" for name in (reach.NAMES[0], *reach.on_wifi())] if reach.on_wifi() else [],
+                       "jetlink": self.server.jetlink(),
                        "drives": [drives.describe(drive) for drive in drives.drives()[:200]]}, separators=(",", ":")).encode()
     self._head(HTTPStatus.OK, "application/json", len(body))
-    self.wfile.write(body)
+    self._body(body)
 
   def _recording(self, kind: str, drive: drives.Drive, more: list[str]) -> None:
     if kind == "file" and len(more) == 2 and more[0].isdigit() and FILE.match(more[1]):
@@ -264,90 +256,141 @@ class Handler(BaseHTTPRequestHandler):
         return self._file(path, "application/octet-stream", f"{drive.route}--{more[0]}--{more[1]}")
     elif kind in drives.VIDEOS and (videos := drive.videos(kind)):
       return self._joined(videos, f"{drive.route}_{kind}.mp4")
+    elif kind == "small":
+      return self._file(bundle.quick(drive), "application/zip", f"{drive.route}_small_log.zip")
     elif kind == "logs":
       return self._zip(drive, f"{drive.route}_logs.zip", lambda name: "log" in name)
     elif kind == "all":
       return self._zip(drive, f"{drive.route}_everything.zip", lambda name: True)
     return self._refuse(HTTPStatus.NOT_FOUND, "That was not recorded")
 
+  def _part(self, size: int, tag: str, kind: str, name: str) -> tuple[int, int] | None:
+    """Sends the head for all of something, or for the part of it that was asked for, and says which. Phones ask for videos in
+    pieces and continue a download that broke off; the tag tells them, and us, that it is still the same thing."""
+    begin, end, status = 0, size - 1, HTTPStatus.OK
+    wanted = re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range") or "")
+    same = self.headers.get("If-Range") in (None, f'"{tag}"')
+    if wanted and (wanted[1] or wanted[2]) and same:
+      begin = int(wanted[1]) if wanted[1] else max(size - int(wanted[2]), 0)
+      end = min(int(wanted[2]), size - 1) if wanted[1] and wanted[2] else size - 1
+      if begin > end:
+        self._head(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE, kind, 0, Content_Range=f"bytes */{size}")
+        return None
+      status = HTTPStatus.PARTIAL_CONTENT
+    extra = {"Content_Range": f"bytes {begin}-{end}/{size}"} if status == HTTPStatus.PARTIAL_CONTENT else {}
+    self._head(status, kind, end - begin + 1, name=name, Accept_Ranges="bytes", ETag=f'"{tag}"', **extra)
+    return None if self.command == "HEAD" else (begin, end)
+
+  def _pour(self, pieces: Iterator[bytes], count: int) -> None:
+    try:
+      for data in pieces:
+        self.wfile.write(data[:count])
+        count -= len(data)
+        if count <= 0:
+          break
+      else:
+        self.close_connection = count > 0  # never claim to be complete
+    finally:
+      if (close := getattr(pieces, "close", None)) is not None:
+        close()
+
   def _file(self, path: Path, kind: str, name: str) -> None:
-    """One finished file. Phones ask for videos in pieces."""
+    """One finished file."""
     try:
       handle = open(path, "rb")
     except OSError:
       return self._refuse(HTTPStatus.NOT_FOUND, "Not made yet")
     with handle:
-      size = os.fstat(handle.fileno()).st_size
-      begin, end, status = 0, size - 1, HTTPStatus.OK
-      wanted = re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range") or "")
-      if wanted and (wanted[1] or wanted[2]):
-        begin = int(wanted[1]) if wanted[1] else max(size - int(wanted[2]), 0)
-        end = min(int(wanted[2]), size - 1) if wanted[1] and wanted[2] else size - 1
-        if begin > end:
-          self._head(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE, kind, 0, Content_Range=f"bytes */{size}")
-          return None
-        status = HTTPStatus.PARTIAL_CONTENT
-      extra = {"Content_Range": f"bytes {begin}-{end}/{size}"} if status == HTTPStatus.PARTIAL_CONTENT else {}
-      self._head(status, kind, end - begin + 1, name=name, Accept_Ranges="bytes", **extra)
-      handle.seek(begin)
-      left = end - begin + 1
-      while left > 0 and (data := handle.read(min(CHUNK, left))):
-        self.wfile.write(data)
-        left -= len(data)
+      info = os.fstat(handle.fileno())
+      if (part := self._part(info.st_size, f"{info.st_ino:x}-{info.st_mtime_ns:x}-{info.st_size:x}", kind, name)) is not None:
+        self.connection.sendfile(handle, part[0], part[1] - part[0] + 1)
     return None
 
   def _joined(self, videos: list[Path], name: str) -> None:
     """All minutes of one camera as a single video, in its original quality: only wrapped anew, not encoded again."""
-    with tempfile.NamedTemporaryFile("w", suffix=".txt") as listed:
-      listed.write("ffconcat version 1.0\n" + "".join(f"file 'file:{path}'\noption framerate {FPS}\n" for path in videos))
-      listed.flush()
-      process = subprocess.Popen([tool(), "-v", "error", "-nostdin", "-f", "concat", "-safe", "0", "-protocol_whitelist", "file,pipe", "-i", listed.name,
-                                  "-map", "0:v:0", "-c", "copy", "-tag:v", "hvc1", "-movflags", "frag_keyframe+empty_moov+default_base_moof",
-                                  "-f", "mp4", "pipe:1"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-      assert process.stdout is not None
-      try:
-        first = process.stdout.read(CHUNK)
-        if not first:
-          return self._refuse(HTTPStatus.INTERNAL_SERVER_ERROR, "This video could not be joined; download its minutes one by one")
-        self._head(HTTPStatus.OK, "video/mp4", None, name=name)
-        self.wfile.write(first)
-        while data := process.stdout.read(CHUNK):
-          self.wfile.write(data)
-      finally:
-        process.kill()
-        process.wait()
+    parts = [item for path in videos if (item := Item.of(str(path), path)) is not None]
+    tag = hashlib.sha256(repr(parts).encode()).hexdigest()[:32]
+
+    def run() -> Iterator[bytes]:
+      with tempfile.NamedTemporaryFile("w", suffix=".txt") as listed:
+        listed.write("ffconcat version 1.0\n" + "".join(f"file 'file:{item.path}'\noption framerate {FPS}\n" for item in parts))
+        listed.flush()
+        process = subprocess.Popen([tool(), "-v", "error", "-nostdin", "-f", "concat", "-safe", "0", "-protocol_whitelist", "file,pipe", "-i", listed.name,
+                                    "-map", "0:v:0", "-c", "copy", "-tag:v", "hvc1", "-fflags", "+bitexact",
+                                    "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1"],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        assert process.stdout is not None
+        try:
+          while data := process.stdout.read(CHUNK):
+            yield data
+        finally:
+          process.kill()
+          process.wait()
+          process.stdout.close()
+
+    video = Same(tag, run)
+    video.size = self.server.sizes.get(tag) or video.measure()
+    if not video.size:
+      return self._refuse(HTTPStatus.INTERNAL_SERVER_ERROR, "This video could not be joined; download its minutes one by one")
+    self.server.sizes[tag] = video.size
+    if (part := self._part(video.size, tag, "video/mp4", name)) is not None:
+      self._pour(video.read(part[0]), part[1] - part[0] + 1)
     return None
 
   def _zip(self, drive: drives.Drive, name: str, wanted) -> None:
     """Everything is compressed already, so it is only packed."""
-    self._head(HTTPStatus.OK, "application/zip", None, name=name)
-    files = [(f"{path.parent.name}/{path.name}", path) for path, _, _ in drive.files() if wanted(path.name)] + drives.system_logs(drive)
     result = places.made(drive.route) / RESULT
-    if name.endswith("_everything.zip") and result.is_file():
-      files.append((RESULT, result))
-    with zipfile.ZipFile(_Stream(self), "w", zipfile.ZIP_STORED, allowZip64=True) as archive:
-      for inside, path in files:
-        try:
-          handle = open(path, "rb")
-        except OSError:
-          continue  # deleted meanwhile to make room
-        with handle:
-          entry = zipfile.ZipInfo(f"{drive.route}/{inside}", time.localtime(max(os.fstat(handle.fileno()).st_mtime, 315619200))[:6])
-          with archive.open(entry, "w", force_zip64=True) as inner:
-            shutil.copyfileobj(handle, inner, CHUNK)
+    items = [Item(f"{path.parent.name}/{path.name}", path, size, changed) for path, size, changed in drive.files() if wanted(path.name)]
+    items += bundle.system(drive)
+    if name.endswith("_everything.zip") and (video := Item.of(RESULT, result)) is not None:
+      items.append(video)
+    archive = Archive([Item(f"{drive.route}/{item.name}", item.path, item.size, item.changed) for item in items])
+    if (part := self._part(archive.size, archive.tag, "application/zip", name)) is not None:
+      self._pour(archive.read(part[0]), part[1] - part[0] + 1)
+
+
+def _jetlink_says() -> str:
+  try:
+    from openpilot.starpilot.models.jetlink_status import read_status
+    return read_status().text
+  except Exception:
+    return ""
 
 
 class Server(ThreadingHTTPServer):
   daemon_threads = True
   allow_reuse_address = True
 
-  def __init__(self, maker: Maker, port: int = PORT, addresses: tuple[str, ...] = ADDRESSES, bind: str = "0.0.0.0"):
-    self.maker, self.addresses = maker, addresses
-    self.downloads = threading.BoundedSemaphore(DOWNLOADS)
+  def __init__(self, maker: Maker, port: int = PORT, allowed: Callable[[str, str, int], bool] = reach.allowed, bind: str = "0.0.0.0"):
+    self.maker, self.allowed = maker, allowed
+    self.downloads, self.downloading = threading.BoundedSemaphore(DOWNLOADS), 0
+    self._counting = threading.Lock()
+    self._jetlink = -1e9, ""
+    self.sizes: dict[str, int] = {}  # of joined videos, which take a while to find out
+    maker.busy = lambda: self.downloading > 0
     super().__init__((bind, port), Handler)
 
+  def jetlink(self) -> str:
+    """What Jetlink does, or what stands in its way."""
+    now = time.monotonic()
+    if now - self._jetlink[0] > 4.0:
+      self._jetlink = now, _jetlink_says()
+    return self._jetlink[1]
+
+  @contextmanager
+  def counted(self):
+    """One download, with a place among them already taken; the videos wait for it."""
+    with self._counting:
+      self.downloading += 1
+    try:
+      yield
+    finally:
+      with self._counting:
+        self.downloading -= 1
+      self.downloads.release()
+
   def finish_request(self, request, client_address) -> None:
-    request.settimeout(60)
+    request.settimeout(PATIENCE)
     super().finish_request(request, client_address)
 
   def handle_error(self, request, client_address) -> None:
@@ -358,8 +401,7 @@ class Server(ThreadingHTTPServer):
 
 def main() -> None:
   with suppress(AttributeError, OSError):
-    os.nice(19)
-    os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
+    os.nice(10)  # after everything that drives; the videos are made with the idle policy, after this
   maker = Maker(Parked())
   server = Server(maker)
   maker.start()

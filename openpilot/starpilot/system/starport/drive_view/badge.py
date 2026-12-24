@@ -2,7 +2,8 @@
 
 Red: only what the cameras see, there is no map to use. Yellow: the map does not fit what they see,
 so it is not used. Green: both agree and the roads are drawn from both. Beside it stands the reason, or, while
-the map is on the screen, whose data it is, as Mapbox and OpenStreetMap ask for.
+the map is on the screen, whose data it is, as Mapbox and OpenStreetMap ask for. A line above that says what
+Jetlink does while it is switched on, and why, when its model is not the one driving.
 """
 
 from __future__ import annotations
@@ -54,10 +55,15 @@ class MapBadge:
     if text and self.fonts is not None:
       self._write(text, x - 12, y + SIZE - 6)
 
-  def _write(self, text: str, right: float, bottom: float) -> None:
+  def draw_jetlink(self, viewport, text: str, problem: bool, occupied=()) -> None:
+    if text and self.fonts is not None:
+      x, y = place(viewport, occupied)
+      self._write(f"Jetlink: {text}", x - 12, y + SIZE - 40, (255, 176, 92, 235) if problem else (214, 218, 228, 215))
+
+  def _write(self, text: str, right: float, bottom: float, color=(214, 218, 228, 215)) -> None:
     if text not in self._sizes:
       if len(self._sizes) > 20:
         self._sizes.clear()
       self._sizes[text] = self.fonts.measure(text, self.roles.NORMAL, TEXT_SIZE)
     size = self._sizes[text]
-    self.fonts.draw(text, self.roles.NORMAL, TEXT_SIZE, right - size.width, bottom - size.height, self.rl.Color(214, 218, 228, 215))
+    self.fonts.draw(text, self.roles.NORMAL, TEXT_SIZE, right - size.width, bottom - size.height, self.rl.Color(*color))

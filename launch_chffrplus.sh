@@ -175,6 +175,9 @@ function launch {
 
   # hardware specific init
   if [ -f /AGNOS ]; then
+    # With Jetlink on, draw no current from the USB-C port from boot on: a phone or tablet that is already plugged
+    # in sags under it and never sees the comma. The port's owner only starts about 20 s later.
+    sudo -n bash jetlink/comma/jetlink-root.sh boot "${PARAMS_ROOT:-/data/params}/d/JetlinkMode" >/dev/null 2>&1 &
     agnos_init || return $?
     if ! "$DIR/scripts/install_boot_logo.sh"; then
       echo "StarPilot boot image update failed; continuing startup."

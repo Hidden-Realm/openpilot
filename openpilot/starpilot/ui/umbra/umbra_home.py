@@ -10,6 +10,7 @@ from .menu_theme import skin, SECONDARY, INK
 ICON_PURPLE = rl.Color(201, 174, 255, 255)
 BUILD_INK = rl.Color(185, 172, 207, 255)
 DIVIDER = rl.Color(76, 61, 94, 255)
+JETLINK_PROBLEM = rl.Color(255, 176, 92, 255)
 
 
 def drive_label(started, parked, effective):
@@ -96,6 +97,9 @@ def install_home():
       center = y + (top + bottom) / 2
       rl.draw_line_ex(rl.Vector2(194, center - 9), rl.Vector2(194, center + 9), 1, DIVIDER)
       self._text(metadata, FontRole.MEDIUM, size, 208, y, BUILD_INK)
+    if state.jetlink_text:
+      text, size = fit_size(f'Jetlink: {state.jetlink_text}', 20, 490)
+      self._text(text, FontRole.MEDIUM, size, 23, 120, JETLINK_PROBLEM if state.jetlink_problem else BUILD_INK)
     for x, title, tint, asset in (
       (8, 'Settings', ICON_PURPLE, 'icons_mici/settings.png'),
       (272, 'Updates', SECONDARY, 'icons_mici/settings/device/update.png'),

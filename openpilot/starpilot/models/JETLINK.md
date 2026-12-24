@@ -23,7 +23,7 @@ that StarPilot has switched to it. Set up parked, with both devices online.
 The host program is the upstream **Jetlink** application, developed by Zeph
 Leggett / ZoomPilot. Its download identifiers and commands keep their upstream
 names; installing the host does not require installing ZoomPilot on the comma.
-The bundled client uses Jetlink protocol 3 (package 0.8.7). A different host
+The bundled client uses Jetlink protocol 3 (package 0.11.2). A different host
 release still needs a successful compatible handshake and device validation.
 
 ### Jetson and Linux PC
@@ -77,16 +77,21 @@ prompt and benchmark sustained performance before use.
 
 ## Use and recovery
 
-Before changing the remote model, disengage cruise **and** any independent
-Always On Lateral steering, armed or paused. Wait for Galaxy's fresh **Active · Jetlink remote model**
-status before re-engaging; engaging is refused for a second after the switch. If
-the link stops or stalls while engaged, StarPilot stays engaged on the local Small
-model and shows **Big Model Lost**; be ready to take control as behavior changes.
-Jetlink reconnects by itself and switches back at the next full disengagement. Set
-Jetlink to **Off** while parked to stop using the remote connection.
+Jetlink's model drives whenever it is connected and fast enough, with cruise on or off. With nothing in control it
+takes over at once. While lane keep or cruise is steering, it first runs beside the Small model for at least three
+seconds. It takes over when its answers arrive in time and both models want nearly the same steering, never in a turn
+or lane change, and the remaining difference fades over a second and a half (`jetlink_steady.py`).
+
+If the link stops or stalls while engaged, StarPilot stays engaged on the local Small model and shows **Big Model
+Lost**; be ready to take control as behavior changes. Jetlink reconnects by itself and takes over again after a longer
+trial. After five such losses while steering, it stays away for ten minutes unless nothing is in control.
+
+The comma's home screen, its driving screen and the 3D view say what Jetlink waits for. Park before changing the remote
+model. Set Jetlink to **Off** while parked to stop using the remote connection.
 
 With Jetlink on, the USB-C port belongs to its host: a downloaded Chestnut pick is
-used only when a Chestnut is detected, never because a cable is plugged in. When
+used only when a Chestnut is detected, never because a cable is plugged in. ADB needs the same port, so turning
+Jetlink on turns ADB off. When
 Jetlink is on but cannot run, an offroad alert says why.
 
 If a connection fails, check separate power, USB 3 support, host sleep, cooling,

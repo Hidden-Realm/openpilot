@@ -34,6 +34,11 @@ export const LocalRecordingsPage = {
       const usage = this.relay?.usage
       return usage ? { used: usage.cap > 0 && usage.bytes >= usage.cap, label: relayUsageLabel(usage) } : null
     },
+    // The drive server's own page (drive_server/reach.py), under a name of the comma that it answers to
+    drivePage() {
+      const host = window.location.hostname
+      return this.remote || this.bluetooth ? null : `http://${/^(\d+(\.\d+){3}|galaxy(-\d)?\.local)$/.test(host) ? host : "galaxy.local"}:8090/`
+    },
     selectedRouteId() { const id = this.routePath.startsWith("/recordings/") ? this.routePath.slice(12) : null; return id },
     selectedSummary() { return this.data?.routes.find(route => route.routeId === this.selectedRouteId) || null },
     stats() { const routes = this.data?.routes || []; return { count: routes.length, minutes: routes.reduce((sum, route) => sum + route.segmentCount, 0), preserved: routes.filter(route => route.preserved).length } },
@@ -109,6 +114,8 @@ export const LocalRecordingsPage = {
           <button class="gx-btn gx-btn--tonal" @click="openRoute({routeId: exports.job.routeId}, 'replay')">Open route</button>
           </template>
         </GxNotice>
+        <GxNotice v-if="drivePage" tone="info">Whole drives in full quality, every log, and the 3D view next to the road
+          <template #actions><a class="gx-btn gx-btn--tonal" :href="drivePage" target="_blank" rel="noopener"><i class="bi bi-download" aria-hidden="true"></i>Full drives & logs</a></template></GxNotice>
         <SavedClips :unauthorized="unauthorized" :remote="remote" />
         <section class="gx-card gx-recordings__library">
           <div class="gx-recordings__filters">

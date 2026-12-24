@@ -130,7 +130,7 @@ def big_model_card(jetlink: JetlinkStatus, gpu: str | None = None, chestnut: boo
     if jetlink.state == 'active':
       return Card(jetlink_big, 'Jetlink', GREEN, jetlink.latency_ms)
     if jetlink.offer:
-      return Card(small_name, 'Re-engage to switch', ORANGE if gpu == 'failed' else ACCENT)
+      return Card(small_name, 'Switching soon', ORANGE if gpu == 'failed' else ACCENT)
     if gpu == 'failed' and jetlink.state not in ('disconnected', 'unavailable'):
       return Card(small_name, 'Fell back', ORANGE)
     if jetlink.state == 'connected' and jetlink.building:

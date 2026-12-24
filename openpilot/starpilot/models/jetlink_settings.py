@@ -6,7 +6,7 @@ from openpilot.starpilot.models.jetlink_adapter import UNSUPPORTED
 MODES = ("off", "usb", "ios")
 
 # jetlink's Status.phase in Galaxy's words, where they differ
-PHASES = {"waiting": "waiting for disengagement", "reconnecting": "fallback / reconnecting"}
+PHASES = {"waiting": "taking over soon", "reconnecting": "fallback / reconnecting"}
 
 
 class JetlinkSettings:
@@ -63,12 +63,17 @@ class JetlinkSettings:
     active = usable and not chestnut and status.active
     state = "off" if mode == "off" else "unavailable" if reason else PHASES.get(status.phase, status.phase)
     progress = status.progress if status is not None and isinstance(status.progress, dict) else {}
+    message = str(progress.get("msg", ""))
+    if usable and not chestnut and not reason:
+      from openpilot.starpilot.models.jetlink_status import words
+      text, problem = words(status)
+      message = text if problem else message
     return {"mode": mode, "supported": supported, "chestnut": chestnut, "enabled": bool(usable and status.enabled),
             "present": bool(status and status.present), "prepared": bool(usable and status.ready),
             "active": active, "runtimeState": (status.running if status is not None else None) or "unavailable",
             "activeArtifactSha256": status.running_sha256 if active else None,
             "activeCheckpoint": status.running_checkpoint if active else None,
-            "state": state, "reason": reason, "progress": str(progress.get("msg", "")),
+            "state": state, "reason": reason, "progress": message,
             "progressDetail": {k: progress[k] for k in ("code", "frac", "msg", "args") if k in progress} or None,
             "model": status.model if status is not None else None,
             "transport": status.transport if status is not None else "USB",
@@ -125,6 +130,8 @@ class JetlinkSettings:
     params = self.params()
     if "chargePhone" in payload:
       params.put_bool("JetlinkChargePhone", payload["chargePhone"], block=True)
+    if payload.get("mode", "off") != "off" and params.get_bool("AdbEnabled"):
+      params.put_bool("AdbEnabled", False, block=True)  # both need the USB-C port, and ADB would keep it
     if "mode" in payload:
       params.put("JetlinkMode", MODES.index(payload["mode"]), block=True)
     return {"message": "Jetlink settings saved. Check connection status before driving."}

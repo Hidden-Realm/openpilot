@@ -253,6 +253,26 @@ class TestJetlinkSwaps(unittest.TestCase):
     self.assertEqual(drive.big_model_ready_t, 0.)  # no native grace restart
     self.assertFalse(drive.jetlink_link_lost)
 
+  def test_a_swap_while_lane_keep_steers_adds_no_event(self):
+    # it had its trial beside the small model: a no-entry event would only keep lane keep from coming back
+    drive = jetlink_drive(intent=b"intent")
+    with patch("openpilot.starpilot.aol.wire.decode_intent", return_value=ARMED_PAUSED):
+      self.swaps(drive, 10, 'ready', False)
+      self.swaps(drive, 150, 'running', True)
+    self.assertNotIn(EventName.bigModelLoading, drive.events.names)
+    # that proof ends with the big model
+    with patch("openpilot.starpilot.aol.wire.decode_intent", return_value=ARMED_PAUSED):
+      self.swaps(drive, 5, 'retrying', False)
+    self.assertFalse(drive._jetlink_proved)
+    # and one that landed with nothing in control still holds an engagement off for its second
+    drive = jetlink_drive()
+    self.swaps(drive, 10, 'ready', False)
+    self.swaps(drive, 1, 'running', True)
+    drive.enabled = True
+    drive.events.clear()
+    self.swaps(drive, 5, 'running', True)
+    self.assertIn(EventName.bigModelLoading, drive.events.names)
+
   def test_hand_back_during_an_aol_pause_warns_and_never_disables(self):
     # AOL armed but paused: its axes are idle and only its intent says so, as the swap itself reads it
     drive = jetlink_drive(intent=b"intent")

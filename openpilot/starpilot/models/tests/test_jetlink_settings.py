@@ -56,7 +56,7 @@ class TestJetlinkSettings(unittest.TestCase):
     self.assertEqual((view["state"], view["runtimeState"], view["active"]), ("active", "running", True))
     self.assertEqual((view["activeArtifactSha256"], view["activeCheckpoint"]), ("b" * 64, "ckpt"))
     # jetlink's phases, in Galaxy's words where they differ
-    for running, state in (("ready", "waiting for disengagement"), ("retrying", "fallback / reconnecting")):
+    for running, state in (("ready", "taking over soon"), ("retrying", "fallback / reconnecting")):
       self.status = prepared._replace(running=running)
       self.assertEqual(self.owner.snapshot()["state"], state)
     self.status = prepared._replace(ready=False, progress={"stage": "download", "msg": "Downloading"})

@@ -3,8 +3,12 @@ from openpilot.starpilot.ui.raylib import rl
 
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.selfdrive.ui.ui_state import ui_state, ChestnutState
-from openpilot.system.ui.lib.application import gui_app
+from openpilot.system.ui.lib.application import FontWeight, gui_app
+from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.widgets import Widget
+
+WORDS_S = 8.0  # how long a new word about Jetlink stays
+WORDS_MARGIN = 70  # the steering wheel's corner
 
 
 class ModelSource(Widget):
@@ -24,6 +28,9 @@ class ModelSource(Widget):
     self._active = gui_app.texture('icons_mici/chestnut_green.png', *normal)
     self._failed = gui_app.texture('icons_mici/chestnut_orange.png', *failed)
     self._fallback = gui_app.texture('icons_mici/egpu_crossed.png', *fallback)
+    self._words = ""
+    self._words_at = -WORDS_S
+    self._words_size = 24 * scale
 
   def _update_state(self) -> None:
     sm = ui_state.sm
@@ -37,8 +44,31 @@ class ModelSource(Widget):
       self._fade_time = rl.get_time() if engaged else 0
     self._engaged = engaged
 
+  def _render_words(self, rect: rl.Rectangle, now: float) -> None:
+    """What stands in Jetlink's way, or what it waits for, left of its icon: an icon alone does not say why."""
+    feed = getattr(ui_state, "jetlink_status_feed", None)
+    status = feed.snapshot() if feed is not None else None
+    words = status.text if status is not None and status.state not in ("off", "active") else ""
+    if words != self._words:
+      self._words, self._words_at = words, now
+    if not words or now - self._words_at > WORDS_S:
+      return
+    font = gui_app.font(FontWeight.MEDIUM)
+    room = rect.width - self._failed.width - 12 - WORDS_MARGIN
+    size = measure_text_cached(font, words, self._words_size)
+    height = self._words_size
+    if size.x > room:
+      height = max(int(height * room / size.x), height // 2)
+      size = measure_text_cached(font, words, height)
+    x, y = rect.x + rect.width - self._failed.width - 12 - size.x, rect.y + (rect.height - size.y) / 2
+    alpha = min(1.0, (WORDS_S - (now - self._words_at)) / 0.5)
+    rl.draw_rectangle_rounded(rl.Rectangle(x - 10, y - 4, size.x + 20, size.y + 8), 0.4, 8, rl.Color(0, 0, 0, int(140 * alpha)))
+    color = rl.Color(255, 176, 92, int(255 * alpha)) if status.problem else rl.Color(255, 255, 255, int(230 * alpha))
+    rl.draw_text_ex(font, words, rl.Vector2(x, y), height, 0, color)
+
   def _render(self, rect: rl.Rectangle) -> None:
     now = rl.get_time()
+    self._render_words(rect, now)
     loading = ui_state.chestnut_state == ChestnutState.LOADING
     if ui_state.chestnut_present or (ui_state.replay_clock is not None and ui_state.chestnut_output_seen):
       self._chestnut_drive_frame = ui_state.started_frame

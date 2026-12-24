@@ -21,7 +21,7 @@
   a.button span, button span { display: block; color: var(--soft); font-size: 13px; }
   a.main { background: var(--blue); border-color: var(--blue); color: #fff; }
   a.main span { color: #dfe9ff; }
-  .driving .row a:not(.main), .driving li a { opacity: 0.4; pointer-events: none; }
+  .driving .row a:not(.main):not(.always), .driving li a { opacity: 0.4; pointer-events: none; }
   .state { margin-top: 12px; padding: 10px 12px; border-radius: 10px; background: #111820; font-size: 14px; }
   progress { width: 100%; height: 8px; margin-top: 8px; accent-color: var(--blue); }
   summary { margin-top: 14px; color: var(--soft); font-size: 14px; cursor: pointer; }
@@ -34,13 +34,15 @@
 <main>
   <h1>Drives</h1>
   <p class="soft" id="status">Loading…</p>
+  <p class="soft" id="where"></p>
+  <p class="soft" id="jetlink"></p>
   <div id="drives"></div>
 </main>
 <script>
 "use strict";
 const size = bytes => bytes >= 1e9 ? (bytes / 1e9).toFixed(1) + " GB" : bytes >= 1e6 ? Math.round(bytes / 1e6) + " MB" : Math.max(1, Math.round(bytes / 1e3)) + " KB";
 const make = (tag, props = {}, ...inside) => { const node = Object.assign(document.createElement(tag), props); node.append(...inside); return node; };
-const link = (text, note, href, main) => make("a", { className: "button" + (main ? " main" : ""), href }, text, make("span", {}, note));
+const link = (text, note, href, main) => make("a", { className: "button" + (main ? " " + main : ""), href }, text, make("span", {}, note));
 const shown = new Map();
 let failed = 0;
 
@@ -70,11 +72,11 @@ function video(drive, all) {
 function card(drive, all) {
   const when = drive.started ? new Date(drive.started * 1000).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "Drive";
   const b = drive.bytes, row = make("div", { className: "row" });
-  if (drive.video.state === "done") row.append(link("Side by side", size(drive.video.bytes), "/side_by_side/" + drive.route, true));
+  if (drive.video.state === "done") row.append(link("Side by side", size(drive.video.bytes), "/side_by_side/" + drive.route, "main"));
   if (b.road) row.append(link("Road video", "Full quality, " + size(b.road), "/road/" + drive.route));
   if (b.wide) row.append(link("Wide video", "Full quality, " + size(b.wide), "/wide/" + drive.route));
   if (b.cabin) row.append(link("Cabin video", "Full quality, " + size(b.cabin), "/cabin/" + drive.route));
-  row.append(link("All logs", "About " + size(b.logs), "/logs/" + drive.route), link("Everything", "One file, about " + size(b.all), "/all/" + drive.route));
+  row.append(link("Small log", "To send to somebody for help, at most 24 MB", "/small/" + drive.route, "always"), link("All logs", "About " + size(b.logs), "/logs/" + drive.route), link("Everything", "One file, about " + size(b.all), "/all/" + drive.route));
   const list = make("ul");
   for (const part of drive.parts) {
     const item = make("li", {}, make("div", { className: "soft" }, "Minute " + (part.number + 1)));
@@ -94,10 +96,12 @@ async function load() {
     all = await answer.json();
     failed = 0;
   } catch {
-    if (++failed > 1) document.getElementById("status").textContent = "The comma does not answer. Check that this phone is still on its hotspot.";
+    if (++failed > 1) document.getElementById("status").textContent = "The comma does not answer. Check that this phone and the comma are still on the same Wi-Fi.";
     return;
   }
-  document.getElementById("status").textContent = all.parked ? all.why + ": everything can be downloaded." : "Not parked: videos and downloads wait until the car is parked.";
+  document.getElementById("status").textContent = all.parked ? all.why + ": everything can be downloaded." : "Not parked: videos and large downloads wait until the car is parked.";
+  document.getElementById("where").textContent = all.addresses.length ? "On this Wi-Fi: " + all.addresses.join(" or ") : "";
+  document.getElementById("jetlink").textContent = all.jetlink ? "Jetlink: " + all.jetlink : "";
   const root = document.getElementById("drives");
   root.className = all.parked ? "" : "driving";
   if (!all.drives.length) { root.textContent = "No drives are recorded yet."; return; }

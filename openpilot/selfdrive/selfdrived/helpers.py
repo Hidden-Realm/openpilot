@@ -136,7 +136,14 @@ def update_jetlink_swaps(owner, in_control, state=None):
       owner._jetlink_model_provenance = True
     model_ok = model_ok and runtime_valid
   swap = owner.jetlink_swaps.update(model_ok, big, in_control, state=state)
-  if swap.no_entry:
+  if big and not getattr(owner, '_jetlink_was_big', False):
+    # taken over during control, after a trial beside the small model (jetlink_steady): it has its history and has
+    # proved its speed, and a no-entry event would only stand in the way of lane keep coming back
+    owner._jetlink_proved = in_control
+  elif not big:
+    owner._jetlink_proved = False  # the small model had no trial
+  owner._jetlink_was_big = big
+  if swap.no_entry and not getattr(owner, '_jetlink_proved', False):
     owner.events.add(log.OnroadEvent.EventName.bigModelLoading)  # no engaging for the second after a swap
   # Jetlink settling is bookkeeping only. It cannot restart the native
   # five-second global communication/localization grace period.

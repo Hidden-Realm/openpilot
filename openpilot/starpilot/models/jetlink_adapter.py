@@ -104,6 +104,16 @@ def _adapter_class():
                             () if axes is None else [getattr(axes, axis) for axis in AOL_AXES],
                             waiting=time.monotonic() - self._aol_since < AOL_GRACE_S)
 
+    def joining_model(self, *args, **kwargs):
+      # the big model also takes over while lane keep steers, after a trial beside the small one
+      from openpilot.starpilot.models.jetlink_steady import SteadyJoiningModelState
+      return SteadyJoiningModelState(*args, speed_control=self.speed_control, **kwargs)
+
+    def speed_control(self) -> bool:
+      """Does openpilot do the speed now, as far as in_control() last heard?"""
+      sm = self._sm
+      return sm is None or not sm.alive["carControl"] or bool(sm["carControl"].longActive)
+
     def model_warp(self, small, cam_w, cam_h, model_w, model_h):
       # None under legacy9d, whose tinygrad is the one Jetlink's stock pickle and its own warp are built for; any
       # other runtime cannot load that pickle, so it sends the small model's own warp (jetlink_warp). A failure

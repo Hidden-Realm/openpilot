@@ -312,6 +312,11 @@ def test_the_sign_keeps_clear_of_other_things_and_shows_its_color():
   assert [text for text, *_ in written] == [badge.CREDIT, "No Mapbox key"] and all(x > 0 and y < 1000 for _, x, y in written)
   colors = {args[-1] for name, args in shapes if name == "draw_rectangle_rounded_lines_ex"}
   assert colors == {(*badge.COLORS["green"], 190), (*badge.COLORS["red"], 190)}
+  written.clear()
+  sign.draw_jetlink((1920, 1080), "Open Jetlink on the iPad/iPhone and keep it open", True)
+  sign.draw((1920, 1080), "red", why="no Mapbox key")
+  (jetlink, x, upper), (_, _, lower) = written
+  assert jetlink.startswith("Jetlink: Open") and x > 0 and upper + badge.TEXT_SIZE <= lower  # one above the other
 
 
 def test_the_reader_says_why_there_is_no_map(tmp_path, monkeypatch):

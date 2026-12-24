@@ -49,7 +49,7 @@ def keep(text: str, path: Path | None = None) -> None:
 
 class DriveView:
   def __init__(self, native, viewport, *, render_size=None, fonts=None, path=None, report: Callable[[str], None] | None = None,
-               load: Callable | None = None, read_cameras: Callable | None = None, record: Callable | None = None,
+               load: Callable | None = None, read_cameras: Callable | None = None, record: Callable | None = None, jetlink=None,
                clock: Callable[[], float] = time.monotonic, now_ns: Callable[[], int] = time.monotonic_ns):
     self.native, self.viewport = native, viewport
     self.render_size = render_size or viewport
@@ -58,6 +58,7 @@ class DriveView:
     self._load = load or self._load_renderer
     self._read_cameras = read_cameras or self._start_reader
     self._record = record or self._start_recorder
+    self._jetlink = jetlink  # its status, read off this thread; made when the view first opens
     self._watcher = settings.Watcher(path)
     self.shown = bool(self._watcher.choices["shown"])
     self.orbit = Orbit()
@@ -117,6 +118,8 @@ class DriveView:
     reader, self._reader = self._reader, None
     recorder, self._recorder = self._recorder, None
     self._texture, self._last, self._slow_since = 0, None, None
+    if self._jetlink is not None:
+      self._jetlink.set_enabled(False)
     for resource in (reader, recorder, renderer, spot, nearby):
       if resource is not None:
         try:
@@ -289,6 +292,17 @@ class DriveView:
     if self.active and self._world is not None and self._watcher.choices["map"]:
       mapped = self._world.mapped
       self.badge.draw(self.viewport, mapped.state, self._widgets(state.customization), mapped.why)
+    if self.active and self._world is not None:
+      status = self._read_jetlink()
+      if status is not None and status.state != "off":
+        self.badge.draw_jetlink(self.viewport, status.text, status.problem, self._widgets(state.customization))
+
+  def _read_jetlink(self):
+    if self._jetlink is None:
+      from openpilot.starpilot.models.jetlink_status import JetlinkStatusFeed
+      self._jetlink = JetlinkStatusFeed()
+    self._jetlink.set_enabled(True)
+    return self._jetlink.snapshot()
 
   def draw_button(self, state) -> None:
     self.draw_badge(state)

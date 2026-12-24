@@ -6,8 +6,9 @@ selected under, and makes the frame the link sends: both cameras as (2, 6, model
 YUV layout as examples/openpilot/compile_warp.py's yuv420 warp. Reusing it keeps the link on the user's small
 model's runtime and loads no second warp.
 
-Only one of the small and the large model runs a frame (JoiningModelState), so the warp JIT, its inputs and its
-output buffer are never in use by both at once. The small model rewrites its transforms every frame it runs.
+Only one of the small and the large model warps a frame (JoiningModelState), so the warp JIT, its inputs and its
+output buffer are never in use by both at once. In a trial beside the small model (jetlink_steady) the large one is
+sent the picture the small model has just made. The small model rewrites its transforms every frame it runs.
 
 tinygrad maps a QCOM output write-combined, which the CPU reads uncached: 2.9 ms to copy the frame out. As
 Jetlink's own warp does (jetlink.openpilot.warp.Warp), the small model moves its warp's output to IO-coherent
@@ -21,6 +22,8 @@ PROBE = 77
 
 
 class CatalogWarp:
+  made_by_small = True  # every frame the small model runs leaves its picture in `output` (jetlink_steady)
+
   def __init__(self, small, geometry: tuple[int, int]):
     descriptor = small.camera_warp_descriptor
     if descriptor is None:

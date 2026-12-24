@@ -117,6 +117,11 @@ def system_logs(drive: Drive) -> list[tuple[str, Path]]:
           found.append((f"{name}/{entry.name}", Path(entry.path)))
       except OSError:
         continue
+  for name in ("jetlink-owner.log", "jetlink-owner.log.1"):  # one log for all drives: always of interest
+    path = Path("/data/log") / name
+    if path.is_file():
+      found = [entry for entry in found if entry[1] != path]
+      found.append((f"jetlink/{name}", path))
   if places.live(drive.route).is_file():
     found.append(("3d_view/camera_reports.jsonl", places.live(drive.route)))
   return found
