@@ -411,22 +411,23 @@ class Renderer:
     self.gl.Uniform4f(self.strips["part"], 1.0, 0.0, 1.0, 1e3)
 
   def _remembered(self, old, paint: float) -> None:
-    """The painted lines of a road drawn before, neighbors that are equally clear in one go."""
-    row, first = (COLUMNS - 1) * 6, 0
-    for number in range(1, len(old.lines) + 1):
-      if number == len(old.lines) or abs(old.lines[number] - old.lines[first]) > 0.02:
-        start = old.scene.triangles.over
-        self._layer("kept", old.scene, old.scene.alpha * paint * float(old.lines[first]), start + first * row, start + number * row)
-        first = number
+    """The painted lines of a road drawn before, neighbors that are equally clear in one go, ahead of the car and behind it."""
+    row, start = (COLUMNS - 1) * 6, old.scene.triangles.over
+    for half, part in enumerate(((-6.0, 2.0, 1e3), (1e6, 2e6, -2.0))):
+      shown, first = old.lines[:, half], 0
+      for number in range(1, len(shown) + 1):
+        if number == len(shown) or abs(shown[number] - shown[first]) > 0.02:
+          self._layer("kept", old.scene, old.scene.alpha * paint * float(shown[first]), start + first * row, start + number * row, part)
+          first = number
 
-  def _layer(self, kind: str, layer, alpha: float, first: int, last: int) -> None:
+  def _layer(self, kind: str, layer, alpha: float, first: int, last: int, part=None) -> None:
     mesh = self._layers.get((kind, layer.number))
     if mesh is None or alpha < 0.01:
       return
     last = min(last, mesh.count)
     if last > first:
       self.gl.Uniform4f(self.strips["place"], *layer.place)
-      self.gl.Uniform4f(self.strips["part"], alpha, layer.near, layer.far, layer.back)
+      self.gl.Uniform4f(self.strips["part"], alpha, *(part or (layer.near, layer.far, layer.back)))
       mesh.draw(last - first, first=first)
 
   def _drop_layers(self, keep=()) -> None:

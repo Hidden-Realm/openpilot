@@ -31,7 +31,7 @@ def painted(world, x=12.0):
   for old in world.scene.kept:
     kept, paint = old.scene, old.paint
     c, s, dx, dy = kept.place
-    for row, left_of_it in zip(kept.triangles.vertices.reshape(-1, 40, 2, 7)[1:], old.lines, strict=True):
+    for row, left_of_it in zip(kept.triangles.vertices.reshape(-1, 40, 2, 7)[1:], old.lines[:, 0 if x > 0 else 1], strict=True):
       middle = row.mean(axis=1)
       ahead, left = c * middle[:, 0] - s * middle[:, 1] + dx, s * middle[:, 0] + c * middle[:, 1] + dy
       if (np.diff(ahead) > 0).all() and (alpha := np.interp(x, ahead, middle[:, 6]) * kept.alpha * paint * left_of_it) > 0.05:
@@ -138,4 +138,19 @@ def test_waiting_at_a_stop_no_faint_second_line_stands_beside_the_one_that_is_se
     lines = [offset + 0.4 * near for offset in (5.4, 1.8, -1.8, -5.4)]
     speed = 0.0 if near else 12.0
     drive(world, 0.05, speed=speed, model=road(lines, 0.0, [0.3, 0.9, 0.9, 0.3] if near else [0.9] * 4, 12.0, 0.0, 3.0 if near else 0.4))
-  assert len([y for y, _ in painted(world) if abs(y - 2.2) < 1.0]) == 1
+    if step > 100:
+      assert len([y for y, _ in painted(world) if abs(y - 2.2) < 1.0]) == 1
+  behind = [old.lines[:, 1].max() * old.paint * old.scene.alpha for old in world.scene.kept]
+  assert max(behind, default=0.0) < 0.1  # the road we came on is drawn there
+
+
+def test_a_further_line_is_not_drawn_beside_the_same_one_seen_by_the_driving_model():
+  world, sure = World(), 0.05
+  for step in range(120):
+    if step == 60:
+      sure = 0.9  # the model now sees the outer line itself, a little to the side of where the paint reader has it
+    lines = [[1, 0.0, 3, 12.2, 0.0], [1, 3.4, 0, 12.2, 0.0]]
+    seen = road((5.6, 1.8, -1.8, -5.4), 0.0, [sure, 0.9, 0.9, 0.05], 15.0, 0.0)
+    world.update(0.05, speed=15.0, model=seen, sense={"lines": lines, "things": []}, sense_age=0.1)
+    if step in (55, 115):
+      assert len([y for y, alpha in painted(world) if 4.5 < y < 6.5]) == 1

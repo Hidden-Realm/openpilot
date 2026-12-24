@@ -68,7 +68,7 @@ class MapScene:
 @dataclass
 class Remembered:
   """A road drawn before. ``paint`` is how much of its paint lies on top of the road that is seen now, ``lines`` how much of
-  each painted line is there at all."""
+  each painted line is there at all, ahead and behind us."""
   scene: MapScene
   paint: float
   lines: np.ndarray

@@ -72,7 +72,8 @@ TRAIL_STEP = 3.0  # m between remembered points of the road behind
 JOIN = 18.0  # m behind the car over which the remembered road blends into what is seen now
 IN_OUR_LANE = 1.2  # m from our path that the middle of a vehicle in our way is at most
 NEVER_BLIND = 8.0  # m/s from which the driving model surely follows whatever is in front of us
-LINE_JUMP = 1.3  # m sideways between two looks at a line: it is a different line
+SAME_LINE, NEAR_BY = 1.5, 8  # m apart at most, at this column about ten meters ahead
+LINE_JUMP = 0.8  # m sideways between two looks at a line: it is a different line
 HIGHWAY = 31.0  # m/s at which the view has fully pulled back
 MOVING = 1.5  # m/s
 BRAKING = -0.6  # m/s^2, a followed car slowing more than this shows brake lights
@@ -693,6 +694,12 @@ class World:
     lines[2:4], lines[4:8], lines[8:12] = self._edges, self._lanes, further
     shown = np.empty(Trail.LINES)
     shown[:2], shown[2:4], shown[4:8], shown[8:12] = 1.0, self._edge_seen, np.clip((seen - 0.10) / 0.35, 0, 1), marks.fade[4:]
+    for outer, beyond in ((4, slice(8, 10)), (7, slice(10, 12))):
+      # The driving model and the paint reader see the same line, a little apart: the one seen better is drawn.
+      for row in range(beyond.start, beyond.stop):
+        if abs(lines[row, NEAR_BY] - lines[outer, NEAR_BY]) < SAME_LINE:
+          weak, strong = sorted((row, outer), key=lambda row: shown[row])
+          shown[weak] *= max(1.0 - 2.0 * shown[strong], 0.0)
     marks.find_between(lines[4:12, 0], shown[4:12], dt)
     kinds = np.empty(Trail.LINES)
     kinds[:2], kinds[2:4], kinds[4:12] = ROAD, EDGE, marks.kinds(seen)
