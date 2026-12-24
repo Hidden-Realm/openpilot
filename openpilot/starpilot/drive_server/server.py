@@ -40,8 +40,8 @@ GIVE_UP = 60.0  # s of not being parked after which a paused video is stopped an
 CHUNK = 1 << 20
 DOWNLOADS = 6
 PATIENCE = 600  # s a phone may stop taking bytes before the connection is dropped; it can continue later
-ELSEWHERE = ("Open this page with the phone on the comma's own hotspot. To open it on your home Wi-Fi, turn on 'PINE: Drive Downloads On Wi-Fi' on the comma, " +
-             "under Settings, Device, System, Display")
+ELSEWHERE = ("Open this page with the phone on the comma's own hotspot. To open it on your home Wi-Fi, turn on 'PINE: Drive Downloads On Wi-Fi', " +
+             "on the comma under Settings, Device, System, Display")
 FILE = re.compile(r"[A-Za-z0-9_.]{1,40}\Z")
 
 
