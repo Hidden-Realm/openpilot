@@ -50,7 +50,8 @@ Then open the road view on the car screen and press the **road button** beside t
   LTE too, and remembers roads you drive often.
 - **Runs on the comma alone.** One spare processor core. It slows down, then rests, whenever driving needs the comma. With a [Jetlink](openpilot/starpilot/models/JETLINK.md) or Chestnut
   running the driving model, PINE uses the freed graphics chip for a detector that sees farther.
-- **Keeps your drives.** `http://galaxy.local:8090` on your own Wi-Fi: every drive as video, all logs, and the 3D view side by side with the real road.
+- **Keeps your drives.** `http://galaxy.local:8090`: every drive as video, all logs, and the 3D view side by side with the real road. It opens on the comma's own
+  hotspot; for your home Wi-Fi turn on *Drive Downloads On Wi-Fi*.
   [More](openpilot/starpilot/drive_server/README.md)
 
 ## How it works
@@ -81,8 +82,8 @@ All switches are on the comma under **Settings → Device → System → Display
 - **PINE sends nothing about you to its makers.** There is no PINE server. StarPilot's crash reports and usage statistics are switched off in this fork.
 - Map requests go to Mapbox under your own key, and to the lane map archive; both can tell roughly where you are. Turn off *Mapped Roads* and downloads to stop them.
 - Uploads to comma connect or another service you pair work as in StarPilot and are up to you.
-- Drives stay on the comma. Anyone **on the same Wi-Fi** can open the drive page, as with Galaxy's own recordings: turn off *Drive Downloads On Wi-Fi* on networks you
-  share with strangers.
+- Drives stay on the comma. The drive page is closed on Wi-Fi until you turn on *Drive Downloads On Wi-Fi*; then anyone **on the same Wi-Fi** can open it, so leave it
+  off on networks you share with strangers. Galaxy's own dashcam page is StarPilot's and has its own settings.
 - Need help? The drive page's **Small log** has location, names, serial numbers and keys taken out. Look through it before you post it, and never post the other files.
 
 **Contributors:** no recordings, logs, coordinates, names, keys or addresses of anybody may enter this repository, also not in tests. Run

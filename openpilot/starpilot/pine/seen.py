@@ -109,6 +109,8 @@ class SeenThings:
     for seen in self.known.values():
       seen.present = False
     for thing in things:
+      if not all(math.isfinite(thing[key]) and abs(thing[key]) < 1e4 for key in ("x", "y", "yaw", "z", "vx", "vy")):
+        continue
       new = Seen(thing["kind"], thing["x"], thing["y"], thing["yaw"], thing["z"], thing["vx"], thing["vy"],
                  thing["lamp"], thing.get("scale", 1.0), thing["moving"])
       new.move(speed, turn, old)

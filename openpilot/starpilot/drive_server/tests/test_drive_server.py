@@ -186,10 +186,12 @@ def test_it_is_open_on_networks_shared_with_the_phone_and_no_others(monkeypatch,
   from jetlink.transport.tcp import CABLE_ADDRESS
   assert set(reach.HOTSPOTS) == {ADDRESS, TETHERING_IP_ADDRESS, CABLE_ADDRESS} and reach.NAMES == mdns.NAMES
   monkeypatch.setattr(reach, "on_wifi", lambda: ("192.168.1.23",))
+  monkeypatch.setattr(settings, "PATH", tmp_path / "pine.json")
+  assert not reach.allowed("192.168.1.23", "192.168.1.23:8090", 8090)  # a new comma
+  settings.write(drives=True)
   assert reach.allowed("192.168.1.23", "192.168.1.23:8090", 8090) and reach.allowed("192.168.1.23", "galaxy.local:8090", 8090)
   assert reach.allowed(ADDRESS, f"{ADDRESS}:8090", 8090) and reach.allowed(CABLE_ADDRESS, "galaxy-2.local:8090", 8090)
   settings.write(tmp_path / "pine.json", drives=False)  # the driver shares this Wi-Fi with strangers
-  monkeypatch.setattr(settings, "PATH", tmp_path / "pine.json")
   assert not reach.allowed("192.168.1.23", "192.168.1.23:8090", 8090) and reach.allowed(ADDRESS, f"{ADDRESS}:8090", 8090)
   settings.write(drives=True)
   assert not reach.allowed("192.168.1.23", "drives.evil.example:8090", 8090)  # a website that points at the comma

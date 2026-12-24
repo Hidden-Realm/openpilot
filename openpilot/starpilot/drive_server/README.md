@@ -17,9 +17,10 @@ A page with every recorded drive: watch it with the 3D view next to the real roa
 | The comma's hotspot | `http://172.31.254.1:8090` | Slow: the comma's radio also serves the car screen and its own Wi-Fi |
 
 Galaxy's **Routes** page has a button to it, and the page names the comma's addresses on the network it was opened on.
-**Anybody on the same network can open it**, as with Galaxy's own recordings. On a network you share with strangers, turn off
-"PINE: Drive Downloads On Wi-Fi" in the comma's display settings: the comma's hotspot and Jetlink's cable go on working. The
-page never answers on mobile data, the internet or the car's own network.
+**On Wi-Fi it is closed until you turn on "PINE: Drive Downloads On Wi-Fi"** in the comma's settings (Device, System, Display),
+because then anybody on the same network can open it. Leave it off on a network you share with strangers: the comma's hotspot and
+Jetlink's cable work without it. A comma that ran PINE before this switch existed keeps it on.
+The page never answers on mobile data, the internet or the car's own network.
 
 | Button | What it is |
 | --- | --- |

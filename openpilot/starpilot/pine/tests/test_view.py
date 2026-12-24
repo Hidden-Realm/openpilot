@@ -538,7 +538,7 @@ def test_a_drag_or_a_cancel_is_not_a_tap():
 
 def test_saved_choices_survive_damage(tmp_path):
   path = tmp_path / "deeper" / "drive_view.json"
-  rest = {"cameras": True, "larger": True, "map": True, "drives": True}
+  rest = {"cameras": True, "larger": True, "map": True, "drives": False}
   assert settings.read(path) == {"enabled": True, "shown": False, **rest}
   assert settings.write(path, enabled=False) and settings.read(path) == {"enabled": False, "shown": False, **rest}
   assert settings.write(path, shown=True) and settings.read(path) == {"enabled": False, "shown": True, **rest}
@@ -546,8 +546,20 @@ def test_saved_choices_survive_damage(tmp_path):
   for damaged in ("", "[]", '{"enabled": 0, "other": 1}', "\xff"):
     path.write_text(damaged)
     assert settings.read(path)["enabled"] is True
+    assert settings.read(path)["drives"] is False
   with pytest.raises(ValueError):
     settings.write(path, other=True)
+
+
+def test_drives_are_only_shared_on_wifi_by_who_wants_that(tmp_path):
+  path = tmp_path / "drive_view.json"
+  settings.write(path, shown=True)
+  assert settings.read(path)["drives"] is False  # a new comma: closed until it is turned on
+  settings.write(path, drives=True)
+  settings.write(path, shown=False)
+  assert settings.read(path)["drives"] is True
+  path.write_text('{"enabled": true, "shown": true, "cameras": true}')  # from before there was a choice
+  assert settings.read(path)["drives"] is True and settings.write(path, shown=False) and settings.read(path)["drives"] is True
 
 
 def test_device_setting_controls_it_only_while_parked(tmp_path):
@@ -564,7 +576,9 @@ def test_device_setting_controls_it_only_while_parked(tmp_path):
   for key, choice in settings.SWITCHES.items():
     if key != settings.KEY:
       other = next(item for item in owner.snapshot(Profile.COMPACT).rows if item.key == key)
-      assert other.value == "On" and owner.apply(row_change(other, 1)) and not settings.read(tmp_path / "drive_view.json")[choice]
+      before = settings.DEFAULT[choice]
+      assert other.value == ("On" if before else "Off") and owner.apply(row_change(other, 1))
+      assert settings.read(tmp_path / "drive_view.json")[choice] is not before
   assert owner.apply(row_change(row(), 1)) and row().value == "Off"
   assert json.loads((tmp_path / "drive_view.json").read_text())["enabled"] is False
   request = row_change(row(), 1)

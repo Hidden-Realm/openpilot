@@ -688,3 +688,12 @@ def test_oncoming_traffic_keeps_to_its_side_of_the_yellow_line_unless_it_is_sure
   assert drawn(3.4) == 3.4  # already there
   assert drawn(0.5) == 0.5 and drawn(2.0, x=8.0) == 2.0  # in our way: drawn where it is
   assert drawn(2.4, yaw=0.0) == 2.4 and drawn(2.4, line=None) == 2.4  # one that changes lanes, and no yellow line
+
+
+def test_a_report_with_a_broken_number_loses_that_thing_only():
+  good = {"id": 1, "kind": "car", "x": 20.0, "y": 3.0, "yaw": 0.0, "z": 0.0, "vx": 5.0, "vy": 0.0, "lamp": "", "moving": True}
+  things = [good] + [good | {"id": 2 + index, key: value} for index, (key, value) in enumerate(
+    (key, value) for key in ("x", "y", "yaw", "z", "vx", "vy") for value in (math.nan, math.inf, -1e9))]
+  seen = SeenThings()
+  seen.report(things, 0.1, 10.0, 0.0)
+  assert list(seen.known) == [1]
