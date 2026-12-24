@@ -690,6 +690,17 @@ def test_oncoming_traffic_keeps_to_its_side_of_the_yellow_line_unless_it_is_sure
   assert drawn(2.4, yaw=0.0) == 2.4 and drawn(2.4, line=None) == 2.4  # one that changes lanes, and no yellow line
 
 
+def test_a_doubtful_vehicle_is_left_out_but_not_a_doubtful_person():
+  from openpilot.starpilot.pine.sense.detector import anchors
+  shape = (256, 640)
+  parts, grid = layout(1928, 1208, (964, 604), shape, False), anchors(shape)
+  output = np.zeros((len(grid[0]), 12), np.float32)
+  for cell, column, sure in ((500, 0, 0.35), (900, 2, 0.35), (1300, 2, 0.6), (1700, 6, 0.35)):
+    output[cell, 2:5], output[cell, 5 + column] = (1.0, 1.0, 1.0), sure
+  assert sorted(found.kind for found in read_boxes(output, grid, parts, 0.30, 0.42)) == ["car", "light", "person"]
+  assert len(read_boxes(output, grid, parts, 0.30)) == 4
+
+
 def test_a_report_with_a_broken_number_loses_that_thing_only():
   good = {"id": 1, "kind": "car", "x": 20.0, "y": 3.0, "yaw": 0.0, "z": 0.0, "vx": 5.0, "vy": 0.0, "lamp": "", "moving": True}
   things = [good] + [good | {"id": 2 + index, key: value} for index, (key, value) in enumerate(

@@ -4,7 +4,7 @@
 
 | File | Comes from | Changes made here |
 | --- | --- | --- |
-| `yolox_nano.onnx` | YOLOX-Nano | input 256 x 640 instead of 416 x 416, trained further as described below |
+| `yolox_nano.onnx` | YOLOX-Nano | input 256 x 640 instead of 416 x 416, hard-swish instead of SiLU, smaller pooling steps in place of large ones, 7 kinds instead of 80, trained further as described below |
 | `yolox_s.onnx` | YOLOX-S | input 320 x 800 instead of 640 x 640, trained further, weights stored in half precision |
 | `faces.onnx` | made for this view | input 64 x 64 |
 
@@ -14,16 +14,17 @@ YOLOX is by Megvii, release 0.1.1rc0, copyright (c) 2021-2022 Megvii Inc. Source
 
 Input: BGR, 0 to 255, height by width as above. The narrow camera's picture fills the upper three quarters; the strip
 around the horizon, at twice the size, the rest (`detector.layout`). The wide camera's picture fills all of it. Output: one
-row per grid cell with box center and size in grid cells, objectness and 80 class scores in COCO's order.
+row per grid cell with box center and size in grid cells, objectness and class scores: 80 in COCO's order, or for `yolox_nano`
+those of person, bicycle, car, motorcycle, bus, truck and traffic light.
 
-Megvii's weights, trained on COCO, were trained further on about 2900 pictures of comma10k, from both the narrow and the
-wide camera, in the same layout. The boxes to learn from were made by D-FINE-L, a much larger detector. On 250 other
+Megvii's weights, trained on COCO, were trained further on pictures of comma10k, from both the narrow and the wide camera, in
+the same layout: about 2900 for `yolox_s` and 4400 for `yolox_nano`, which at the end saw those with people and two-wheelers more often. The boxes to learn from were made by D-FINE-L, a much larger detector. On 250 other
 pictures (130 for the larger one), at a score where 80% of its boxes are right, each finds this share of the vehicles:
 
 | | narrow camera | farthest cars (under 14 points tall) | wide camera |
 | --- | --- | --- | --- |
 | `yolox_nano`, as released | 45% | 22% | 33% |
-| `yolox_nano`, trained further | 70% | 56% | 55% |
+| `yolox_nano`, trained further | 73% | 60% | 59% |
 | `yolox_s`, as released | 64% | 43% | 44% |
 | `yolox_s`, trained further | 80% | 71% | 60% |
 

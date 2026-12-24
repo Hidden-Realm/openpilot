@@ -19,6 +19,7 @@ ASSETS = Path(__file__).with_name("assets")
 KINDS = {0: "person", 1: "bicycle", 2: "car", 3: "motorcycle", 5: "bus", 7: "truck", 9: "light"}
 COLUMNS = np.array(tuple(KINDS))
 NAMES = tuple(KINDS.values())
+IS_VEHICLE = np.array([name in ("car", "bus", "truck") for name in NAMES])
 STRIDES = (8, 16, 32)
 OVERLAP = 0.5
 
@@ -104,15 +105,16 @@ def anchors(shape: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
   return np.concatenate(cells).astype(np.float32), np.concatenate(scales).astype(np.float32)
 
 
-def read_boxes(output: np.ndarray, grid, parts: list[Part], least: float) -> list[Found]:
-  """The network's raw numbers as boxes in the full picture, the best of each overlapping group."""
+def read_boxes(output: np.ndarray, grid, parts: list[Part], least: float, vehicle: float = 0.0) -> list[Found]:
+  """The network's raw numbers as boxes in the full picture, the best of each overlapping group. ``least`` is how sure it must be,
+  and ``vehicle`` how sure of a vehicle: there are many, and a wrong one is worse than one that is found a moment later."""
   cells, scales = grid
   output = np.asarray(output, np.float32).reshape(len(cells), -1)
   kinds = output[:, 5:] if output.shape[1] == 5 + len(NAMES) else output[:, 5 + COLUMNS]  # trained for these kinds alone, or all of COCO's
   score = kinds * output[:, 4:5]
   kind = score.argmax(axis=1)
   best = score[np.arange(len(score)), kind]
-  keep = np.flatnonzero(best > least)
+  keep = np.flatnonzero(best > np.where(IS_VEHICLE[kind], max(least, vehicle), least))
   if not len(keep) or not np.isfinite(output[keep]).all():
     return []
   center = (output[keep, :2] + cells[keep]) * scales[keep]
@@ -162,7 +164,7 @@ def _join(first, last, kind, best, middle, parts: list[Part]):
 
 class YoloCpu:
   SHAPE = (256, 640)
-  LEAST = 0.30
+  LEAST, VEHICLE = 0.30, 0.46
   name = "comma"
 
   def __init__(self, path: Path = ASSETS / "yolox_nano.onnx"):
@@ -177,7 +179,7 @@ class YoloCpu:
     height, width = y.shape
     parts = layout(width, height, far, self.SHAPE, twice)
     self._net.setInput(shrink(y, uv, parts, self.SHAPE).transpose(2, 0, 1)[None].astype(np.float32))
-    return read_boxes(self._net.forward(), self._grid, parts, self.LEAST), looked(parts)
+    return read_boxes(self._net.forward(), self._grid, parts, self.LEAST, self.VEHICLE), looked(parts)
 
   def close(self) -> None:
     self._net = None

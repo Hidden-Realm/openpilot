@@ -77,6 +77,21 @@ The code lives in [`openpilot/starpilot/pine`](openpilot/starpilot/pine/__init__
 All switches are on the comma under **Settings → Device → System → Display**: *PINE 3D Road View*, *Find Traffic & Lane Markings*, *Mapped Roads*, *Larger Detector With Jetlink* and
 *Drive Downloads On Wi-Fi*.
 
+## How well it sees
+
+Measured on comma's public example drives and set-aside pictures of comma10k, by day and by night, against a detector some 30 times as large that is far too slow for
+the comma. No picture from anybody's car was used, neither here nor to train it.
+
+| | The comma alone |
+| --- | --- |
+| Vehicles found in one picture of the narrow camera, when 80 % of what it says is right | 73 % (92 % of those near) |
+| The same in the wide camera | 59 % |
+| Vehicles in the 3D view that are where the large detector has one | 81 % |
+| Vehicles in the 3D view with nothing there at all | about 5 % |
+| Moments in which a lane line is drawn double | about 1 % |
+
+The rest are real vehicles, drawn some way off. That is what one camera without depth can do; it is a picture for your eyes and never steers or brakes.
+
 ## Your privacy
 
 - **PINE sends nothing about you to its makers.** There is no PINE server. StarPilot's crash reports and usage statistics are switched off in this fork.
