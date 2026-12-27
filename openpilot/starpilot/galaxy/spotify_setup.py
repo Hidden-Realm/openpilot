@@ -18,12 +18,14 @@ from pathlib import Path
 from typing import BinaryIO
 
 from openpilot.starpilot.soloist import backend, credentials, package, preferences
+from openpilot.starpilot.soloist.library import REDIRECT
 from openpilot.starpilot.soloist.phone_audio import A2DP_SOURCE
 from openpilot.starpilot.soloist.paths import CONTROL_SOCKET, Layout, private_dir
 
 LINKS = {
   'download': package.DOWNLOAD_PAGE,
   'key': 'https://developer.spotify.com/dashboard/soloist',
+  'app': 'https://developer.spotify.com/dashboard/create',
   'help': 'https://developer.spotify.com/documentation/soloist/tutorials/getting-started',
 }
 
@@ -99,6 +101,7 @@ class SpotifySetup:
       'enabled': self.layout.enabled_flag.exists(), 'parked': self.parked(),
       'release': package.release_status(self.layout), 'keyPresent': credentials.present(self.layout),
       'audioReady': backend.bundle_ready(),
+      'account': {'signedIn': self.layout.account.exists(), 'redirect': REDIRECT},
       'preferences': prefs.public(), 'devices': devices, 'service': self._service(),
       'import': self.job.status(), 'maxUploadBytes': package.MAX_UPLOAD_BYTES, 'archiveName': package.ARCHIVE_NAME,
       'cacheChoices': list(preferences.CACHE_CHOICES), 'links': LINKS,
@@ -246,6 +249,25 @@ class SpotifySetup:
       raise SetupRejected(str(error)) from error
     return {'ok': True}
 
+  def account(self, session: tuple, action: object, value: object) -> dict:
+    """The sign-in that lets the car screen list the owner's playlists. Nothing here returns what it leaves on the comma."""
+    self._require_session(session)
+    if action not in ('begin', 'finish', 'forget') or not isinstance(value, str) or len(value) > 4096:
+      raise SetupRejected('Invalid Spotify sign-in')
+    if not self.client.available:
+      if action == 'forget':
+        self.layout.account.unlink(missing_ok=True)
+        return self.status(session)
+      raise SetupRejected('Turn on Spotify on this page first')
+    try:
+      result = SpotifyClient(self.client.path, 15.0).call('account', action=action, value=value) if isinstance(self.client, SpotifyClient) else \
+        self.client.call('account', action=action, value=value)
+    except (OSError, ValueError) as error:
+      raise SetupRejected('Spotify isn’t responding') from error
+    except RuntimeError as error:
+      raise SetupRejected(str(error)) from error
+    return {**self.status(session), **({'signInUrl': result['url']} if 'url' in result else {})}
+
   def maintenance(self, session: tuple, action: str) -> dict:
     self._require_session(session)
     if action not in ('reset_session', 'clear_cache', 'remove_key'):
@@ -263,6 +285,8 @@ class SpotifySetup:
       shutil.rmtree(self.layout.cache, ignore_errors=True)
       if action == 'reset_session':
         shutil.rmtree(self.layout.state, ignore_errors=True)
+        self.layout.account.unlink(missing_ok=True)
+        self.layout.recent.unlink(missing_ok=True)
     return self.status(session)
 
   def remove(self, session: tuple, *, wait: float = 12.0) -> dict:

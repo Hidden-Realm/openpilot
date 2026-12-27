@@ -2,6 +2,7 @@ import http.client
 import io
 import json
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -320,3 +321,22 @@ def test_mute_comma_alerts_saves_while_driving_and_defaults_on_old_config(owner)
   del raw['mute_comma_alerts']
   layout.config.write_text(json.dumps(raw))
   assert preferences.load(layout).mute_comma_alerts is False
+
+
+def test_the_sign_in_for_playlists_goes_through_the_supervisor_and_is_never_returned(owner):
+  owner, _, _, _ = owner
+  calls = []
+  owner.client = SimpleNamespace(available=True, call=lambda command, **payload: calls.append((command, payload)) or (
+    {'ok': True, 'url': 'https://accounts.spotify.com/authorize?x'} if command == 'account' and payload['action'] == 'begin' else {'ok': True, 'status': None}))
+  assert owner.account(SESSION, 'begin', 'a' * 32)['signInUrl'].startswith('https://accounts.spotify.com/')
+  assert ('account', {'action': 'begin', 'value': 'a' * 32}) in calls
+  owner.layout.account.parent.mkdir(parents=True, exist_ok=True)
+  owner.layout.account.write_text('{"clientId": "x", "refresh": "private"}')
+  status = owner.account(SESSION, 'finish', 'http://127.0.0.1:8321/callback?code=1')
+  assert status['account']['signedIn'] is True and 'private' not in json.dumps(status)
+  with pytest.raises(SetupRejected):
+    owner.account(SESSION, 'refresh', '')
+  owner.client.available = False
+  with pytest.raises(SetupRejected):
+    owner.account(SESSION, 'begin', 'a' * 32)
+  assert owner.account(SESSION, 'forget', '')['account']['signedIn'] is False

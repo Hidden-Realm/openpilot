@@ -67,6 +67,12 @@ def pill_place(viewport: tuple[float, float]) -> Box:
   return (width - PILL[0]) / 2, height - BORDER - 12 - PILL[1], *PILL
 
 
+def cleared(document: dict) -> dict:
+  """A layout with nothing in it, for the player."""
+  layout = {key: {**placed, "enabled": False} if isinstance(placed, dict) else placed for key, placed in document["layouts"]["large"].items()}
+  return {**document, "layouts": {**document["layouts"], "large": layout}}
+
+
 def arranged(document: dict, viewport: tuple[float, float]) -> dict:
   """The layout for the 3D view. ``document`` is not changed."""
   layout = document["layouts"]["large"]

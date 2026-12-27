@@ -123,7 +123,7 @@ def test_player_state_normalizes_untrusted_events():
                'options': {'shuffle': True, 'repeat': 'context'},
                'available_actions': {'pause': {}, 'skip_next': {}, 'seek_forward': {'step_ms': 15000}, 'bogus': {}}})
   value = state.value
-  assert value['track'] == {'title': 'My Song', 'artists': 'A, B', 'album': 'Album', 'artwork': 'https://i.scdn.co/image/x',
+  assert value['track'] == {'uri': '', 'title': 'My Song', 'artists': 'A, B', 'album': 'Album', 'artwork': 'https://i.scdn.co/image/x',
                             'kind': 'track', 'durationMs': 210000}
   assert value['actions'] == ['pause', 'skip_next'] and value['shuffle'] and value['repeat'] == 'context'
   state.apply({'type': 'volume_changed', 'volume': 900})

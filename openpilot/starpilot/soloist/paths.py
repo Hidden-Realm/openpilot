@@ -30,6 +30,10 @@ class Layout:
   @property
   def api_key(self) -> Path: return self.root / 'secrets' / 'api_key'
   @property
+  def account(self) -> Path: return self.root / 'secrets' / 'account.json'
+  @property
+  def recent(self) -> Path: return self.root / 'recent.json'
+  @property
   def state(self) -> Path: return self.root / 'state'
   @property
   def cache(self) -> Path: return self.root / 'cache'

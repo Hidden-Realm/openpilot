@@ -93,6 +93,11 @@ def native_dependencies():
   from openpilot.starpilot.system.starport.projection_now_playing import ProjectionNowPlayingFeed
   from openpilot.starpilot.system.starport.media_audio import music_control
   from openpilot.starpilot.pine.view import PineView
+
+  def pine_music(card, control, viewport):
+    from openpilot.starpilot.pine.music import Music
+    from openpilot.starpilot.system.starport.projection_music import MusicFeed
+    return Music(card, MusicFeed(), control, viewport)
   from openpilot.starpilot.models.jetlink_status import JetlinkStatusFeed
   from openpilot.starpilot.ui.onroad_jetlink import gpu_inputs
 
@@ -155,7 +160,7 @@ def native_dependencies():
                          alert=OnroadAlert, alert_size=AlertSize, map_overlay=live_overlay, map_feed=MapFeed,
                          favorites=ProjectionFavorites, standby_logo=standby_logo, now_playing_feed=ProjectionNowPlayingFeed,
                          now_playing_control=music_control, jetlink_feed=JetlinkStatusFeed, gpu_inputs=gpu_inputs,
-                         pine=PineView)
+                         pine=PineView, pine_music=pine_music)
 
 
 class ProjectionOnroad:
@@ -221,6 +226,9 @@ class ProjectionOnroad:
       if getattr(native, 'pine', None) is not None:
         self.pine = native.pine(native, viewport, render_size=render_size, fonts=self.fonts)
         self._resources.callback(self.pine.close)
+        if self.now_playing_feed is not None and getattr(native, 'pine_music', None) is not None:
+          self.pine.music = native.pine_music(self.onroad.now_playing, native.now_playing_control, viewport)
+          self._resources.callback(self.pine.music.close)
       self.onroad.projection_exit_layer = self._corner_buttons
       self.monitor = native.monitor(native.profile.LARGE)
       self._monitor_pair = None
@@ -379,7 +387,10 @@ class ProjectionOnroad:
       self.pine.prepare(self._state)
     if self.now_playing_feed is not None:
       placed = (self.customization or {}).get('widgets', {}).get('now_playing', {})
-      self.now_playing_feed.set_enabled(bool(placed.get('enabled')))
+      pill = self.pine is not None and self.pine.music is not None and self.pine.showing and self.native.ui_state.started
+      if self.pine is not None and self.pine.music is not None:
+        self.pine.music.feed.set_enabled(pill)
+      self.now_playing_feed.set_enabled(bool(placed.get('enabled')) or pill)
       self.onroad.now_playing.track = self.now_playing_feed.snapshot()
       self.onroad.now_playing.artwork = self.now_playing_feed.artwork()
     if self.jetlink_feed is not None:

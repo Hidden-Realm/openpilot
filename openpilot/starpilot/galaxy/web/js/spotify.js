@@ -262,6 +262,7 @@ export const SpotifyPage = {
     setup: null, busy: false, error: "", uploadProgress: null, now: Date.now(),
     installOpen: false, removeOpen: false, removeKeyOpen: false, resetOpen: false, showSetup: false, downloadStarted: false,
     archiveFile: null, archiveMagicError: "", archiveChecking: false, archiveSelection: 0, installAttempted: false, installBaseline: null,
+    clientId: "", signInUrl: "", signInAddress: "",
     keyValue: "", keyEditing: false, nameValue: "", pauseDraft: null, skipDraft: null, alertVolumeDraft: null, duckLevelDraft: null,
   }),
   mounted() {
@@ -274,7 +275,7 @@ export const SpotifyPage = {
   beforeUnmount() {
     document.removeEventListener("visibilitychange", this.visibility)
     clearInterval(this.clock)
-    this.keyValue = ""
+    this.keyValue = this.signInUrl = this.signInAddress = ""
     this.feed?.stop()
   },
   watch: {
@@ -336,6 +337,8 @@ export const SpotifyPage = {
     checks() { return installChecks(this.setup?.import) },
     problem() { return importProblem(this.setup?.import) },
     keyValid() { return /^[A-Za-z0-9._~+/=-]{16,256}$/.test(this.keyValue.trim()) },
+    clientIdValid() { return /^[0-9a-f]{32}$/i.test(this.clientId.trim()) },
+    signInAddressValid() { return /^http:\/\/127\.0\.0\.1\S*[?&]code=/.test(this.signInAddress.trim()) },
     nameValid() { return /^[^\x00-\x1f\x7f]{1,40}$/.test(this.nameValue.trim()) },
     outputChoices() {
       return this.deviceChoices.filter((choice) => choice.audioSink)
@@ -357,6 +360,19 @@ export const SpotifyPage = {
       const result = await this.feed.post("./api/spotify/key", { key })
       if (result) this.keyEditing = false
     },
+    async beginSignIn() {
+      if (!this.clientIdValid || this.busy) return
+      const result = await this.feed.post("./api/spotify/account", { action: "begin", value: this.clientId.trim() })
+      const url = result?.signInUrl
+      if (typeof url === "string" && url.startsWith("https://accounts.spotify.com/")) this.signInUrl = url
+    },
+    async finishSignIn() {
+      if (!this.signInAddressValid || this.busy) return
+      const result = await this.feed.post("./api/spotify/account", { action: "finish", value: this.signInAddress.trim() }, 20000)
+      this.signInAddress = ""
+      if (result?.account?.signedIn) this.signInUrl = this.clientId = ""
+    },
+    signOut() { return this.feed.post("./api/spotify/account", { action: "forget" }) },
     removeKey() { this.removeKeyOpen = false; return this.feed.post("./api/spotify/maintenance", { action: "remove_key" }) },
     chooseSource(source) { return this.feed.post("./api/spotify/preferences", { source }) },
     choosePhone(event) { return this.feed.post("./api/spotify/preferences", { phoneAddress: event.target.value }) },
@@ -666,6 +682,41 @@ export const SpotifyPage = {
         </li>
       </ol>
 
+      <section v-if="setup?.account && !phoneSource && setupDone" class="gx-card gx-settings__section" aria-labelledby="gx-spotify-lists-title">
+        <div class="gx-section__header"><i class="bi bi-music-note-list" aria-hidden="true"></i><span id="gx-spotify-lists-title" class="gx-section__title">Playlists on the Car Screen</span></div>
+        <div v-if="setup.account.signedIn" class="gx-row">
+          <div class="gx-row__info">
+            <span class="gx-row__label">Signed in</span>
+            <span class="gx-row__desc">The music player in PINE shows your playlists and liked songs.</span>
+          </div>
+          <button type="button" class="gx-btn gx-btn--tonal" :disabled="busy" @click="signOut">Sign Out</button>
+        </div>
+        <div v-else class="gx-row gx-row--stack">
+          <span class="gx-row__desc">PINE’s music player always shows what plays, what comes next and what you played before. To pick from all your playlists and liked songs too, sign in once. Spotify asks each person to do this with an app of their own; it is free with Premium and takes two minutes.</span>
+          <ol class="gx-note">
+            <li>Open <a class="gx-link" :href="setup.links.app" target="_blank" rel="noopener noreferrer">Create app</a> on Spotify’s developer page. Give it any name and description, tick <strong>Web API</strong>, and enter this redirect address exactly: <code translate="no">{{ setup.account.redirect }}</code></li>
+            <li>Save, copy the app’s <strong>Client ID</strong> and paste it here.</li>
+          </ol>
+          <form class="gx-stack" @submit.prevent="beginSignIn">
+            <label class="gx-stack"><span>Client ID</span>
+              <input class="gx-field" type="text" v-model="clientId" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="64" /></label>
+            <button type="submit" class="gx-btn gx-btn--tonal" :disabled="!clientIdValid || busy || !setup.enabled">Continue</button>
+          </form>
+          <template v-if="signInUrl">
+            <ol class="gx-note" start="3">
+              <li><a class="gx-link" :href="signInUrl" target="_blank" rel="noopener noreferrer">Sign in to Spotify</a> and agree. Your browser then opens a page that does not load. That is right.</li>
+              <li>Copy the whole address of that page, starting with <code translate="no">http://127.0.0.1</code>, and paste it here.</li>
+            </ol>
+            <form class="gx-stack" @submit.prevent="finishSignIn">
+              <label class="gx-stack"><span>Address of the page that did not load</span>
+                <input class="gx-field" type="text" v-model="signInAddress" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="4096" /></label>
+              <button type="submit" class="gx-btn" :disabled="!signInAddressValid || busy">Finish</button>
+            </form>
+          </template>
+          <small class="gx-note">The sign-in stays on this comma. It may read your playlists and liked songs and start music, nothing else.</small>
+        </div>
+      </section>
+
       <section v-if="setup && !phoneSource && (setupDone ? showSetup : setup.release.installed)" class="gx-card gx-settings__section" aria-labelledby="gx-spotify-manage-title">
         <div class="gx-section__header"><i class="bi bi-hdd-stack" aria-hidden="true"></i><span id="gx-spotify-manage-title" class="gx-section__title">Storage &amp; Account</span></div>
         <div class="gx-row">
@@ -730,7 +781,7 @@ export const SpotifyPage = {
       <GxConfirmDialog v-if="removeKeyOpen && setup" labelledby="gx-spotify-remove-key-title" title="Remove API key?" question="Spotify stops working on this comma until you save a key again." confirm-label="Remove" @cancel="removeKeyOpen = false" @confirm="removeKey" />
       <GxDialog v-if="removeOpen && setup" labelledby="gx-spotify-remove-title" describedby="gx-spotify-remove-body" alert @close="removeOpen = false">
         <div><h3 id="gx-spotify-remove-title">Remove Spotify?</h3>
-          <p id="gx-spotify-remove-body">This stops music and deletes Soloist, your API key, your Spotify sign-in and the music cache from this comma. Your Bluetooth devices and StarPort setup stay as they are.</p></div>
+          <p id="gx-spotify-remove-body">This stops music and deletes Soloist, your API key, your Spotify sign-ins, what you played and the music cache from this comma. Your Bluetooth devices and StarPort setup stay as they are.</p></div>
         <template #actions>
           <button type="button" class="gx-btn gx-btn--text" @click="removeOpen = false">Cancel</button>
           <button type="button" class="gx-btn gx-btn--danger" @click="removeAll">Remove</button>

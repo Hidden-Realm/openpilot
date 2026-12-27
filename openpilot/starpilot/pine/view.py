@@ -26,6 +26,7 @@ NOTICE_NS = 8_000_000_000
 AGAIN = 2.0  # s after an error until it is started again
 TRIES, TRIES_WITHIN = 3, 60.0  # errors in so many seconds after which it stays off
 SIGNS_EVERY = 0.2  # s between looks at the messages about signs
+AWAY = 2.0  # s behind the music player after which the world is built anew
 TELLS = 60.0  # s between two notes about how fast it is
 READER_WAITS = 2.0  # s after the view opens before the camera reader starts loading
 
@@ -87,7 +88,8 @@ class PineView:
     self._vasm_second = -1
     self._occupied: tuple = ()
     self._occupied_for = None
-    self._arranged = self._arranged_from = None
+    self._arranged = self._arranged_from = self._cleared = None
+    self.music = None  # the pill and the player (music.py), where the screen has music
 
   # Switching
 
@@ -122,6 +124,8 @@ class PineView:
     self.unload()
     self._errors = [at for at in self._errors if now - at < TRIES_WITHIN] + [now]
     self._again = now + AGAIN
+    if self.playing:
+      self.music.close_player()
     if len(self._errors) >= TRIES:
       self._failed = True
       self.notice = FAILED, int(now * 1e9) + NOTICE_NS, reason[:REASON_LENGTH]
@@ -194,6 +198,12 @@ class PineView:
     if not self.active or not ui.started or now < self._again:
       if self._renderer is not None:
         self.unload()
+      return
+    if self._renderer is not None and self.playing:
+      self._sense(now)  # the camera reader goes on, so that everything is there on the way back
+      if self._last is not None and now - self._last > AWAY:
+        self._world, self._last = type(self._world)(), None
+        self._world.orbit = self.orbit
       return
     if self._renderer is not None and not self.pace.due(now):
       return  # the last picture stays for this frame
@@ -285,6 +295,8 @@ class PineView:
     """Put the finished picture on the screen; False leaves the camera view to draw as usual."""
     if not self.showing:
       return False
+    if self.playing:
+      return True  # the player comes with the buttons, over everything
     rl, (width, height) = self.native.rl, self.render_size
     texture = rl.Texture(self._texture, width, height, 1, 7)
     rl.draw_texture_pro(texture, rl.Rectangle(0, 0, width, -height), rl.Rectangle(0, 0, *self.viewport), rl.Vector2(0, 0), 0.0, rl.WHITE)
@@ -295,12 +307,26 @@ class PineView:
     """Whether the next frame shows a finished picture of it."""
     return bool(self._texture) and self.active
 
+  @property
+  def playing(self) -> bool:
+    """Whether the music player covers it."""
+    return self.music is not None and self.music.open
+
   def arrange(self, customization: dict) -> dict:
     """The driver's layout as it is drawn over the 3D view (arrange.py), worked out once per saved layout."""
     if customization is not self._arranged_from:
-      from openpilot.starpilot.pine.arrange import arranged
-      self._arranged, self._arranged_from = arranged(customization, self.viewport), customization
-    return self._arranged
+      from openpilot.starpilot.pine.arrange import arranged, cleared
+      self._arranged, self._cleared, self._arranged_from = arranged(customization, self.viewport), cleared(customization), customization
+    return self._cleared if self.playing else self._arranged
+
+  def _play(self, draw: Callable[[], None]) -> None:
+    """Music is never worth the picture of the road: after an error there is none until the next connection."""
+    try:
+      draw()
+    except Exception as error:
+      self.report(f"pine: music: {type(error).__name__}: {error}")
+      self.music.close_player()
+      self.music = None
 
   # The button
 
@@ -338,7 +364,13 @@ class PineView:
     return self._jetlink.snapshot()
 
   def draw_button(self, state) -> None:
+    if self.playing:
+      self.at = self.angle_at = self.map_at = None
+      self._play(lambda: self.music.draw_player(state))
+      return
     self.draw_badge(state)
+    if self.music is not None and self.showing and state.alert.size == "none":
+      self._play(self.music.draw_pill)
     if not self.enabled:
       self.at = self.angle_at = None
       return
@@ -355,6 +387,8 @@ class PineView:
 
   def touch(self, kind: str, x: float, y: float) -> bool:
     """The buttons; True while one of them owns the gesture."""
+    if self.music is not None and self.showing and self.music.touch(kind, x, y):
+      return True
     return (self.button.touch(kind, x, y, self.at) or self.angle.touch(kind, x, y, self.angle_at) or
             self.map_switch.touch(kind, x, y, self.map_at))
 
@@ -366,6 +400,8 @@ class PineView:
     return self.orbit.drag(kind, x, y, self.viewport)
 
   def cancel_touch(self) -> None:
+    if self.music is not None:
+      self.music.cancel()
     self.button.cancel()
     self.angle.cancel()
     self.map_switch.cancel()
@@ -375,5 +411,7 @@ class PineView:
     """Parked: no button and nothing loaded."""
     self.at = self.angle_at = self.map_at = None
     self.cancel_touch()
+    if self.playing:
+      self.music.close_player()
     if self._renderer is not None:
       self.unload()

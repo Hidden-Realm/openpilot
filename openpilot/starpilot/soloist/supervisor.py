@@ -23,6 +23,8 @@ from pathlib import Path
 from openpilot.starpilot.soloist import backend, bluealsa_runtime, bugsink_report, credentials, package, preferences, phone_audio
 from openpilot.starpilot.soloist import now_playing as now_playing_module
 from openpilot.starpilot.soloist.client import PlayerClient
+from openpilot.starpilot.soloist.library import Library, Refused
+from openpilot.starpilot.soloist.library import entry as listed
 from openpilot.starpilot.soloist.paths import CONTROL_SOCKET, Layout, private_dir
 from openpilot.starpilot.system import netwatch
 
@@ -178,6 +180,7 @@ class Supervisor:
     self.car_was_on = False
     self.phone_parked = False
     self.make_client = make_client or (lambda data: PlayerClient(data))
+    self.library = Library(self.layout)
     self.server: subprocess.Popen | None = None
     self.player: subprocess.Popen | None = None
     self.client: PlayerClient | None = None
@@ -246,6 +249,11 @@ class Supervisor:
       os.replace(temporary, self.layout.status)
     except OSError:
       pass
+
+  def _changed(self) -> None:
+    if (client := self.client) is not None:
+      self.library.recent.note(client.snapshot())
+    self.publish()
 
   # ---- children -------------------------------------------------------------------------------------
   def _record(self, stream, label: str) -> None:
@@ -505,7 +513,7 @@ class Supervisor:
       return
     self.launched, self.started_at, self.answered, self.last_playing = launch_key, now, False, False
     self.client = self.make_client(self.layout.state)
-    self.client.on_change = self.publish
+    self.client.on_change = self._changed
     self.client.start()
     self._set('running')
 
@@ -637,6 +645,12 @@ class Supervisor:
         action = 'pause' if client.snapshot().get('status') == 'playing' else 'play'
       client.send(action, args)
       return {'ok': True}
+    if command == 'library':
+      return self._show(request)
+    if command == 'open':
+      return self._open(request)
+    if command == 'account':
+      return self._account(request)
     if command == 'prepare_phone_pairing':
       # A phone only offers the comma as an audio output if the receiving profile is advertised when it pairs.
       with self.lock:
@@ -655,6 +669,7 @@ class Supervisor:
         self.login_failures = 0
         shutil.rmtree(self.layout.state, ignore_errors=True)
         shutil.rmtree(self.layout.cache, ignore_errors=True)
+        self.library.forget()
       return {'ok': True}
     if command == 'clear_cache':
       with self.lock:
@@ -662,6 +677,53 @@ class Supervisor:
         shutil.rmtree(self.layout.cache, ignore_errors=True)
       return {'ok': True}
     return {'ok': False, 'error': 'Unknown command'}
+
+
+  def _show(self, request: dict) -> dict:
+    """A list for the car screen."""
+    client = self.client
+    if self.phone_prefs is not None or client is None:
+      return {'ok': False, 'error': 'Choose songs on your phone' if self.phone_prefs is not None else 'Spotify isn’t running'}
+    if request.get('section') == 'queue':
+      client.send('queue', {})
+      items = [found for song in client.queue() if (found := listed(song['uri'], song['title'], song['artists'], song['artwork']))]
+      return {'ok': True, 'state': 'ready', 'message': '', 'items': items, 'more': False, 'signedIn': self.library.account.signed_in}
+    try:
+      return {'ok': True, **self.library.show(request.get('section'), request.get('uri', ''), request.get('page', 0))}
+    except ValueError as error:
+      return {'ok': False, 'error': str(error)}
+
+  def _open(self, request: dict) -> dict:
+    """Play something from a list: ``within`` is the list a song goes on with, if any."""
+    client, uri, within = self.client, request.get('uri'), request.get('within', '')
+    if client is None or not isinstance(uri, str) or not isinstance(within, str) or listed(uri, 'x') is None:
+      return {'ok': False, 'error': 'Spotify isn’t running' if client is None else 'Unknown song'}
+
+    def play() -> None:
+      if not within or not self.library.play(uri, within, client.snapshot().get('deviceName', '')):
+        client.send('open', {'uri': uri})
+    if within:
+      threading.Thread(target=play, name='spotify_open', daemon=True).start()  # over the network
+    else:
+      play()
+    return {'ok': True}
+
+  def _account(self, request: dict) -> dict:
+    account, action = self.library.account, request.get('action')
+    try:
+      if action == 'begin':
+        return {'ok': True, 'url': account.begin(request.get('value'))}
+      if action == 'finish':
+        account.finish(request.get('value'))
+      elif action == 'forget':
+        self.library.sign_out()
+      elif action != 'status':
+        return {'ok': False, 'error': 'Unknown command'}
+    except Refused as error:
+      return {'ok': False, 'error': str(error)}
+    except OSError:
+      return {'ok': False, 'error': 'The comma could not reach Spotify'}
+    return {'ok': True, **account.public()}
 
 
 def serve(supervisor: Supervisor, path: str = CONTROL_SOCKET, stop: threading.Event | None = None) -> None:

@@ -1902,7 +1902,7 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
                       '/api/starport/logs/send', '/api/logs/stage',
                       '/api/starport/pairing/response', '/api/starport/pairing/cancel', '/api/starport/pairing/select',
                       '/api/spotify/enable', '/api/spotify/key', '/api/spotify/preferences', '/api/spotify/test-alert',
-                      '/api/spotify/control', '/api/spotify/maintenance',
+                      '/api/spotify/control', '/api/spotify/maintenance', '/api/spotify/account',
                       '/api/ui/layout', '/api/ui/layout/preview', '/api/favorites/slots',
                       '/api/maps/start', '/api/maps/cancel',
                         '/api/bluetooth/action', '/api/bluetooth/uniden', '/api/controllers/action',
@@ -2860,6 +2860,8 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
             result = owner.control(identity, payload['action'], payload.get('args', {}))
           elif path == '/api/spotify/maintenance' and type(payload) is dict and set(payload) == {'action'}:
             result = owner.maintenance(identity, payload['action'])
+          elif path == '/api/spotify/account' and type(payload) is dict and set(payload) in ({'action'}, {'action', 'value'}):
+            result = owner.account(identity, payload['action'], payload.get('value', ''))
           else:
             self.json(400, {'error': 'Invalid Spotify request'})
             return

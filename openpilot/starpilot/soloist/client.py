@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import queue
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -20,6 +21,8 @@ ARTWORK_HOSTS = ('i.scdn.co', 'mosaic.scdn.co', 'image-cdn-ak.spotifycdn.com', '
 STATUSES = ('idle', 'playing', 'paused', 'buffering')
 REPEATS = ('off', 'context', 'track')
 ACTIONS = ('play', 'pause', 'skip_next', 'skip_prev', 'seek', 'shuffle', 'set_repeat')
+PLAYABLE = re.compile(r'spotify:(track|album|playlist|episode):[A-Za-z0-9]{8,40}')  # what Soloist takes
+QUEUE = 30  # songs that come next, asked for at once
 AUTH_POLL_SECONDS = 15.0
 AUTH_TIMEOUT_SECONDS = 45.0
 
@@ -63,9 +66,19 @@ def track(entity: Any) -> dict | None:
   creators = [_name((c or {}).get('entity')) for c in (decorations.get('creators') or [])[:8] if isinstance(c, dict)]
   duration = (decorations.get('playback') or {}).get('duration_ms')
   kind = entity.get('entity_type') if entity.get('entity_type') in ('track', 'episode', 'ad') else 'unknown'
-  return {'title': _name(entity), 'artists': ', '.join(c for c in creators if c)[:MAX_TEXT],
+  uri = entity.get('uri')
+  return {'uri': uri if isinstance(uri, str) and PLAYABLE.fullmatch(uri) else '',
+          'title': _name(entity), 'artists': ', '.join(c for c in creators if c)[:MAX_TEXT],
           'album': _name((decorations.get('parent') or {}).get('entity')), 'artwork': _artwork(entity), 'kind': kind,
           'durationMs': int(duration) if _number(duration) and 0 <= duration < 86400000 else None}
+
+
+def context(entity: Any) -> dict | None:
+  """The playlist or album that is playing."""
+  if not isinstance(entity, dict) or not isinstance(uri := entity.get('uri'), str) or not uri:
+    return None
+  creators = [_name((c or {}).get('entity')) for c in ((entity.get('decorations') or {}).get('creators') or [])[:4] if isinstance(c, dict)]
+  return {'uri': uri[:120], 'name': _name(entity), 'by': ', '.join(c for c in creators if c)[:MAX_TEXT], 'art': _artwork(entity)}
 
 
 def position(value: Any) -> dict | None:
@@ -84,21 +97,29 @@ class PlayerState:
     self.reset()
 
   def reset(self) -> None:
+    self.queue: list[dict] = []  # what comes next; not part of the snapshot, which is written out every second
     self.value: dict[str, Any] = {'connected': False, 'loggedIn': False, 'active': False, 'deviceName': '', 'status': 'idle', 'track': None,
-                  'position': None, 'volume': None, 'shuffle': False, 'repeat': 'off', 'actions': [], 'updated': 0.0}
+                  'context': None, 'position': None, 'volume': None, 'shuffle': False, 'repeat': 'off', 'actions': [], 'updated': 0.0}
 
   def apply(self, message: dict) -> None:
     kind = message.get('type')
     v = self.value
+    if kind == 'queue_changed':
+      upcoming = message.get('upcoming')
+      self.queue = [found for item in (upcoming if isinstance(upcoming, list) else [])[:QUEUE] if isinstance(item, dict) and
+                    (found := track(item.get('item')))]
+      return
     if kind == 'auth_state':
       v['loggedIn'] = message.get('logged_in') is True
       v['active'] = message.get('is_active') is True
       v['deviceName'] = _text(message.get('device_name'))
       if not v['loggedIn']:
-        v.update(status='idle', track=None, position=None, actions=[])
+        self.queue = []
+        v.update(context=None, status='idle', track=None, position=None, actions=[])
     elif kind == 'playback_state':
       self._status(message.get('status'))
       v['track'] = track(message.get('item'))
+      v['context'] = context(message.get('context'))
       v['position'] = position(message.get('position'))
       self._volume(message.get('volume'))
       v['active'] = message.get('is_active') is True
@@ -107,6 +128,8 @@ class PlayerState:
       v['actions'] = sorted(a for a in actions if a in ACTIONS) if isinstance(actions, dict) else []
     elif kind == 'track_changed':
       v['track'] = track(message.get('item'))
+    elif kind == 'context_changed':
+      v['context'] = context(message.get('context'))
     elif kind == 'playback_changed':
       self._status(message.get('status'))
     elif kind == 'volume_changed':
@@ -142,6 +165,12 @@ def commands(action: str, args: dict) -> list[dict]:
             'deactivate': 'deactivate'}
   if action in simple and not args:
     return [{'type': 'command', 'command': simple[action]}]
+  if action == 'open' and set(args) == {'uri'} and isinstance(args['uri'], str) and PLAYABLE.fullmatch(args['uri']):
+    return [{'type': 'command', 'command': 'play', 'uri': args['uri']}]
+  if action == 'enqueue' and set(args) == {'uri'} and isinstance(args['uri'], str) and re.fullmatch(r'spotify:track:[A-Za-z0-9]{8,40}', args['uri']):
+    return [{'type': 'command', 'command': 'add_to_queue', 'uri': args['uri']}]
+  if action == 'queue' and not args:
+    return [{'type': 'command', 'command': 'get_queue', 'limit': QUEUE}]
   if action == 'seek' and set(args) == {'positionMs'} and type(args['positionMs']) is int and 0 <= args['positionMs'] < 86400000:
     return [{'type': 'command', 'command': 'seek', 'position_ms': args['positionMs']}]
   if action == 'volume' and set(args) == {'volume'} and type(args['volume']) is int and 0 <= args['volume'] <= 100:
@@ -186,6 +215,10 @@ class PlayerClient:
     with self.lock:
       value = dict(self.state.value)
     return value
+
+  def queue(self) -> list[dict]:
+    with self.lock:
+      return list(self.state.queue)
 
   def start(self) -> None:
     if self.thread is None or not self.thread.is_alive():
