@@ -22,14 +22,17 @@ KEEP = 1.5  # s without any report before what it showed fades
 MOST = 24  # things drawn at once, the nearest
 PASSED = 2.5  # how much farther away something behind us counts
 APPEARS, LEAVES = 0.12, 0.18  # s
-STANDS = 2.0  # how much more slowly the place of something that stands is corrected along its own direction
 LIGHT_HEIGHT = (3.0, 5.6)  # m, kept in the picture
 SPARE = 0.12  # m that two drawn vehicles may touch, all around
-SLIP, SPIN = 0.7, 0.6  # m/s sideways and radians/s at which a drawn vehicle is corrected at most,
-FARTHER = 12.0  # m, and sideways as much again for every so many meters it is away, while we or it move: the same in the picture
+SLIP, SPIN = (0.9, 2.2), 0.6  # m/s sideways at which a vehicle that drives is corrected, the more it is off, and radians/s
 ASIDE = 0.06  # m
-UNSURE = (0.6, 0.03, 1.4)  # m sideways that a place in the picture may be wrong by: beside us, more per meter away, at most
 SETTLE = 0.28  # s over which a new report corrects a place
+# What stands does not slide. Its place is only corrected while we drive past, where that cannot be told from passing it.
+LOOSE = 0.4, 0.035  # m a place may be off without being corrected at all, and more per meter away
+CREEPS = 0.09  # of our own speed, at most
+WRONG = 2.0, 0.09  # m, and per meter away, by which it is elsewhere: it goes, and comes back there
+SURE = 0.45  # s of that
+STILL_SPIN = 0.12, 0.35  # radians it may be turned wrongly, and radians/s at which it is turned back while we drive
 
 
 def turned(angle: float) -> float:
@@ -55,15 +58,13 @@ class Seen:
   hidden: bool = False  # in the way of something surer
   instead: float = 0.0  # how much of it is drawn as something else, the car being followed
   looks: int = 0
-  aside: float = 0.0  # m it is drawn to the left of there, to be on its own side of the road
-
-  @property
-  def drawn(self) -> float:
-    return self.y + self.aside
+  lane: float | None = None  # the middle of the lane it is in, m to the left of us
+  shift: float = 0.0  # m to the left of here that it was seen, before it was put in its lane
+  wrong: float = 0.0  # s that it has been seen somewhere else
 
   @property
   def box(self) -> Box:
-    return self.x, self.drawn, self.yaw, LENGTHS[self.kind] * self.scale, WIDTHS[self.kind] * self.scale
+    return self.x, self.y, self.yaw, LENGTHS[self.kind] * self.scale, WIDTHS[self.kind] * self.scale
 
   def move(self, speed: float, turn: float, dt: float) -> None:
     vx, vy = self.vx, self.vy
@@ -77,21 +78,32 @@ class Seen:
     self.vx, self.vy = self.vx * c - self.vy * s, self.vx * s + self.vy * c
     self.yaw += angle
     x, y, yaw = self.off
-    if self.kind in LENGTHS:
+    size, far = math.hypot(x, y), math.hypot(self.x, self.y)
+    if self.kind not in LENGTHS:
+      part = 1 - math.exp(-dt / SETTLE)
+      dx, dy, turned_by = x * part, y * part, yaw * part
+    elif self.moving:
       # A correction may not look like something no vehicle can do: it rolls forward or back, and hardly moves sideways or turns.
       c, s = math.cos(self.yaw), math.sin(self.yaw)
       along, aside = x * c + y * s, y * c - x * s
-      along *= 1 - math.exp(-dt / (SETTLE if self.moving else STANDS * SETTLE))
-      drives = min(max(abs(speed), math.hypot(self.vx, self.vy)) / 8.0, 1.0)
-      pace = max(SLIP * (1 + drives * math.hypot(self.x, self.y) / FARTHER), abs(aside) - 0.5) * dt
+      along *= 1 - math.exp(-dt / SETTLE)
+      pace = min(max(SLIP[0], abs(aside)), SLIP[1]) * dt
       aside = min(max(aside * (1 - math.exp(-dt / SETTLE)), -pace), pace)
       dx, dy = along * c - aside * s, along * s + aside * c
       turned_by = min(max(yaw * (1 - math.exp(-dt / SETTLE)), -SPIN * dt), SPIN * dt)
     else:
-      part = 1 - math.exp(-dt / SETTLE)
-      dx, dy, turned_by = x * part, y * part, yaw * part
+      loose = LOOSE[0] + LOOSE[1] * far
+      part = min(max((size - loose) / 0.8, 0.0), CREEPS * abs(speed)) * dt / max(size, 1e-6)
+      spin = STILL_SPIN[1] * min(abs(speed) / 5.0, 1.0) * dt if abs(yaw) > STILL_SPIN[0] else 0.0
+      dx, dy, turned_by = x * part, y * part, min(max(yaw, -spin), spin)
+      self.wrong = self.wrong + dt if size > WRONG[0] + WRONG[1] * far or abs(yaw) > 0.9 else 0.0
     self.x, self.y, self.yaw = self.x + dx, self.y + dy, self.yaw + turned_by
     self.off = x - dx, y - dy, yaw - turned_by
+
+  def put(self) -> None:
+    """Where it was seen last, at once."""
+    x, y, yaw = self.off
+    self.x, self.y, self.yaw, self.off, self.wrong = self.x + x, self.y + y, self.yaw + yaw, (0.0, 0.0, 0.0), 0.0
 
 
 class SeenThings:
@@ -103,8 +115,9 @@ class SeenThings:
   def alive(self) -> bool:
     return self.age < KEEP
 
-  def report(self, things: list[dict], old: float, speed: float, turn: float) -> None:
-    """``old`` is how many seconds ago the picture was taken."""
+  def report(self, things: list[dict], old: float, speed: float, turn: float, fit=None) -> None:
+    """``old`` is how many seconds ago the picture was taken, and ``fit(x, y, yaw, moving, half, lane)`` where on the road a
+    vehicle belongs that was seen there (snap.py)."""
     self.age = 0.0
     for seen in self.known.values():
       seen.present = False
@@ -112,41 +125,36 @@ class SeenThings:
       if not all(math.isfinite(thing[key]) and abs(thing[key]) < 1e4 for key in ("x", "y", "yaw", "z", "vx", "vy")):
         continue
       new = Seen(thing["kind"], thing["x"], thing["y"], thing["yaw"], thing["z"], thing["vx"], thing["vy"],
-                 thing["lamp"], thing.get("scale", 1.0), thing["moving"])
+                 thing["lamp"], thing.get("scale", 1.0), thing["moving"] or math.hypot(thing["vx"], thing["vy"]) > 0)
       new.move(speed, turn, old)
       held = self.known.get(thing["id"])
+      if fit is not None and new.kind in LENGTHS and (place := fit(new.x, new.y, new.yaw, new.moving, WIDTHS[new.kind] / 2, held.lane if held else None)):
+        new.shift = new.y - place.y
+        new.x, new.y, new.yaw, new.lane = place.x, place.y, place.yaw, place.lane
+        pace = math.hypot(new.vx, new.vy)
+        new.vx, new.vy = pace * math.cos(new.yaw), pace * math.sin(new.yaw)
       if held is None or abs(new.x - held.x) > 14 or abs(new.y - held.y) > 5:
         self.known[thing["id"]] = new
         continue
       held.looks += 1
       way = turned(new.yaw - held.yaw)
-      held.off = new.x - held.x, new.y - held.y, way if abs(way) < 2.0 else 0.0
-      if abs(way) >= 2.0:
+      held.off = new.x - held.x, new.y - held.y, way if abs(way) < 2.0 or not new.moving else 0.0
+      if abs(way) >= 2.0 and new.moving:
         held.yaw = new.yaw
       held.kind, held.z, held.vx, held.vy = new.kind, new.z, new.vx, new.vy
-      held.lamp, held.moving, held.present = new.lamp, new.moving, True
+      held.lamp, held.moving, held.present, held.lane, held.shift = new.lamp, new.moving, True, new.lane, new.shift
       held.scale += (new.scale - held.scale) * 0.2
 
   def advance(self, speed: float, turn: float, dt: float) -> None:
     self.age += dt
     for number, seen in list(self.known.items()):
       seen.move(speed, turn, dt)
-      there = seen.present and self.alive and not seen.hidden
-      seen.fade += ((1.0 if there else 0.0) - seen.fade) * (1 - math.exp(-dt / (0.07 if seen.hidden else APPEARS if there else LEAVES)))
+      there = seen.present and self.alive and not seen.hidden and seen.wrong < SURE
+      seen.fade += ((1.0 if there else 0.0) - seen.fade) * (1 - math.exp(-dt / (0.07 if seen.hidden or seen.wrong >= SURE else APPEARS if there else LEAVES)))
+      if seen.wrong >= SURE and seen.fade < 0.05:
+        seen.put()
       if (not seen.present or not self.alive) and seen.fade < 0.02:
         del self.known[number]
-
-  def keep_sides(self, middle, heading, dt: float) -> None:
-    """Oncoming traffic is drawn on its own side of the yellow line at ``middle(x)``, if it may as well be there. A vehicle
-    that is farther over than a place can be wrong by is where it was seen: in our way."""
-    for seen in self.known.values():
-      goal = 0.0
-      if middle is not None and seen.moving and seen.x > 2 and seen.kind in WIDTHS and math.cos(seen.yaw - heading(seen.x)) < -0.7:
-        over = middle(seen.x) + 0.3 + WIDTHS[seen.kind] * seen.scale / 2 - seen.y
-        if 0 < over < min(UNSURE[0] + UNSURE[1] * seen.x, UNSURE[2]):
-          goal = over
-      new = seen.fade < 0.05
-      seen.aside += (goal - seen.aside) * (1.0 if new else 1 - math.exp(-dt / SETTLE))
 
   def make_room(self, taken: list[Box]) -> None:
     """Nothing is drawn inside something else: of two vehicles in one place, the one seen longer stays."""
@@ -155,21 +163,23 @@ class SeenThings:
     own = taken[0]
     for seen in sorted(vehicles, key=lambda seen: (not seen.present, -seen.looks)):
       # Beside us it is hardly in any picture, but surely not in our own place: it gives way a little with every frame.
-      beside = abs(seen.drawn - own[1]) > 0.9
+      beside = abs(seen.y - own[1]) > 0.9
       if beside and overlap(seen.box, own, SPARE):
-        seen.y += math.copysign(ASIDE, seen.drawn - own[1])
+        seen.y += math.copysign(ASIDE, seen.y - own[1])
       if any(overlap(seen.box, box, SPARE) for box in (taken[1:] if beside else taken)):
         seen.hidden = True
       else:
         taken.append(seen.box)
 
   def near(self, x: float, y: float, along: float, aside: float) -> Seen | None:
-    """The nearest vehicle around a place."""
+    """The nearest vehicle around a place, by where it is drawn or where it was seen."""
     if not self.alive:
       return None
-    found = [seen for seen in self.known.values()
-             if seen.present and seen.kind in LENGTHS and abs(seen.x - x) < along and abs(seen.y - y) < aside]
-    return min(found, key=lambda seen: math.hypot(seen.x - x, seen.y - y), default=None)
+
+    def apart(seen: Seen) -> float:
+      return min(abs(seen.y - y), abs(seen.y + seen.shift - y))
+    found = [seen for seen in self.known.values() if seen.present and seen.kind in LENGTHS and abs(seen.x - x) < along and apart(seen) < aside]
+    return min(found, key=lambda seen: math.hypot(seen.x - x, apart(seen)), default=None)
 
   def lights(self) -> bool:
     return any(seen.kind == "light" and seen.fade > 0.3 and seen.x > 3 for seen in self.known.values())
@@ -188,6 +198,6 @@ class SeenThings:
                             scale=1.25, glow=glow))
         continue
       lit = (0.14, 0.0, 0.0, 0.55) if seen.moving else (0.0, 0.0, 0.0, 0.0)
-      result.append(Thing(MODELS.get(seen.kind, seen.kind), seen.x, seen.drawn, yaw=seen.yaw, fade=seen.fade * (1 - seen.instead),
+      result.append(Thing(MODELS.get(seen.kind, seen.kind), seen.x, seen.y, yaw=seen.yaw, fade=seen.fade * (1 - seen.instead),
                            scale=seen.scale, glow=lit, shadow=SHADOWS.get(seen.kind)))
     return result

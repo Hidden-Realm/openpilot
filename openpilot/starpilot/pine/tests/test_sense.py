@@ -8,6 +8,7 @@ import sys
 import numpy as np
 import pytest
 
+from openpilot.starpilot.pine import snap
 from openpilot.starpilot.pine.lines import Markings
 from openpilot.starpilot.pine.scene import (DASHED, DISTANCE, DOUBLE, LEFT_DASHED, MEDIAN, PAINT, RIGHT_DASHED, ROW_LANES,
                                                                   ROW_LANES_BEHIND, ROW_MEDIAN, ROW_ROAD, TURN, YELLOW)
@@ -562,7 +563,7 @@ def test_a_correction_never_slides_or_spins_a_vehicle():
   drive(world, 1.0, speed=0.0, sense=sense(things=[thing(1, "car", 20.0, 3.6)]))
   before, = named(world.scene, "vehicle")
   after, = named(drive(world, 0.1, speed=0.0, sense=sense(things=[thing(1, "car", 22.0, 4.8, yaw=1.0)])), "vehicle")
-  assert abs(after.y - before.y) < 0.05 and abs(after.yaw - before.yaw) < 0.04 and after.x > before.x
+  assert abs(after.y - before.y) < 0.05 and abs(after.yaw - before.yaw) < 0.04 and after.x == pytest.approx(before.x)
 
 
 def test_things_move_on_between_reports():
@@ -677,17 +678,60 @@ def test_two_yellow_lines_stay_two_where_the_gap_between_them_is_not_seen(yellow
   assert line.double == 0.0
 
 
-def test_oncoming_traffic_keeps_to_its_side_of_the_yellow_line_unless_it_is_surely_in_ours():
-  def drawn(y, yaw=math.pi, line=1.8, x=30.0):
-    seen = SeenThings()
-    car = {"id": 1, "kind": "car", "x": x, "y": y, "yaw": yaw, "z": 0.0, "vx": 12.0 * math.cos(yaw), "vy": 0.0, "lamp": "", "moving": True}
-    seen.report([car], 0.0, 0.0, 0.0)
-    seen.keep_sides(None if line is None else lambda x: line, lambda x: 0.0, 0.05)
-    return seen.known[1].drawn
-  assert drawn(2.4) == pytest.approx(1.8 + 0.3 + 1.85 / 2)  # half a meter over it from thirty meters away: a wrong guess
-  assert drawn(3.4) == 3.4  # already there
-  assert drawn(0.5) == 0.5 and drawn(2.0, x=8.0) == 2.0  # in our way: drawn where it is
-  assert drawn(2.4, yaw=0.0) == 2.4 and drawn(2.4, line=None) == 2.4  # one that changes lanes, and no yellow line
+def our_road(lines=(5.4, 1.8, -1.8), yellow=1.8, edges=(5.8, -2.2)):
+  def straight(value):
+    return np.full(len(DISTANCE), value, np.float64)
+  return snap.Road([straight(line) for line in lines], None if yellow is None else straight(yellow), straight(edges[0]), straight(edges[1]), (True, True),
+                   lambda x: 0.0, DISTANCE, 100.0)
+
+
+def test_traffic_is_drawn_in_its_lane_and_on_its_side_unless_it_is_surely_elsewhere():
+  def fit(y, yaw=math.pi, x=30.0, moving=True, was=None, **road):
+    return snap.on_road(our_road(**road), x, y, yaw, moving, 0.93, was)
+  for y in (2.1, 3.0, 3.6, 4.4):  # anywhere about the lane beyond the yellow line, on that line too
+    place = fit(y, yaw=math.pi - 0.2)
+    assert abs(place.y - 3.6) <= 0.3 and abs(place.yaw) == pytest.approx(math.pi) and place.lane == pytest.approx(3.6)
+  assert fit(0.5).y == 0.5 and fit(1.4, x=8.0).y == 1.4  # in our way: drawn where it is
+  assert abs(fit(1.2, yaw=0.1).y) <= 0.3 and fit(1.2, yaw=0.1).yaw == 0.0  # one that goes our way is on our side
+  assert fit(3.0, yaw=math.pi / 2) is None and fit(12.0) is None  # crossing, and beside the road
+  middle = {"yellow": None, "yaw": 0.0}
+  assert fit(1.9, was=0.0, **middle).lane == 0.0 and fit(1.9, was=3.6, **middle).lane == 3.6 and fit(3.0, was=0.0, **middle).lane == 3.6
+
+
+def test_a_parked_car_stands_along_its_road_and_out_of_our_lane():
+  road = our_road(lines=(1.8, -1.8), yellow=None, edges=(4.3, -4.3))
+  place = snap.on_road(road, 15.0, -2.2, 0.25, False, 0.93, None)
+  assert place.yaw == 0.0 and place.y == pytest.approx(-1.8 - 0.93 - snap.CLEAR)
+  assert snap.on_road(road, 15.0, -3.2, 0.0, False, 0.93, None).y == -3.2
+
+
+def test_a_car_on_a_side_street_or_a_driveway_stands_the_way_it_runs():
+  way = np.array(((0.0, 1.0), (math.cos(0.5), -math.sin(0.5))))  # a street to the left of us and a driveway to the right
+  streets = snap.Streets(np.array(((40.0, 6.0), (20.0, -8.0))), way, np.array((60.0, 15.0)), np.array((3.6, 1.6)), np.array((False, False)))
+  coming = streets.fit(38.9, 25.0, -math.pi / 2 + 0.3, True, 0.93)  # toward our road: in its right-hand lane, which is ours to the left
+  assert coming.yaw == pytest.approx(-math.pi / 2) and coming.x == pytest.approx(38.2) and coming.y == 25.0
+  going = streets.fit(40.4, 25.0, math.pi / 2, True, 0.93)
+  assert going.x == pytest.approx(41.8) and going.yaw == pytest.approx(math.pi / 2)
+  x, y = 20 + 8 * math.cos(0.5), -8 - 8 * math.sin(0.5)
+  parked = streets.fit(x + 0.5, y, -0.2, False, 0.93)
+  assert parked.yaw == pytest.approx(-0.5) and math.hypot(parked.x - x, parked.y - y) < 0.5
+  assert streets.fit(60.0, -20.0, 0.0, False, 0.93) is None
+
+
+def test_a_standing_car_does_not_slide_and_comes_back_elsewhere_when_it_was_wrong():
+  seen, car = SeenThings(), {"id": 1, "kind": "car", "x": 30.0, "y": 8.0, "yaw": 0.0, "z": 0.0, "vx": 0.0, "vy": 0.0, "lamp": "", "moving": False}
+  for step in range(40):  # each picture places it a little differently, and we stand as well
+    seen.report([car | {"x": 30.0 + (-1) ** step, "y": 8.0 + 0.5 * (-1) ** step, "yaw": 0.1 * (-1) ** step}], 0.0, 0.0, 0.0)
+    seen.advance(0.0, 0.0, 0.05)
+  there = seen.known[1]
+  assert there.fade > 0.95 and abs(there.x - 31.0) < 1e-6 and abs(there.y - 8.5) < 1e-6
+  shown = []
+  for _ in range(40):
+    seen.report([car | {"x": 38.0}], 0.0, 0.0, 0.0)
+    seen.advance(0.0, 0.0, 0.05)
+    shown.append((there.x, there.fade))
+  assert shown[-1][0] == pytest.approx(38.0) and shown[-1][1] > 0.95
+  assert all(fade < 0.06 for (x, _), (after, fade) in zip(shown, shown[1:], strict=False) if abs(after - x) > 0.1)
 
 
 def test_a_doubtful_vehicle_is_left_out_but_not_a_doubtful_person():

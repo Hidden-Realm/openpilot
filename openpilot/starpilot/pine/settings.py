@@ -3,7 +3,7 @@
 ``enabled`` is the device setting. Off, the car screen never loads any of the 3D code, and its
 button is not drawn. ``shown`` remembers whether the last drive used the 3D view. ``cameras`` lets the
 view look for lane markings and traffic in the comma's own cameras. ``map`` adds the roads of the downloaded
-Mapbox data. ``larger`` lets it use a larger
+Mapbox data, and ``roads`` whether they are used now: the map sign on the car screen switches that. ``larger`` lets it use a larger
 detector while a Chestnut or Jetlink runs the driving model and the comma's own GPU has room. ``drives`` opens the page
 with recorded drives (drive_server) to everybody on the Wi-Fi the comma has joined; whose comma it is has to want that.
 """
@@ -21,7 +21,7 @@ KEY = "starport:drive_view"
 # The device settings: key, saved choice.
 SWITCHES = {KEY: "enabled", KEY + "_cameras": "cameras", KEY + "_map": "map", KEY + "_larger": "larger", KEY + "_drives": "drives"}
 PATH = DATA_DIR / "drive_view.json"
-DEFAULT = {"enabled": True, "shown": False, "cameras": True, "larger": True, "map": True, "drives": False}
+DEFAULT = {"enabled": True, "shown": False, "cameras": True, "larger": True, "map": True, "roads": True, "drives": False}
 MAX_BYTES = 1024
 
 
@@ -69,6 +69,10 @@ class Watcher:
   def __init__(self, path: Path | None = None, interval: float = 1.0):
     self.path, self.interval = Path(path or PATH), interval
     self._next, self._stamp = 0.0, None
+    self.choices = read(self.path)
+
+  def refresh(self) -> None:
+    """After a change made here."""
     self.choices = read(self.path)
 
   def poll(self, now: float) -> dict:

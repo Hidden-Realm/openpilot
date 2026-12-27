@@ -34,6 +34,7 @@ class CameraReader:
     self._began = 0.0
     self._again = -1e9
     self._latest: dict | None = None
+    self._map = True  # what the reader was told last
     self._at = -1e9
 
   def _launch(self, theirs: socket.socket):
@@ -51,7 +52,7 @@ class CameraReader:
       if self._starts >= STARTS or now < self._again:
         return None
       self._starts += 1
-      self._began = now
+      self._began, self._map = now, True
       try:
         self._socket, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
         self._socket.setblocking(False)
@@ -82,6 +83,16 @@ class CameraReader:
       newest["at"] = now - min(max(float(newest.get("age", 0.0)), 0.0), OLDEST)
       self._latest, self._at = newest, now
     return newest
+
+  def use_map(self, on: bool) -> None:
+    """The driver's choice. The map is held ready either way, so that it is back at once."""
+    if on == self._map or self._socket is None:
+      return
+    try:
+      self._socket.send(json.dumps({"map": on}).encode())
+      self._map = on
+    except (BlockingIOError, ConnectionResetError, BrokenPipeError):
+      pass  # said again with the next picture
 
   def alive(self, now: float) -> bool:
     return now - self._at < STALE

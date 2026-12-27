@@ -38,6 +38,7 @@ from openpilot.starpilot.pine.scene import (ACTIVE, COLUMNS, DISTANCE, DOUBLE, E
                                                                   ROW_EDGES_BEHIND, ROW_LANES, ROW_LANES_BEHIND, ROW_MEDIAN, ROW_MEDIAN_BEHIND,
                                                                   ROW_PATH, ROW_ROAD, ROW_ROAD_BEHIND, ROW_STOPS, SOLID, STOP, TURN, YELLOW, Remembered, Scene,
                                                                   Thing, band, ribbon)
+from openpilot.starpilot.pine.snap import Road, on_road
 from openpilot.starpilot.pine.seen import LENGTHS, MODELS, SHADOWS, WIDTHS, SeenThings
 
 MODEL_X = 192.0 * (np.arange(33) / 32.0) ** 2
@@ -282,6 +283,8 @@ class World:
     self.every = 1  # of so many pictures the road is worked out for one
     self._waited, self._since, self._moved = 0, 0.0, (0.0, 0.0, 0.0)  # since then
     self._model = None  # the newest one, until then
+    self._own_road: Road | None = None  # for snapping vehicles to it
+    self._streets = None
     self.mapped = MapLayer()
     self.scene.mapped = self.mapped.scene
     self.orbit = Orbit()
@@ -389,7 +392,8 @@ class World:
     """A report of the camera reader about a picture taken ``age`` seconds ago."""
     age = min(max(age, 0.0), 1.0)
     if "things" in sense:
-      self.seen.report(sense["things"], age, self.speed, self.turn)
+      self._streets = self.mapped.streets()
+      self.seen.report(sense["things"], age, self.speed, self.turn, self._belongs)
       self.markings.report(sense["lines"], self.speed * age)
     if "map" in sense:
       self.mapped.report(sense["map"], age, self.speed, self.turn)
@@ -518,7 +522,6 @@ class World:
     """One vehicle, one drawing: the followed car comes from openpilot, which places it best, in the shape the camera reader saw."""
     for seen in self.seen.known.values():
       seen.hidden, seen.instead = False, 0.0
-    self.seen.keep_sides(self._yellow_line(), self._heading, dt)
     taken = [(OWN_X, 0.0, 0.0, OWN_LENGTH, 1.83)]
     if self.lead.fade > 0.02:
       self._match_lead(dt)
@@ -540,12 +543,22 @@ class World:
          abs(seen.y - float(np.interp(seen.x, DISTANCE, self._path))) < IN_OUR_LANE:
         seen.hidden = True
 
-  def _yellow_line(self):
-    """Where the yellow line between us and oncoming traffic runs, if one is clearly seen: a function of the distance ahead."""
-    for row in (1, 0):
-      if self._lane_seen[row] > 0.4 and (self.markings.style[row] or 0) & YELLOW:
-        return lambda x, line=self._lanes[row]: float(np.interp(x, DISTANCE, line))
-    return None
+  def _belongs(self, x: float, y: float, yaw: float, moving: bool, half: float, lane: float | None):
+    """Where on the road something is that was seen there; None when no road is known there."""
+    return (self._own_road and on_road(self._own_road, x, y, yaw, moving, half, lane)) or (self._streets and self._streets.fit(x, y, yaw, moving, half))
+
+  def _own_road_now(self, lines: np.ndarray, shown: np.ndarray) -> Road | None:
+    """What is seen of our road, for ``_belongs``. ``lines`` and ``shown`` are those of the picture."""
+    if self.road_there * self.road_fade < 0.4:
+      return None
+    marks, seen = self.markings, [row for row in range(4, 12) if shown[row] > 0.35]
+    yellow = [row for row in seen if (marks.style[row - 4] or 0) & YELLOW and lines[row, NEAR_BY] > 0.5]
+    line, shared = lines[min(yellow, key=lambda row: lines[row, NEAR_BY])] if yellow else None, None
+    if marks.between is not None and marks.between_fade > 0.5 and marks.between[2] == TURN:
+      shared = lines[4 + marks.between[0]], lines[4 + marks.between[1]]
+      line = (shared[0] + shared[1]) / 2 if line is not None else None
+    return Road([lines[row] for row in seen], line, lines[0], lines[1], (self._edge_seen[0] > 0.4, self._edge_seen[1] > 0.4), self._heading, DISTANCE,
+                self._reach + 15.0 if self._cut < 0.5 else min(self._reach, self._end + 5.0), shared)
 
   def _match_lead(self, dt: float) -> None:
     match = self.seen.near(self.lead.x + LENGTHS[self.lead_kind] / 2, self.lead.y, 5.0 + 0.12 * self.lead.x, 1.9)
@@ -570,6 +583,9 @@ class World:
         continue
       if self.lead.fade > 0.3 and (vehicle.lead or abs(x - self.lead.x) < 7 and abs(y - self.lead.y) < 1.8):
         continue
+      place = self._own_road and on_road(self._own_road, x + VEHICLE_LENGTH / 2, y, self._heading(x) if vehicle.heading is None else vehicle.heading, True,
+                                         0.95, None)
+      y = place.y if place else y
       other = self.others.get(vehicle.id)
       if other is None or abs(other.x - x) > 15 or abs(other.y - y) > 5:
         other = self.others[vehicle.id] = Other(x, y)
@@ -744,6 +760,7 @@ class World:
     ribbon(strips, ROW_EDGES, x[:2], lines[2:4], EDGE_HALF, EDGE, shown[2:4, None] * fade * clear[2:4], 0.0)
     ribbon(strips, ROW_LANES, x, lines[4:12], halves, kinds[4:12, None], shown[4:12, None] * fade * clear[4:12], along[4:12])
 
+    self._own_road = self._own_road_now(lines, shown)
     now = shown * (self.road_fade * there) * clear[:, 0]
     slopes = (lines[:, 8] - lines[:, 0]) / DISTANCE[8]
     if self.road_fade > 0.05:

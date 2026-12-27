@@ -504,6 +504,31 @@ def test_any_error_returns_to_the_camera_and_says_so(tmp_path, where):
   assert not rig.frame() and rig.loads == TRIES + 2  # and so may the next drive
 
 
+def test_a_tap_on_the_map_sign_leaves_only_what_the_cameras_see(tmp_path):
+  rig = Rig(tmp_path, shown=True, map=True)
+  told, signs = [], []
+  rig.view._read_cameras = lambda *wanted: SimpleNamespace(read=lambda now: None, close=lambda: None, use_map=told.append)
+  rig.view._record = lambda: SimpleNamespace(keep=lambda *args: None, close=lambda: None)
+  real = rig.view.badge.draw
+  rig.view.badge.draw = lambda viewport, state, *rest: signs.append(state) or real(viewport, state, *rest)
+  rig.frame()
+  rig.frame(3.0)
+  mapped = rig.view._world.mapped
+  mapped.scene.triangles, mapped._placed, mapped.fade = object(), True, 1.0
+  mapped._state, mapped._age = "green", 0.0
+  rig.frame()
+  assert signs[-1] == "green" and told[-1] is True
+  x, y = rig.view.map_at[0] + 30, rig.view.map_at[1] + 30
+  assert rig.view.touch("down", x, y) and rig.view.touch("up", x, y)
+  for _ in range(40):
+    rig.frame()
+  assert signs[-1] == "gray" and told[-1] is False and mapped.scene.alpha == 0.0 and rig.loads == 1
+  assert settings.read(rig.path)["roads"] is False and settings.read(rig.path)["map"] is True
+  assert rig.view.touch("down", x, y) and rig.view.touch("up", x, y)
+  rig.frame()
+  assert signs[-1] != "gray" and told[-1] is True
+
+
 def test_one_error_is_only_a_short_look_at_the_camera(tmp_path):
   rig = Rig(tmp_path, shown=True)
   assert rig.frame()
@@ -605,7 +630,7 @@ def test_a_drag_or_a_cancel_is_not_a_tap():
 
 def test_saved_choices_survive_damage(tmp_path):
   path = tmp_path / "deeper" / "drive_view.json"
-  rest = {"cameras": True, "larger": True, "map": True, "drives": False}
+  rest = {"cameras": True, "larger": True, "map": True, "roads": True, "drives": False}
   assert settings.read(path) == {"enabled": True, "shown": False, **rest}
   assert settings.write(path, enabled=False) and settings.read(path) == {"enabled": False, "shown": False, **rest}
   assert settings.write(path, shown=True) and settings.read(path) == {"enabled": False, "shown": True, **rest}

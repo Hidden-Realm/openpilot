@@ -64,6 +64,8 @@ class PineView:
     self.orbit = Orbit()
     self.button = ViewButton(native.rl, self.toggle)
     self.angle = ViewButton(native.rl, self.orbit.next_view, "orbit")
+    self.map_switch = ViewButton(native.rl, self.toggle_map, "map")
+    self.map_at: tuple[float, float] | None = None
     self.badge = MapBadge(native.rl, fonts, getattr(native, "font_role", None))
     # Where each button was last drawn, or None while hidden.
     self.at: tuple[float, float] | None = None
@@ -105,6 +107,11 @@ class PineView:
     settings.write(self.path, shown=self.shown)
     if not self.shown:
       self.unload()
+
+  def toggle_map(self) -> None:
+    """The map sign: only what the cameras see, or the mapped roads too."""
+    settings.write(self.path, roads=not self._watcher.choices["roads"])
+    self._watcher.refresh()
 
   def stumble(self, reason: str) -> None:
     """After an error: the camera for a moment, then again. When that keeps failing, the camera until the next drive or until
@@ -162,6 +169,8 @@ class PineView:
     if self._reader is None:
       self._reader, self._reader_choices = self._read_cameras(*wanted), wanted
       self._recorder = self._recorder or self._record()
+    if (choose := getattr(self._reader, "use_map", None)) is not None:
+      choose(choices["roads"])
     report = self._reader.read(now)
     if report is not None:
       self._recorder.keep({key: report[key] for key in ("age", "lines", "things", "map") if key in report}, self.orbit.view, self.orbit.turn)
@@ -226,6 +235,7 @@ class PineView:
     sides = self._beside(car, now_ns)
     others = self._nearby.read(now) if self._nearby is not None else ()
     sense = self._sense(now)
+    self._world.mapped.on = self._watcher.choices["roads"]
     return self._world.update(
       interval, speed=speed, sense=sense, sense_age=now - sense["at"] if sense is not None else 0.0, model=model,
       lead=self._world.read_lead(radar) if radar is not None else None, others=others, beside=sides,
@@ -297,10 +307,11 @@ class PineView:
     return self._occupied
 
   def draw_badge(self, state) -> None:
-    """Whether the mapped roads are used: red not at all, yellow because they do not fit what is seen, green yes."""
+    """Whether the mapped roads are used: red not at all, yellow because they do not fit what is seen, green yes, gray switched off."""
+    self.map_at = None
     if self.active and self._world is not None and self._watcher.choices["map"]:
       mapped = self._world.mapped
-      self.badge.draw(self.viewport, mapped.state, self._widgets(state.customization), mapped.why)
+      self.map_at = self.badge.draw(self.viewport, mapped.state, self._widgets(state.customization), mapped.why)
     if self.active and self._world is not None:
       status = self._read_jetlink()
       if status is not None and status.state != "off":
@@ -330,8 +341,9 @@ class PineView:
       self.angle.draw(self.angle_at, self.orbit.moved or self.orbit.view != 0, opacity)
 
   def touch(self, kind: str, x: float, y: float) -> bool:
-    """The two buttons; True while one of them owns the gesture."""
-    return self.button.touch(kind, x, y, self.at) or self.angle.touch(kind, x, y, self.angle_at)
+    """The buttons; True while one of them owns the gesture."""
+    return (self.button.touch(kind, x, y, self.at) or self.angle.touch(kind, x, y, self.angle_at) or
+            self.map_switch.touch(kind, x, y, self.map_at))
 
   def drag(self, kind: str, x: float, y: float) -> bool:
     """A finger anywhere else on the 3D view turns it."""
@@ -343,11 +355,12 @@ class PineView:
   def cancel_touch(self) -> None:
     self.button.cancel()
     self.angle.cancel()
+    self.map_switch.cancel()
     self.orbit.release()
 
   def hide(self) -> None:
     """Parked: no button and nothing loaded."""
-    self.at = self.angle_at = None
+    self.at = self.angle_at = self.map_at = None
     self.cancel_touch()
     if self._renderer is not None:
       self.unload()

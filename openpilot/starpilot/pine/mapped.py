@@ -15,6 +15,7 @@ import numpy as np
 
 from openpilot.starpilot.pine.scene import (DOUBLE, EDGE, LEFT_DASHED, MAPPED, OURS, PAINT, RIGHT_DASHED, ROAD, STRIP_VALUES,
                                                                   WALK, YELLOW, MapScene, Thing)
+from openpilot.starpilot.pine.snap import Streets
 
 OUR_ROAD, OPPOSITE, ONE_WAY, RAMP, SMALL, LANE = 1, 2, 4, 8, 16, 32  # a road's flags
 SURFACE, LEFT, MIDDLE, RIGHT = 8, 4, 2, 1  # what of it is there at a point
@@ -27,6 +28,7 @@ KEEP = 2.0  # s without a report before the map fades
 LIGHT_HEIGHT, LIGHT_SCALE = 3.1, 1.5
 LIGHTS_AHEAD = (4.0, 105.0)
 STATES = ("red", "yellow", "green")
+SWITCHED_OFF = "gray"
 
 
 def turned(angle: float) -> float:
@@ -141,7 +143,8 @@ def build(drawing: dict) -> Triangles | None:
 class MapLayer:
   def __init__(self):
     self.scene = MapScene()
-    self.state = STATES[0]
+    self.on = True  # the driver's choice
+    self._state = STATES[0]
     self.why = ""
     self.fade = 0.0
     self._age = 1e3
@@ -151,17 +154,22 @@ class MapLayer:
     self._off = (0.0, 0.0, 0.0)
     self._placed = False
     self._lights: list = []
+    self._pieces: tuple | None = None  # every road, straight piece by straight piece, for snap.Streets
     self._ours: tuple[np.ndarray, np.ndarray] | None = None  # points of our own road, and where its left edge, right edge and lane lines are there
+
+  @property
+  def state(self) -> str:
+    return self._state if self.on else SWITCHED_OFF
 
   def report(self, report: dict, age: float, speed: float, turn: float) -> None:
     """What the reader says about a picture taken ``age`` seconds ago."""
     state = report.get("state")
-    self.state, self.why = state if state in STATES else STATES[0], str(report.get("why", ""))
+    self._state, self.why = state if state in STATES else STATES[0], str(report.get("why", ""))
     self._age = 0.0
     if (drawing := report.get("map")) is not None and drawing["id"] != self._id:
       self._id, self._lights = drawing["id"], drawing["lights"]
       self.scene.triangles, self.scene.number = build(drawing), self.scene.number + 1
-      self._ours = self._own_paint(drawing)
+      self._ours, self._pieces = self._own_paint(drawing), self._straight(drawing)
     if "at" not in report or report.get("id") != self._id:
       return
     x, y, heading = report["at"]
@@ -177,7 +185,7 @@ class MapLayer:
   def advance(self, speed: float, turn: float, dt: float) -> None:
     self._age += dt
     if self._age > KEEP:
-      self.state, self.why = STATES[0], "no reports"
+      self._state, self.why = STATES[0], "no reports"
     middle = self._heading + turn * dt / 2
     part = 1 - math.exp(-dt / SETTLE)
     dx, dy, way = (value * part for value in self._off)
@@ -200,6 +208,31 @@ class MapLayer:
         left, right = there & LEFT > 0, there & RIGHT > 0
         return np.array(road["p"], np.float64).reshape(-1, 2) / 10, np.stack((left, right, left | right)).astype(float)
     return None
+
+  @staticmethod
+  def _straight(drawing: dict) -> tuple | None:
+    starts, steps, halves, one_way = [], [], [], []
+    for road in drawing["roads"]:
+      points = np.array(road["p"], np.float64).reshape(-1, 2) / 10
+      if len(points) < 2:
+        continue
+      starts.append(points[:-1])
+      steps.append(np.diff(points, axis=0))
+      wide = np.array(road["w"], np.float64) / 10
+      halves.append((wide[:-1] + wide[1:]) / 2)
+      one_way.append(np.full(len(points) - 1, road["f"] & ONE_WAY > 0))
+    return (np.concatenate(starts), np.concatenate(steps), np.concatenate(halves), np.concatenate(one_way)) if starts else None
+
+  def streets(self) -> Streets | None:
+    """The roads of the map as they lie around the car now; None while the map is not drawn."""
+    if self._pieces is None or self.fade < 0.5:
+      return None
+    starts, steps, halves, one_way = self._pieces
+    c, s = math.cos(self._heading), math.sin(self._heading)
+    dx, dy = starts[:, 0] - self._x, starts[:, 1] - self._y
+    lengths = np.maximum(np.hypot(steps[:, 0], steps[:, 1]), 1e-6)
+    return Streets(np.stack((c * dx + s * dy, c * dy - s * dx), axis=1),
+                   np.stack((c * steps[:, 0] + s * steps[:, 1], c * steps[:, 1] - s * steps[:, 0]), axis=1) / lengths[:, None], lengths, halves, one_way)
 
   def openings(self, places: np.ndarray) -> np.ndarray | None:
     """Where other roads join ours: how much of our left edge, right edge and lane lines remains at ``places`` meters ahead. (3, n)"""

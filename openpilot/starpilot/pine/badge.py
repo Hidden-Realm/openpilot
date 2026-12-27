@@ -4,6 +4,8 @@ Red: only what the cameras see, there is no map to use. Yellow: the map does not
 so it is not used. Green: both agree and the roads are drawn from both. Beside it stands the reason, or, while
 the map is on the screen, whose data it is, as Mapbox and OpenStreetMap ask for. A line above that says what
 Jetlink does while it is switched on, and why, when its model is not the one driving.
+
+A tap switches the map off: the sign turns gray and only what the cameras see is drawn, until the next tap.
 """
 
 from __future__ import annotations
@@ -11,7 +13,8 @@ from __future__ import annotations
 SIZE = 72
 MARGIN = 44
 WORDMARK = 58  # the name in this corner
-COLORS = {"red": (255, 92, 92), "yellow": (255, 204, 66), "green": (74, 222, 128)}
+COLORS = {"red": (255, 92, 92), "yellow": (255, 204, 66), "green": (74, 222, 128), "gray": (150, 152, 162)}
+OFF_TEXT = "Map off: cameras only"
 CREDIT = "\u00a9 Mapbox \u00a9 OpenStreetMap"
 TEXT_SIZE = 21
 
@@ -32,7 +35,8 @@ class MapBadge:
     self.rl, self.fonts, self.roles = rl, fonts, roles
     self._sizes: dict[str, object] = {}
 
-  def draw(self, viewport, state: str, occupied=(), why: str = "") -> None:
+  def draw(self, viewport, state: str, occupied=(), why: str = "") -> tuple[float, float]:
+    """And where it is, for the finger."""
     rl = self.rl
     x, y = place(viewport, occupied)
     color = COLORS.get(state, COLORS["red"])
@@ -51,9 +55,12 @@ class MapBadge:
     rl.draw_ring(rl.Vector2(x + 44, y + 24), 5, 10, 0, 360, 24, ink)
     line(37, 30, 44, 43)
     line(51, 30, 44, 43)
-    text = CREDIT if state == "green" else why[:1].upper() + why[1:]
+    if state == "gray":
+      line(14, 62, 60, 12, 4)
+    text = CREDIT if state == "green" else OFF_TEXT if state == "gray" else why[:1].upper() + why[1:]
     if text and self.fonts is not None:
       self._write(text, x - 12, y + SIZE - 6)
+    return x, y
 
   def draw_jetlink(self, viewport, text: str, problem: bool, occupied=()) -> None:
     if text and self.fonts is not None:

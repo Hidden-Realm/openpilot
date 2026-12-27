@@ -84,6 +84,7 @@ class Eyes:
     from openpilot.starpilot.pine.sense.place import Level
     from openpilot.starpilot.pine.sense.tracks import Tracker
     self.detector, self.faces, self.roads = detector, faces, roads
+    self.map_on = True  # the driver's choice; where the car is on the map is followed anyway
     self.paint, self.tracker = PaintReader(), Tracker()
     self.boxes: list[tuple[float, float, float, float]] = []
     self._boxes_at = -1e9
@@ -118,7 +119,7 @@ class Eyes:
 
   def compare(self, dt: float) -> None:
     """Hold the map against what the cameras see now."""
-    if self.roads is not None and (view := self._our_road()) is not None:
+    if self.roads is not None and self.map_on and (view := self._our_road()) is not None:
       self.roads.update(view, dt)
 
   def _our_road(self):
@@ -176,7 +177,7 @@ class Eyes:
       left, right = (float(np.interp(max(x, 0.0), MODEL_X, lines[number])) for number in (1, 2))
       if right - 0.3 < y < left + 0.3:
         return heading, 1
-    if self.roads is not None and (mapped := self.roads.way(x, y)) is not None:
+    if self.roads is not None and self.map_on and (mapped := self.roads.way(x, y)) is not None:
       return mapped
     line = self._yellow(x)
     if line is not None and y > line + 0.6:
@@ -212,7 +213,7 @@ class Eyes:
     report = {"lines": [[number, round(offset, 2), style, round(period, 1), round(phase, 2)] for number, offset, style, period, phase in self.paint.result()],
               "things": self.tracker.result(self._path)}
     if self.roads is not None:
-      report["map"] = self.roads.report()
+      report["map"] = self.roads.report() if self.map_on else {"state": "gray", "why": ""}
     return report
 
 
@@ -311,9 +312,19 @@ def run(sock: socket.socket, *, cameras_on: bool = True, boost: bool = False, ro
     except BlockingIOError:
       pass  # the view is busy; the next message says the same, but newer
 
+  def listen() -> None:
+    """What the view wants."""
+    try:
+      while True:
+        wants = json.loads(sock.recv(1 << 12))
+        eyes.map_on = bool(wants.get("map", eyes.map_on))
+    except (BlockingIOError, ValueError):
+      pass
+
   if trouble:
     say(note=trouble)
   while os.getppid() == parent:
+    listen()
     if not narrow.is_connected() and not narrow.connect(False):
       time.sleep(0.2)
       continue

@@ -325,6 +325,20 @@ def test_our_edges_open_where_a_street_joins_and_the_rest_of_the_road_comes_from
   assert (strips[ROW_STOPS][..., 6] == 0).all()
 
 
+def test_a_car_on_a_mapped_street_is_drawn_along_it():
+  report = shown(seconds=8.0)  # 40 m before Oak Street
+  world = view_with(report, speed=6.0)
+  c, s, x, y = world.scene.mapped.place
+  streets = world.mapped.streets()
+  first = np.array(report["map"]["roads"][0]["p"][:2]) / 10  # the same place as the drawn one
+  assert streets.starts[0] == pytest.approx((c * first[0] - s * first[1] + x, s * first[0] + c * first[1] + y), abs=0.01)
+  things = [{"id": 5, "kind": "car", "x": 40.0, "y": 25.0, "z": 0.0, "yaw": math.pi / 2 + 0.4, "vx": 0.0, "vy": 0.0, "moving": False, "lamp": ""}]
+  for _ in range(20):
+    drive(world, 0.05, speed=0.0, model=model(), sense={"map": report, "lines": [], "things": things})
+  car = world.seen.known[5]
+  assert abs(car.yaw - math.pi / 2) < 0.1 and abs(car.y - 25.0) < 0.5 and car.fade > 0.9
+
+
 def test_mapped_lights_are_dark_and_give_way_to_seen_ones():
   report = shown(seconds=6.0)
   world = view_with(report)
@@ -351,7 +365,7 @@ def test_the_sign_keeps_clear_of_other_things_and_shows_its_color():
   x, y = badge.place((1920, 1080))
   assert x > 1700 and 850 < y < 930
   assert badge.place((1920, 1080), [(1700, 800, 220, 200)])[1] < 800 - badge.SIZE
-  assert Scene().mapped.alpha == 0 and set(badge.COLORS) == {"red", "yellow", "green"}
+  assert Scene().mapped.alpha == 0 and set(badge.COLORS) == {"red", "yellow", "green", "gray"}
   written, shapes = [], []
 
   class Screen:
