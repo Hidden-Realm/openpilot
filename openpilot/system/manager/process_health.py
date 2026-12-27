@@ -3,7 +3,10 @@
 # Projection and local phone access are optional even when requested.
 # Their lifecycles remain visible in managerState and their own status.
 # A dead Jetlink owner sends the drive back to the small model.
-ANCILLARY_PROCESSES = frozenset({'starportd', 'galaxy_hotspot', 'jetlinkd', 'netwatchd'})
+# Neither do music, maps to look at, and pages and links for a phone take part in driving: one of them being
+# restarted must not keep openpilot from engaging.
+ANCILLARY_PROCESSES = frozenset({'starportd', 'galaxy_hotspot', 'jetlinkd', 'netwatchd', 'drive_server', 'spotifyd', 'navtilesd',
+                                 'galaxy', 'galaxy_phone', 'companion_uplink', 'usage_stats'})
 
 
 def driving_process_failures(processes) -> set[str]:

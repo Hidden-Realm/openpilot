@@ -25,6 +25,7 @@ from openpilot.common.realtime import config_realtime_process, Priority, Ratekee
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.gps import get_gps_location_service
 from openpilot.starpilot.car.honda.hands_on import ALERT_TYPE as HANDS_ON_ALERT, hands_on_alert
+from openpilot.starpilot.car.honda.not_engaged import ALERT_TYPE as NOT_ENGAGED_ALERT, NotEngaged
 from openpilot.starpilot.car.honda.steer_limit import IntegraSteerLimit
 from openpilot.starpilot.gps.source import observation as gps_observation
 
@@ -270,6 +271,7 @@ class SelfdriveD:
     self.kona_factory_pedal_override = False
     self.last_steering_pressed_frame = 0
     self.integra_steer_limit = IntegraSteerLimit(self.CP)
+    self.not_engaged = NotEngaged(self.CP, self.aol_settings)
     self.hkg_angle_steering = bool(self.CP.brand == 'hyundai' and not self.CP.notCar and
       self.CP.steerControlType == car.CarParams.SteerControlType.angle and
       self.CP.flags & HyundaiFlags.CANFD and self.CP.flags & HyundaiFlags.CANFD_ANGLE_STEERING)
@@ -1334,6 +1336,17 @@ class SelfdriveD:
       alerts.append(hands_on)
     else:
       self.AM.alerts.pop(HANDS_ON_ALERT, None)
+    not_engaged = getattr(self, 'not_engaged', None)
+    if not_engaged is not None:
+      why = not_engaged.update(self.CP, CS, [sample for sample, _ in getattr(self, 'car_state_samples', ())],
+                               intent=self.aol_last_intent if self.aol_replay else None, lateral_active=self.aol_axis_decision.lateral_active,
+                               enabled=self.enabled, events=self.events, now=self.sm.frame * DT_CTRL,
+                               args=(self.CP, CS, self.sm, self.is_metric, soft_disable_time, pers))
+      alerts = not_engaged.calm(alerts, CS, self.sm.frame * DT_CTRL)
+      if why is not None:
+        alerts.append(why)
+      else:
+        self.AM.alerts.pop(NOT_ENGAGED_ALERT, None)
     if (getattr(self, 'aol_lag_takeover_alert', False) or getattr(self, 'aol_native_takeover_alert', False)) and \
        not self.events.contains(ET.IMMEDIATE_DISABLE):
       lag = Events(self.events.event_rules)
