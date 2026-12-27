@@ -98,7 +98,9 @@ class TorqueBarPainter:
     self._shader = shader
 
   def render(self, rect: rl.Rectangle, torque: float, alpha: float, screen_width: float, cap_radius: float,
-             offset: tuple[float, float] = (0, 0), *, transform: tuple[float, float, float] = (1, 0, 0)) -> None:
+             offset: tuple[float, float] = (0, 0), *, transform: tuple[float, float, float] = (1, 0, 0),
+             hang: tuple[float, float, float] | None = None) -> None:
+    """``hang``: middle, height and size with which it hangs from there upside down, left still left."""
     if alpha <= 0:
       return
     self.prepare()
@@ -156,9 +158,16 @@ class TorqueBarPainter:
       left, right = cx - extent, cx + extent
       native_rl.rl_set_texture(0)
       native_rl.rl_begin(rl.RL_QUADS)
-      for x, y in ((left, top), (left, bottom), (right, bottom), (right, top)):
-        native_rl.rl_tex_coord2f(x, y)
-        native_rl.rl_vertex2f(x, y)
+      if hang is None:
+        for x, y in ((left, top), (left, bottom), (right, bottom), (right, top)):
+          native_rl.rl_tex_coord2f(x, y)
+          native_rl.rl_vertex2f(x, y)
+      else:
+        middle, height, size = hang
+        # Turned over, the corners go round the other way, so that this is still a front side.
+        for x, y in ((left, bottom), (left, top), (right, top), (right, bottom)):
+          native_rl.rl_tex_coord2f(x, y)
+          native_rl.rl_vertex2f(middle + (x - cx) * size, height + (rect.y + rect.height - y) * size)
       native_rl.rl_end()
     finally:
       native_rl.end_shader_mode()

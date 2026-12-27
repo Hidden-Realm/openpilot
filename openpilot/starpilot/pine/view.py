@@ -87,6 +87,7 @@ class PineView:
     self._vasm_second = -1
     self._occupied: tuple = ()
     self._occupied_for = None
+    self._arranged = self._arranged_from = None
 
   # Switching
 
@@ -282,12 +283,24 @@ class PineView:
 
   def draw(self) -> bool:
     """Put the finished picture on the screen; False leaves the camera view to draw as usual."""
-    if not self._texture or not self.active:
+    if not self.showing:
       return False
     rl, (width, height) = self.native.rl, self.render_size
     texture = rl.Texture(self._texture, width, height, 1, 7)
     rl.draw_texture_pro(texture, rl.Rectangle(0, 0, width, -height), rl.Rectangle(0, 0, *self.viewport), rl.Vector2(0, 0), 0.0, rl.WHITE)
     return True
+
+  @property
+  def showing(self) -> bool:
+    """Whether the next frame shows a finished picture of it."""
+    return bool(self._texture) and self.active
+
+  def arrange(self, customization: dict) -> dict:
+    """The driver's layout as it is drawn over the 3D view (arrange.py), worked out once per saved layout."""
+    if customization is not self._arranged_from:
+      from openpilot.starpilot.pine.arrange import arranged
+      self._arranged, self._arranged_from = arranged(customization, self.viewport), customization
+    return self._arranged
 
   # The button
 
@@ -347,7 +360,7 @@ class PineView:
 
   def drag(self, kind: str, x: float, y: float) -> bool:
     """A finger anywhere else on the 3D view turns it."""
-    if not self._texture or not self.active:
+    if not self.showing:
       self.orbit.release()
       return False
     return self.orbit.drag(kind, x, y, self.viewport)

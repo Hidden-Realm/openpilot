@@ -335,7 +335,7 @@ def test_a_car_on_a_mapped_street_is_drawn_along_it():
   things = [{"id": 5, "kind": "car", "x": 40.0, "y": 25.0, "z": 0.0, "yaw": math.pi / 2 + 0.4, "vx": 0.0, "vy": 0.0, "moving": False, "lamp": ""}]
   for _ in range(20):
     drive(world, 0.05, speed=0.0, model=model(), sense={"map": report, "lines": [], "things": things})
-  car = world.seen.known[5]
+  car = world.seen.known[5]  # where the street crosses the other side of the highway
   assert abs(car.yaw - math.pi / 2) < 0.1 and abs(car.y - 25.0) < 0.5 and car.fade > 0.9
 
 

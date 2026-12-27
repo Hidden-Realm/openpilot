@@ -53,6 +53,10 @@ class TorqueBarWidget:
     if not enabled:
       return
     cap_radius = LARGE_CAP_RADIUS if screen_width == 2160 else CAP_RADIUS
+    hang = placement(state.customization, profile, 'torque_bar').get('hang')
+    if hang is not None and not self._painter.software_renderer:  # from the top edge, in the 3D view
+      self._painter.render(rect, torque, alpha, screen_width, cap_radius, hang=hang)
+      return
     dx, dy = widget_offset(state.customization, profile, 'torque_bar')
     if profile == 'compact':
       # Operation Redshift keeps the original painter bounds. Saved placements are absolute.

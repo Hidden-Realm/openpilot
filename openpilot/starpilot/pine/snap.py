@@ -133,16 +133,13 @@ class Streets:
     dx, dy = x - self.starts[:, 0], y - self.starts[:, 1]
     along = np.clip(dx * self.ways[:, 0] + dy * self.ways[:, 1], 0.0, self.lengths)
     apart = np.hypot(dx - along * self.ways[:, 0], dy - along * self.ways[:, 1])
-    best = int((apart - self.halves).argmin())
+    same = self.ways @ (math.cos(yaw), math.sin(yaw))
+    apart = np.where(abs(same) > math.cos(ALONG), apart - self.halves, np.inf)  # at a crossing, the one it points along
+    best = int(apart.argmin())
     width = float(self.halves[best])
-    if apart[best] > width + BESIDE:
+    if apart[best] > BESIDE:
       return None
-    way = math.atan2(float(self.ways[best, 1]), float(self.ways[best, 0]))
-    off = turned(yaw - way)
-    back = abs(off) > math.pi / 2
-    if abs(off if not back else turned(off + math.pi)) > ALONG:
-      return None
-    way = turned(way + math.pi) if back else way
+    way = turned(math.atan2(float(self.ways[best, 1]), float(self.ways[best, 0])) + (math.pi if same[best] < 0 else 0.0))
     # To the left of the road's middle, looking the way the vehicle does.
     c, s = math.cos(way), math.sin(way)
     px, py = (float(value) for value in self.starts[best] + along[best] * self.ways[best])

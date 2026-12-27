@@ -594,7 +594,10 @@ class ProjectionOnroad:
           # The car screen's display options live in the AA layout, not the comma's settings.
           self._projection_appearance = self._own_appearance(state.appearance)
           self._base_appearance = state.appearance
-        state = replace(state, customization=self._projection_customization, appearance=self._projection_appearance,
+        layout = self._projection_customization
+        if self.pine is not None and self.pine.showing:
+          layout = self.pine.arrange(layout)
+        state = replace(state, customization=layout, appearance=self._projection_appearance,
                         reverse_driver_camera=False)
       # Touch hit-tests read viewport_width; the view draws at the car canvas width (1920 for a 1280x720 head unit).
       if state.viewport_width != self.width:
