@@ -15,6 +15,8 @@ import numpy as np
 from openpilot.starpilot.pine.arrange import BORDER, Box, pill_place
 from openpilot.starpilot.soloist.now_playing import ELSEWHERE, elapsed_ms
 from openpilot.starpilot.ui import clip
+from openpilot.starpilot.ui.navigation_icons import icon_name
+from openpilot.starpilot.ui.navigation_state import distance_text
 from openpilot.starpilot.ui.onroad_now_playing import (ACCENT, BUTTON_R, DIM, MUTED, PLAY_R, REPEAT_NEXT, TEXT, TIMES, _note, _play, _play_pause, _repeat,
                                                        _shuffle, _skip, _speaker, clock_text, nfc, pill_rows)
 from openpilot.starpilot.ui.presentation import FontRole
@@ -106,6 +108,7 @@ class Music:
                now_ms: Callable[[], float] = lambda: time.time() * 1000):  # noqa: TID251 song positions count from the epoch
     self.card, self.feed, self.control, self.viewport, self.clock, self.now_ms = card, feed, control, viewport, clock, now_ms
     self.fonts = card.fonts
+    self.navigation = None  # the turn card, for its pictures
     self.open = False
     self.tab, self.inside_list = "queue", None  # and the playlist that was opened from it
     self.pages = 1
@@ -380,6 +383,11 @@ class Music:
     if speed is None:
       return
     metric = bool(state.metric)
+    if (nav := getattr(state, "navigation", None)) is not None and self.navigation is not None and not nav.arrived:
+      icon = self.navigation._icon(icon_name(nav.maneuver_type, nav.modifier))
+      rl.draw_texture_pro(icon, rl.Rectangle(0, 0, icon.width, icon.height), rl.Rectangle(x + 402, middle - 31, 62, 62), rl.Vector2(0, 0), 0, rl.WHITE)
+      away = distance_text(nav.distance_m, metric)
+      self.fonts.draw(away, FontRole.BOLD, 36, x + 476, middle - self.fonts.measure(away, FontRole.BOLD, 36).height / 2, TEXT)
     number, unit = str(round(speed * (3.6 if metric else 2.2369362921))), "km/h" if metric else "mph"
     small, size = self.fonts.measure(unit, FontRole.SEMI_BOLD, 24), self.fonts.measure(number, FontRole.BOLD, 66)
     right = x + width - 44

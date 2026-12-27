@@ -7,12 +7,14 @@ the standard library, so the scene can be tested without a screen.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import itertools
 
 import numpy as np
 
 # Strip kinds, which are also the shader's color numbers. TURN is a turn lane between yellow lines, MEDIAN a painted median, WALK a crosswalk.
-ROAD, SOLID, DASHED, EDGE, ACTIVE, IDLE, STOP, SHADOW, TURN, MEDIAN, YELLOW_PAINT, WALK = range(12)
-TINT_COUNT = 12
+# ROUTE where the navigation goes.
+ROAD, SOLID, DASHED, EDGE, ACTIVE, IDLE, STOP, SHADOW, TURN, MEDIAN, YELLOW_PAINT, WALK, ROUTE = range(13)
+TINT_COUNT = 13
 # A line whose paint was read has kind PAINT plus these bits.
 PAINT = 16
 LEFT_DASHED, RIGHT_DASHED, DOUBLE, YELLOW = 1, 2, 4, 8
@@ -31,6 +33,14 @@ STRIP_VALUES = 7  # x, y, z, across, along, kind, alpha
 MAX_QUADS = 40  # shadows
 # Where the strips ahead are sampled: dense near the car, sparse far away.
 DISTANCE = (122.0 * (np.arange(COLUMNS) / (COLUMNS - 1)) ** 1.6).astype(np.float32)
+
+
+_numbers = itertools.count(1)
+
+
+def fresh() -> int:
+  """A number no other piece of any scene has had, by which the renderer knows what it has on the graphics chip."""
+  return next(_numbers)
 
 
 @dataclass

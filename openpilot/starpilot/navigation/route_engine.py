@@ -12,6 +12,8 @@ EARTH_RADIUS = 6371007.2
 MAX_POINTS = 20000
 PREVIEW_POINTS = 512
 PREVIEW_TOLERANCE_M = 1.0
+NEAR_EVERY_M, NEAR_BEHIND_M, NEAR_AHEAD_M = 4000., 1000., 6000.  # a long route is shown in full detail around the car, changing this seldom
+NEAR_POINTS = 192
 HEADING_CHECK_MPS = 8.          # pointing away from the route counts as off it only at road speed, not on ramps or in lots
 SLOW_MPS = 5.
 SLOW_OFF_ROUTE_M = 75.          # slower than SLOW_MPS, the car must be this far from the line to be off it
@@ -126,6 +128,7 @@ class Progress:
   off_route: bool
   arrived: bool
   separation: float = 0.
+  along: float = 0.
 
 
 class NavigationRoute:
@@ -159,12 +162,24 @@ class NavigationRoute:
       if self.total_distance < 1 or offset < 1:
         raise ValidationError('The route is empty')
       self.starts = [step.start for step in self.steps]
-      self._preview = [{'longitude': self.points[i][0], 'latitude': self.points[i][1]} for i in simplify(self.points)]
+      self._shown = simplify(self.points)
+      self._preview = [{'longitude': self.points[i][0], 'latitude': self.points[i][1]} for i in self._shown]
+      self._near: tuple[int, list[dict]] | None = None
     except (KeyError, TypeError, IndexError, AttributeError):
       raise ValidationError('The map service returned an incomplete route') from None
 
-  def preview(self) -> list[dict]:
-    return self._preview
+  def preview(self, along: float | None = None) -> list[dict]:
+    """The line to draw. ``along`` is how far the car is on a route too long to show every bend of."""
+    if along is None or len(self._shown) < PREVIEW_POINTS:
+      return self._preview
+    part = int(along // NEAR_EVERY_M)
+    if self._near is None or self._near[0] != part:
+      first = max(0, bisect_right(self.cumulative, part * NEAR_EVERY_M - NEAR_BEHIND_M) - 1)
+      last = min(len(self.points), bisect_right(self.cumulative, part * NEAR_EVERY_M + NEAR_AHEAD_M) + 1)
+      near = [first + i for i in simplify(self.points[first:last], NEAR_POINTS)]
+      far = [i for i in simplify(self.points, PREVIEW_POINTS - NEAR_POINTS) if not first <= i < last]
+      self._near = part, [{'longitude': self.points[i][0], 'latitude': self.points[i][1]} for i in sorted({*near, *far})]
+    return self._near[1]
 
   def progress(self, position, speed: float | None, bearing: float | None = None) -> Progress:
     best = (float('inf'), 0., 0)
@@ -204,7 +219,7 @@ class NavigationRoute:
                               math.cos(lat1) * math.sin(lat2) - math.sin(lat1) * math.cos(lat2) * math.cos(delta)))
       misaligned = abs((direction - bearing + 180) % 360 - 180) > 75
     arrived = known_speed and speed < 2 and distance(position, self.points[-1]) < 40 and instruction['remainingDistanceMeters'] < 40
-    return Progress(instruction, next_maneuver, separation > threshold or misaligned, arrived, separation)
+    return Progress(instruction, next_maneuver, separation > threshold or misaligned, arrived, separation, self.cumulative[segment])
 
 
 class MapboxRouteEngine:

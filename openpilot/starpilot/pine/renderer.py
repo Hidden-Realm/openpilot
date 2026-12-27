@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from openpilot.starpilot.pine import gl as api, native
-from openpilot.starpilot.pine.scene import (ACTIVE, COLUMNS, DASHED, EDGE, IDLE, MAX_QUADS, MEDIAN, ROAD, ROWS, SHADOW, SOLID, STOP, STRIP_VALUES,
+from openpilot.starpilot.pine.scene import (ACTIVE, COLUMNS, DASHED, EDGE, IDLE, MAX_QUADS, MEDIAN, ROAD, ROUTE, ROWS, SHADOW, SOLID, STOP, STRIP_VALUES,
                                             SURFACE_ROWS, TINT_COUNT, TURN, WALK, YELLOW_PAINT, Scene)
 
 MODELS = Path(__file__).with_name("assets") / "models.npz"
@@ -52,7 +52,7 @@ in vec3 world;
 in vec2 cell;
 flat in int kind;
 in float alpha;
-uniform vec4 tint[12];
+uniform vec4 tint[13];
 uniform vec4 part;  // how clearly all of it is drawn, from where to where our own mapped road begins, and from where on behind us
 out vec4 color;
 float dash(float along) {
@@ -86,6 +86,13 @@ void main() {
     float bar = fract(cell.y / 1.2);
     float line = max(fwidth(cell.y / 1.2), 0.01);
     a *= mix(0.5, smoothstep(0.0, line, bar) * (1.0 - smoothstep(0.5, 0.5 + line, bar)), 1.0 - smoothstep(0.3, 0.8, line));
+  } else if (kind == 12) {
+    // The route: arrowheads that point along it, on a calmer ground.
+    float arrow = fract((cell.y - 1.3 * (1.0 - across)) / 7.5);
+    float line = max(fwidth(cell.y) / 7.5, 0.01);
+    float head = smoothstep(0.0, line, arrow) * (1.0 - smoothstep(0.2, 0.2 + line, arrow)) * (1.0 - smoothstep(0.10, 0.30, line));
+    c.rgb = mix(c.rgb, vec3(0.92, 0.99, 1.0), 0.75 * head * (1.0 - smoothstep(0.62, 0.70, across)));
+    a *= (0.70 + 0.30 * smoothstep(0.80, 0.90, across)) * (1.0 - smoothstep(1.0 - 1.6 * soft, 1.0, across));
   } else if (kind == 8) {
     a *= 0.75 + 0.25 * across;
   } else if (kind == 0) {
@@ -200,7 +207,8 @@ void main() {
 
 TINTS = {ROAD: (0.140, 0.150, 0.172, 0.96), SOLID: (0.86, 0.89, 0.94, 0.95), DASHED: (0.86, 0.89, 0.94, 0.95), EDGE: (0.40, 0.44, 0.51, 0.75),
          ACTIVE: (0.18, 0.47, 1.0, 0.88), IDLE: (0.50, 0.55, 0.63, 0.34), STOP: (0.95, 0.97, 1.0, 0.98), SHADOW: (0.0, 0.0, 0.0, 0.62),
-         TURN: (0.95, 0.74, 0.22, 0.13), MEDIAN: (0.95, 0.74, 0.22, 0.42), YELLOW_PAINT: (0.98, 0.76, 0.20, 0.95), WALK: (0.86, 0.89, 0.94, 0.55)}
+         TURN: (0.95, 0.74, 0.22, 0.13), MEDIAN: (0.95, 0.74, 0.22, 0.42), YELLOW_PAINT: (0.98, 0.76, 0.20, 0.95), WALK: (0.86, 0.89, 0.94, 0.55),
+         ROUTE: (0.13, 0.72, 0.92, 0.66)}
 
 
 def look_at(eye, target):

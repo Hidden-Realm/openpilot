@@ -21,6 +21,9 @@ def keep_roads(earlier: dict, later: dict) -> None:
   before, after = earlier.get("map"), later.get("map")
   if before and after and "map" in before and "map" not in after and before.get("id") == after.get("id"):
     after["map"] = before["map"]
+  before, after = earlier.get("route"), later.get("route")
+  if before and after and "p" in before and "p" not in after and before.get("id") == after.get("id"):
+    after["p"] = before["p"]
 
 
 class CameraReader:

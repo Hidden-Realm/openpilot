@@ -16,7 +16,7 @@ import numpy as np
 
 from openpilot.starpilot.pine.mapped import Triangles
 from openpilot.starpilot.pine.scene import (COLUMNS, OURS, ROW_EDGES, ROW_EDGES_BEHIND, ROW_LANES, ROW_LANES_BEHIND, ROW_MEDIAN,
-                                                  ROW_MEDIAN_BEHIND, ROW_ROAD, STRIP_VALUES, MapScene)
+                                                  ROW_MEDIAN_BEHIND, ROW_ROAD, STRIP_VALUES, MapScene, fresh)
 
 LOOK_AGAIN = 0.35  # s between two pictures that may be kept
 RECENT = 5  # how many of them the best is chosen from
@@ -69,7 +69,6 @@ class Memory:
   kept: list[Kept] = field(default_factory=list)
   _looks: deque = field(default_factory=lambda: deque(maxlen=RECENT))
   _clock: float = 0.0
-  _number: int = 0
   _poor: float = 0.0
 
   def update(self, strips: np.ndarray, worth: float, place: tuple[float, float, float], dt: float, jumped: bool = False) -> None:
@@ -98,12 +97,11 @@ class Memory:
       # The same road seen again from farther along replaces what was kept of it.
       item.replaced = item.replaced or abs(_turned(item.look.place[2] - look.place[2])) < SAME
     self.kept = self.kept[-(MOST - 1):]
-    self._number += 1
     road = look.strips[0]
     line = (road[::4, 0, :2] + road[::4, 1, :2])[road[::4, 0, 6] > 0.1] / 2
     triangles, shown = _triangles(look.strips)
     lines = look.strips[[row for row in shown if row >= SURFACES]][:, LOOKED_AT]
-    self.kept.append(Kept(look, MapScene(triangles, self._number), line, self._clock, paint=1.0, rows=lines[..., :2].mean(axis=2),
+    self.kept.append(Kept(look, MapScene(triangles, fresh()), line, self._clock, paint=1.0, rows=lines[..., :2].mean(axis=2),
                           alpha=lines[:, :, 0, 6].copy(), clear=np.ones(len(lines), bool), shown=np.zeros((len(lines), 2))))
 
   def glide(self, place: tuple[float, float, float]) -> None:

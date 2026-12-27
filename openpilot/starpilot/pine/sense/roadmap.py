@@ -521,6 +521,11 @@ class RoadMap:
 
   # Where the car is
 
+  @property
+  def placed(self) -> bool:
+    """Whether it is known where the car is and which way it points."""
+    return self._heading_known and self._fix_age < GPS_KEEPS
+
   def move(self, speed: float, turn: float, dt: float) -> None:
     self.clock += dt
     self.speed = speed

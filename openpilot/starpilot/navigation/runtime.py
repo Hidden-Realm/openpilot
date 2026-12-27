@@ -193,7 +193,7 @@ class RouteRuntime:
     if self.arrived_since and now_ns - self.arrived_since >= END_ROUTE_NS:
       self._end_route(settings['revision'])
     result.update(status='arrived' if arrived else 'guiding', instruction=progress.instruction,
-                  nextManeuver=progress.next_maneuver, route=self.route.preview(),
+                  nextManeuver=progress.next_maneuver, route=self.route.preview(progress.along),
                   controlValid=bool(speed is not None and fresh and drive_id > 0 and not progress.off_route and not arriving and stamp >= drive_id))
     return result
 

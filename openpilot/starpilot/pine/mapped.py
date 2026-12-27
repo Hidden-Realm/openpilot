@@ -14,7 +14,7 @@ import math
 import numpy as np
 
 from openpilot.starpilot.pine.scene import (DOUBLE, EDGE, LEFT_DASHED, MAPPED, OURS, PAINT, RIGHT_DASHED, ROAD, STRIP_VALUES,
-                                                                  WALK, YELLOW, MapScene, Thing)
+                                                                  WALK, YELLOW, MapScene, Thing, fresh)
 from openpilot.starpilot.pine.snap import Streets
 
 OUR_ROAD, OPPOSITE, ONE_WAY, RAMP, SMALL, LANE = 1, 2, 4, 8, 16, 32  # a road's flags
@@ -140,8 +140,43 @@ def build(drawing: dict) -> Triangles | None:
   return builder.done(over)
 
 
-class MapLayer:
+class Anchored:
+  """Something that lies still on the ground, and where the car is on that: in meters from a fixed point, by the reader's reports."""
+
   def __init__(self):
+    self._x = self._y = self._heading = 0.0
+    self._off = (0.0, 0.0, 0.0)
+    self._placed = False
+
+  def stand(self, at, age: float, speed: float, turn: float, hidden: bool) -> bool:
+    """The car was at ``at`` ``age`` seconds ago. True when that is another place than was thought, and it is there at once."""
+    x, y, heading = at
+    middle = heading + turn * age / 2
+    x, y, heading = x + math.cos(middle) * speed * age, y + math.sin(middle) * speed * age, heading + turn * age
+    if not self._placed or hidden or math.hypot(x - self._x, y - self._y) > JUMP:
+      self._x, self._y, self._heading, self._off, self._placed = x, y, heading, (0.0, 0.0, 0.0), True
+      return True
+    self._off = x - self._x, y - self._y, turned(heading - self._heading)
+    return False
+
+  def glide(self, speed: float, turn: float, dt: float) -> None:
+    middle = self._heading + turn * dt / 2
+    part = 1 - math.exp(-dt / SETTLE)
+    dx, dy, way = (value * part for value in self._off)
+    self._x += math.cos(middle) * speed * dt + dx
+    self._y += math.sin(middle) * speed * dt + dy
+    self._heading = turned(self._heading + turn * dt + way)
+    self._off = tuple(value * (1 - part) for value in self._off)
+
+  def from_ground(self) -> tuple[float, float, float, float]:
+    """From there to the car: turned back by its heading, then shifted."""
+    c, s = math.cos(self._heading), math.sin(self._heading)
+    return c, -s, -(c * self._x + s * self._y), s * self._x - c * self._y
+
+
+class MapLayer(Anchored):
+  def __init__(self):
+    super().__init__()
     self.scene = MapScene()
     self.on = True  # the driver's choice
     self._state = STATES[0]
@@ -149,10 +184,6 @@ class MapLayer:
     self.fade = 0.0
     self._age = 1e3
     self._id = None
-    self._next: tuple[int, Triangles | None, list] | None = None
-    self._x = self._y = self._heading = 0.0
-    self._off = (0.0, 0.0, 0.0)
-    self._placed = False
     self._lights: list = []
     self._pieces: tuple | None = None  # every road, straight piece by straight piece, for snap.Streets
     self._ours: tuple[np.ndarray, np.ndarray] | None = None  # points of our own road, and where its left edge, right edge and lane lines are there
@@ -168,36 +199,21 @@ class MapLayer:
     self._age = 0.0
     if (drawing := report.get("map")) is not None and drawing["id"] != self._id:
       self._id, self._lights = drawing["id"], drawing["lights"]
-      self.scene.triangles, self.scene.number = build(drawing), self.scene.number + 1
+      self.scene.triangles, self.scene.number = build(drawing), fresh()
       self._ours, self._pieces = self._own_paint(drawing), self._straight(drawing)
     if "at" not in report or report.get("id") != self._id:
       return
-    x, y, heading = report["at"]
-    middle = heading + turn * age / 2
-    x, y, heading = x + math.cos(middle) * speed * age, y + math.sin(middle) * speed * age, heading + turn * age
-    if not self._placed or self.fade < 0.05 or math.hypot(x - self._x, y - self._y) > JUMP:
-      if self._placed and self.fade > 0.05:
-        self.fade = 0.05  # another place: come back there instead of sliding over
-      self._x, self._y, self._heading, self._off, self._placed = x, y, heading, (0.0, 0.0, 0.0), True
-    else:
-      self._off = x - self._x, y - self._y, turned(heading - self._heading)
+    if self.stand(report["at"], age, speed, turn, self.fade < 0.05):
+      self.fade = min(self.fade, 0.05)  # another place: come back there instead of sliding over
 
   def advance(self, speed: float, turn: float, dt: float) -> None:
     self._age += dt
     if self._age > KEEP:
       self._state, self.why = STATES[0], "no reports"
-    middle = self._heading + turn * dt / 2
-    part = 1 - math.exp(-dt / SETTLE)
-    dx, dy, way = (value * part for value in self._off)
-    self._x += math.cos(middle) * speed * dt + dx
-    self._y += math.sin(middle) * speed * dt + dy
-    self._heading = turned(self._heading + turn * dt + way)
-    self._off = tuple(value * (1 - part) for value in self._off)
+    self.glide(speed, turn, dt)
     shown = self.state == STATES[2] and self._placed and self.scene.triangles is not None
     self.fade += ((1.0 if shown else 0.0) - self.fade) * (1 - math.exp(-dt / (0.5 if shown else 0.3)))
-    c, s = math.cos(self._heading), math.sin(self._heading)
-    # From the map to the car: turned back by its heading.
-    self.scene.place = c, -s, -(c * self._x + s * self._y), s * self._x - c * self._y
+    self.scene.place = self.from_ground()
     self.scene.alpha = self.fade if self.fade > 0.01 else 0.0
 
   @staticmethod

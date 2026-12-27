@@ -22,6 +22,7 @@ ARC_WIDTH = 0.37, 710.0  # of the screen, and at most
 PILL = (860, 118)  # the music pill: width and height
 SPEED_LEFT = 100  # where the speed's group begins: three digits reach a little farther left
 SPEED_INK = (-70, 40, 510, 195)  # of the group: what is drawn of it at most, from its corner
+CARD_TOP, CARD_ABOVE = 355, 186  # where the turn card is unless the driver moved it, and how far above the bottom it goes: over the map sign
 UNDER = ("pip_left", "pip_right", "nav_map", "torque_bar", "now_playing", "rear_fog")  # drawn beneath, or not drawn
 
 
@@ -105,6 +106,11 @@ def arranged(document: dict, viewport: tuple[float, float]) -> dict:
         at = at[0], arc[1] + arc[3] + GAP - SPEED_INK[1] * scale
       move("current_speed", at[0] + left * scale, at[1] + top * scale)
     taken.append(ink(at))
+  if "nav_card" in there and there["nav_card"][1] == CARD_TOP and "nav_map" not in there:
+    # Where it usually is it would cover the street that a right turn goes into.
+    x, _, _, height = there["nav_card"]
+    move("nav_card", x, viewport[1] - CARD_ABOVE - height)
+    there["nav_card"] = boxes(result, viewport)["nav_card"]
   # What is in the way of either now goes below it.
   for key in sorted(there, key=lambda key: there[key][1]):
     if key == "current_speed" or key in UNDER:

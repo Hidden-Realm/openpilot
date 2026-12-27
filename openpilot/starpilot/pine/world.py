@@ -34,10 +34,11 @@ from openpilot.starpilot.pine.mapped import MapLayer
 from openpilot.starpilot.pine.memory import Memory
 from openpilot.starpilot.pine.nearby import real_side
 from openpilot.starpilot.pine.orbit import Orbit
+from openpilot.starpilot.pine.route import RouteLayer
 from openpilot.starpilot.pine.scene import (ACTIVE, COLUMNS, DISTANCE, DOUBLE, EDGE, IDLE, LANES, PAINT, ROAD, ROW_EDGES,
                                                                   ROW_EDGES_BEHIND, ROW_LANES, ROW_LANES_BEHIND, ROW_MEDIAN, ROW_MEDIAN_BEHIND,
                                                                   ROW_PATH, ROW_ROAD, ROW_ROAD_BEHIND, ROW_STOPS, SOLID, STOP, TURN, YELLOW, Remembered, Scene,
-                                                                  Thing, band, ribbon)
+                                                                  Thing, band, fresh, ribbon)
 from openpilot.starpilot.pine.snap import Road, on_road
 from openpilot.starpilot.pine.seen import LENGTHS, MODELS, SHADOWS, WIDTHS, SeenThings
 
@@ -286,7 +287,8 @@ class World:
     self._own_road: Road | None = None  # for snapping vehicles to it
     self._streets = None
     self.mapped = MapLayer()
-    self.scene.mapped = self.mapped.scene
+    self.route = RouteLayer()
+    self.scene.mapped, self.scene.route = self.mapped.scene, self.route.scene
     self.orbit = Orbit()
     self.trail = Trail()
     self.memory = Memory()
@@ -397,6 +399,8 @@ class World:
       self.markings.report(sense["lines"], self.speed * age)
     if "map" in sense:
       self.mapped.report(sense["map"], age, self.speed, self.turn)
+    if "route" in sense:
+      self.route.report(sense["route"], age, self.speed, self.turn)
 
   @staticmethod
   def planned_stop(model) -> float | None:
@@ -614,6 +618,7 @@ class World:
     self.markings.move(speed * dt, dt)
     self.seen.advance(speed, self.turn, dt)
     self.mapped.advance(speed, self.turn, dt)
+    self.route.advance(speed, self.turn, dt)
     if sense is not None:
       self.read_sense(sense, sense_age)
     self.road_fade = ease(self.road_fade, 1.0 if live else 0.0, dt, 0.35)
@@ -635,7 +640,9 @@ class World:
     scene = self.scene
     if build:
       self._road(scene, self._since)
-      scene.version, scene.place = scene.version + 1, (1.0, 0.0, 0.0, 0.0)
+      seen = min(self._reach, max(self._path_end, 25.0)) if self.road_there * self.road_fade > 0.4 else 0.0
+      self.route.lay(DISTANCE, self._path, seen, self.mapped.fade > 0.5)
+      scene.version, scene.place = fresh(), (1.0, 0.0, 0.0, 0.0)
       self._waited, self._since, self._moved = 0, 0.0, (0.0, 0.0, 0.0)
     else:
       self.memory.glide((float(self.trail.position[0]), float(self.trail.position[1]), self.trail.heading))

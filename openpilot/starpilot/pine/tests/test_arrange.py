@@ -29,8 +29,11 @@ def test_nothing_covers_the_arc_and_the_saved_layout_stays(viewport):
   assert 90 < placed["current_speed"][0] < 120 and placed["current_speed"][1] == boxes(saved, viewport)["current_speed"][1]
   sign, speed = placed["cruise_limits"], placed["current_speed"]
   assert sign[1] > speed[1] + 230 and not meets(sign, placed["cem_gauge"])  # under it, and above the gauge
-  for key in ("steering_wheel", "driver_monitor", "following_distance", "cem_gauge", "nav_card"):
+  for key in ("steering_wheel", "driver_monitor", "following_distance", "cem_gauge"):
     assert placed[key] == boxes(saved, viewport)[key]
+  card = placed["nav_card"]
+  assert card[1] > 0.5 * viewport[1] and card[1] + card[3] < viewport[1] - 170  # clear of a street to the right, and of the map sign
+  assert boxes(arranged(layout(viewport, nav_card={"y": 400}), viewport), viewport)["nav_card"][1] == 400
   assert "now_playing" not in placed and not meets(pill_place(viewport), placed["driver_monitor"])
 
 

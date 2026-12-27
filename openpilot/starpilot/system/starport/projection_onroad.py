@@ -228,6 +228,7 @@ class ProjectionOnroad:
         self._resources.callback(self.pine.close)
         if self.now_playing_feed is not None and getattr(native, 'pine_music', None) is not None:
           self.pine.music = native.pine_music(self.onroad.now_playing, native.now_playing_control, viewport)
+          self.pine.music.navigation = getattr(self.onroad, 'navigation', None)
           self._resources.callback(self.pine.music.close)
       self.onroad.projection_exit_layer = self._corner_buttons
       self.monitor = native.monitor(native.profile.LARGE)

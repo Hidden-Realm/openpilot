@@ -84,6 +84,10 @@ class Eyes:
     from openpilot.starpilot.pine.sense.place import Level
     from openpilot.starpilot.pine.sense.tracks import Tracker
     self.detector, self.faces, self.roads = detector, faces, roads
+    self.route = None
+    if roads is not None:
+      from openpilot.starpilot.pine.sense.route import RouteAhead
+      self.route = RouteAhead()
     self.map_on = True  # the driver's choice; where the car is on the map is followed anyway
     self.paint, self.tracker = PaintReader(), Tracker()
     self.boxes: list[tuple[float, float, float, float]] = []
@@ -214,6 +218,8 @@ class Eyes:
               "things": self.tracker.result(self._path)}
     if self.roads is not None:
       report["map"] = self.roads.report() if self.map_on else {"state": "gray", "why": ""}
+      if (route := self.route.report(self.roads, time.monotonic_ns(), self.clock)) is not None:
+        report["route"] = route
     return report
 
 
@@ -360,6 +366,8 @@ def run(sock: socket.socket, *, cameras_on: bool = True, boost: bool = False, ro
       # How far the car has come from there when the picture was taken, which is the time everything here is kept at.
       taken = eof - (time.clock_gettime_ns(time.CLOCK_BOOTTIME) - time.monotonic_ns())
       eyes.roads.fix(stamp, place.latitude, place.longitude, bearing(place), (taken - stamp) / 1e9 + GPS_LATE)
+    if gps and sm.updated["starpilotNavigation"]:
+      eyes.route.read(sm["starpilotNavigation"], sm.logMonoTime["starpilotNavigation"], sm.valid["starpilotNavigation"])
     age = time.clock_gettime(time.CLOCK_BOOTTIME) - eof / 1e9
     if not 0 <= age < MAX_AGE:
       continue
@@ -419,7 +427,7 @@ def run(sock: socket.socket, *, cameras_on: bool = True, boost: bool = False, ro
     if fresh:
       age = time.clock_gettime(time.CLOCK_BOOTTIME) - eof / 1e9
       report = eyes.report()
-      say(age=round(age, 3), **(report if cameras_on else {"map": report["map"]}))
+      say(age=round(age, 3), **(report if cameras_on else {key: report[key] for key in ("map", "route") if key in report}))
     if now - told > 60.0:
       texts = [f"{name} {len(times) / (now - told):.1f}/s at {1000 * float(np.median(times)):.0f} ms" for name, times in spent.items() if times]
       rests = f", rested {throttle.rests}x: {throttle.reason}" if throttle.rests else ""
