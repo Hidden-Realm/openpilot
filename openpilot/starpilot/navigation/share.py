@@ -8,7 +8,7 @@ COORDINATES = (re.compile(rf'!3d{NUMBER}!4d{NUMBER}'), re.compile(rf'[?&:](?:q|q
 WAZE_SHORT = re.compile(r'https://(?:www\.)?waze\.com/ul/h([0-9b-hjkmnp-z]{4,12})(?![0-9a-z])', re.I)
 GEOHASH = '0123456789bcdefghjkmnpqrstuvwxyz'
 QUERY = re.compile(r'[?&:](?:q|query|daddr|destination)=([^&#]+)')
-QUERY_KEYS = ('q', 'query', 'daddr', 'destination')
+QUERY_KEYS = ('q', 'query', 'daddr', 'destination', 'address', 'name')  # the last two are Apple's
 LINK = re.compile(r'https://[^\s<>"]+')
 MAP_HOST = re.compile(r'(?:[a-z0-9-]+\.)*google\.com|(?:maps\.app\.)?goo\.gl|maps\.apple(?:\.com)?|(?:[a-z0-9-]+\.)?waze\.com')
 

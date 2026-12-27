@@ -342,7 +342,7 @@ export const NavigationPage = {
     gpsChoices() { return GPS_MODES.map((mode) => ({ value: mode.value, label: mode.label, detail: mode.hint })) },
     destinationWays() {
       return [{ icon: "bi-search", title: "Search here", detail: "Type an address or place on the Destination page." },
-        { icon: "bi-link-45deg", title: "Paste a Google Maps link", detail: "Paste a place link into search, short links included." },
+        { icon: "bi-link-45deg", title: "Paste a Google or Apple Maps link", detail: "Paste a place link into search, short links included." },
         { icon: "bi-android2", title: "Share from Android", detail: "Google Maps → Share → StarPilot. The route starts on your comma." },
         { icon: "bi-apple", title: "Share from iPhone", detail: "Google Maps or Apple Maps → Share → StarPilot. The route starts on your comma." }]
     },

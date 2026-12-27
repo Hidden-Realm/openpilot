@@ -109,7 +109,7 @@ class RouteLayer(Anchored):
     self.turn_at = turn_at if turn_at < UPTO else None
     # To the side where the car is, and after a turn to the usual one.
     aside = min(max(way_y[near] * x[near] - way_x[near] * y[near], -ASIDE), ASIDE)
-    after = np.clip((ahead - turn_at + 4.0) / 12.0, 0.0, 1.0) if len(turns) else np.zeros(len(x))
+    after = np.clip((ahead - turn_at - 5.0) / 10.0, 0.0, 1.0) if len(turns) else np.zeros(len(x))
     offset = aside + (LANE_SIDE - aside) * after
     x, y = x - way_y * offset, y + way_x * offset
     # On the path, as far as that goes the same way.

@@ -24,6 +24,7 @@ PASSED = 2.5  # how much farther away something behind us counts
 APPEARS, LEAVES = 0.12, 0.18  # s
 LIGHT_HEIGHT = (3.0, 5.6)  # m, kept in the picture
 SPARE = 0.12  # m that two drawn vehicles may touch, all around
+NEARBY = 400.0  # square meters: no two that are farther apart can touch
 SLIP, SPIN = (0.9, 2.2), 0.6  # m/s sideways at which a vehicle that drives is corrected, the more it is off, and radians/s
 ASIDE = 0.06  # m
 SETTLE = 0.28  # s over which a new report corrects a place
@@ -164,12 +165,17 @@ class SeenThings:
     for seen in sorted(vehicles, key=lambda seen: (not seen.present, -seen.looks)):
       # Beside us it is hardly in any picture, but surely not in our own place: it gives way a little with every frame.
       beside = abs(seen.y - own[1]) > 0.9
-      if beside and overlap(seen.box, own, SPARE):
+      box = seen.box
+      if beside and overlap(box, own, SPARE):
         seen.y += math.copysign(ASIDE, seen.y - own[1])
-      if any(overlap(seen.box, box, SPARE) for box in (taken[1:] if beside else taken)):
-        seen.hidden = True
+        box = seen.box
+      x, y = box[:2]
+      for other in taken[1:] if beside else taken:
+        if (other[0] - x) ** 2 + (other[1] - y) ** 2 < NEARBY and overlap(box, other, SPARE):
+          seen.hidden = True
+          break
       else:
-        taken.append(seen.box)
+        taken.append(box)
 
   def near(self, x: float, y: float, along: float, aside: float) -> Seen | None:
     """The nearest vehicle around a place, by where it is drawn or where it was seen."""

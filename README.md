@@ -35,24 +35,46 @@ Then open the road view on the car screen and press the **road button** beside t
 | --- | --- |
 | ![Waiting at a junction, seen from above and behind](docs/pine/junction.png) **Junctions.** Cross streets, turn lanes, medians and lights come from the map; cars, buses and people from the cameras. | ![Seen from high above](docs/pine/above.png) **Any angle.** Drag to look from above, the side or the front. |
 | ![The same road without map data](docs/pine/cameras_only.png) **Cameras alone.** No map, no key, no internet: your own road, its lane paint and the traffic around you. | ![The same road with map data](docs/pine/road.png) **With the map.** The other side of the road, the cross street ahead and real lane counts join in. |
+| ![The route turns right at the next junction, a card shows the turn, and a music pill sits at the bottom](docs/pine/route.png) **Your route on the road.** It lies in your lane and leaves it at the turn, with the time and distance left. | ![A full-screen music player with playlists](docs/pine/music.png) **Music.** Tap the pill for the player. Tap *Back to PINE* for the road. |
 
-<sub>These pictures are drawn by PINE's own renderer from a made-up town (<a href="tools/pine/pictures.py">tools/pine/pictures.py</a>). No recorded drive is in this repository.</sub>
+<sub>These pictures are drawn by PINE's own renderer from a made-up town (<a href="tools/pine/pictures.py">tools/pine/pictures.py</a>), with made-up songs. No recorded drive is in this repository.</sub>
 
 ## What it does
 
 - **Sees traffic.** Cars, pickups, vans, trucks, buses, motorcycles, bicycles and people, with the direction they face, in every lane, oncoming too. Drawn vehicles
-  never overlap, slide sideways or spin on the spot.
+  keep to their lanes, side streets and driveways. They never overlap, slide sideways or spin on the spot.
 - **Reads paint.** Dashed, solid, double and yellow lines, turn lanes and medians, as they are on the road.
 - **Knows the road.** Matches GPS, cameras and map, and shows mapped roads only while they agree. A small sign says which: 🟢 both agree, 🟡 the map does not fit,
-  🔴 no map here.
+  🔴 no map here. Tap it to switch the map off: ⚪ cameras only.
+- **Shows the way.** Share a place from Apple Maps, Google Maps or Waze, and its route lies on the road in front of you. [Set it up](#navigation-and-music)
+- **Plays along.** A pill with the song, its cover and progress, and a full player behind it, through StarPort's Spotify or your phone's Bluetooth.
+- **Shows how hard it steers.** The arc at the top fills to the side the steering pulls to and turns orange near the car's limit.
 - **Counts lanes.** Mapbox does not, OpenStreetMap does. PINE matches the two and draws each road as wide as it is.
 - **Works offline.** Pick a state under *Speed Limit & Lane Maps* in Galaxy and its roads are kept on the comma. In a new area it fetches what is around you, over
   LTE too, and remembers roads you drive often.
-- **Runs on the comma alone.** One spare processor core. It slows down, then rests, whenever driving needs the comma. With a [Jetlink](openpilot/starpilot/models/JETLINK.md) or Chestnut
+- **Runs on the comma alone.** One spare processor core for the cameras. When driving needs the comma it draws less often and rests its detector, and it comes back by itself. With a [Jetlink](openpilot/starpilot/models/JETLINK.md) or Chestnut
   running the driving model, PINE uses the freed graphics chip for a detector that sees farther.
 - **Keeps your drives.** `http://galaxy.local:8090`: every drive as video, all logs, and the 3D view side by side with the real road. It opens on the comma's own
   hotspot; for your home Wi-Fi turn on *Drive Downloads On Wi-Fi*.
   [More](openpilot/starpilot/drive_server/README.md)
+
+## Navigation and music
+
+**Navigation**
+
+1. In Galaxy open **Navigation → Setup** and enter the public token (it starts with `pk.`) of a free [Mapbox](https://account.mapbox.com/access-tokens/) account.
+2. Put the [StarPilot app](https://firestar.link/ios) on your phone and connect it to the comma. On an iPhone, open a place in **Apple Maps**, tap **Share**, then
+   **StarPilot**. The first time, scroll the row of apps to **More** and turn StarPilot on. Without the app, copy the link and paste it into the search field of
+   Galaxy's Navigation page.
+3. The comma works out the route itself. PINE shows it as soon as there is a GPS fix.
+
+Apple Maps only hands over the place. The route and its turns come from Mapbox or Google, so they can differ from those on the phone.
+
+**Music**
+
+1. Set up Spotify in Galaxy under **Spotify & Phone Audio**. The pill appears by itself. *Up Next* and *Recent* work right away.
+2. For all your playlists and liked songs, sign in once under **Playlists on the Car Screen** on the same page. It leads you through making a free Spotify app of your
+   own, as Spotify asks. The sign-in stays on your comma.
 
 ## How it works
 
@@ -61,6 +83,7 @@ flowchart LR
   C[Road cameras] --> D[Vehicle detector] --> T[Tracker]
   C --> P[Paint reader]
   M[Mapbox roads] --> R[Map matcher]
+  N[Navigation route] --> W
   O[OpenStreetMap lane counts] --> R
   G[GPS] --> R
   P --> R
@@ -71,7 +94,8 @@ flowchart LR
   W --> S[3D view on the car screen]
 ```
 
-Everything runs in its own low-priority process and only ever reads what driving publishes. If PINE is slow or fails, the screen returns to the camera and says why.
+Everything runs in its own low-priority process and only ever reads what driving publishes. If PINE is slow it draws less often. After an error it starts again, and only
+when that does not help the screen stays with the camera and says why.
 The code lives in [`openpilot/starpilot/pine`](openpilot/starpilot/pine/__init__.py); the maps in [`openpilot/starpilot/navigation`](openpilot/starpilot/navigation).
 
 All switches are on the comma under **Settings → Device → System → Display**: *PINE 3D Road View*, *Find Traffic & Lane Markings*, *Mapped Roads*, *Larger Detector With Jetlink* and

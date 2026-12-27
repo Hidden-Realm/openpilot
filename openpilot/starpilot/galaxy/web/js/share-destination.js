@@ -23,7 +23,7 @@ export function parseSharedDestination(input) {
   if (waze) { const [latitude, longitude] = wazeGeohash(waze[1]); return { destination: { name: 'Shared destination', latitude, longitude } } }
   const number = '(-?\\d+(?:\\.\\d+)?)'
   const patterns = [new RegExp(`!3d${number}!4d${number}`),
-    new RegExp(`(?:[?&:](?:q|query|daddr|destination)=)${number},\\s*${number}`),
+    new RegExp(`(?:[?&:](?:q|query|daddr|destination|ll|coordinate)=)${number},\\s*${number}`),
     new RegExp(`geo:${number},\\s*${number}`), new RegExp(`to=ll\\.${number},\\s*${number}`), new RegExp(`@${number},\\s*${number}`)]
   for (const pattern of patterns) {
     const match = text.match(pattern)
@@ -39,7 +39,7 @@ export function parseSharedDestination(input) {
   return { query: query.slice(0, 200) }
 }
 
-export const SHORT_MAP_LINK = /https:\/\/(?:maps\.app\.goo\.gl|goo\.gl\/maps|(?:[a-z0-9-]+\.)?waze\.com\/ul)/
+export const SHORT_MAP_LINK = /https:\/\/(?:maps\.apple\/p\/|maps\.apple\.com\/|maps\.app\.goo\.gl|goo\.gl\/maps|(?:[a-z0-9-]+\.)?waze\.com\/ul)/
 
 // A pasted or shared map link opens its place; anything else is a search.
 export function isMapLink(input) {

@@ -18,6 +18,9 @@ test('waze links', () => {
 test('pasted map links open their place; words search', () => {
   assert.ok(isMapLink('Bellagio Hotel https://maps.app.goo.gl/AbC123'))
   assert.ok(isMapLink('https://goo.gl/maps/xyz'))
+  assert.ok(isMapLink('https://maps.apple/p/AbC-123'))
+  assert.ok(isMapLink('https://maps.apple.com/place?coordinate=41.5,-88.5&name=Park'))
+  assert.ok(isMapLink('https://maps.apple.com/place?address=1+Main+St'))
   assert.ok(isMapLink('https://www.google.com/maps/place/X/data=!3d36.1!4d-115.1'))
   assert.ok(!isMapLink('Starbucks'))
   assert.ok(!isMapLink('10 Main Street'))

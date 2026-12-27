@@ -48,6 +48,9 @@ ROUTE_AVOIDANCES = {'avoidTolls': 'toll', 'avoidHighways': 'motorway', 'avoidFer
 MAP_STYLES = {'light': 'mapbox/light-v11', 'dark': 'mapbox/dark-v11'}
 MAP_PROVIDERS = ('mapbox', 'google')
 SHORT_MAP_LINK = re.compile(r'https://(?:maps\.app\.goo\.gl|goo\.gl/maps)/[A-Za-z0-9_-]{1,64}')
+# What Apple Maps shares since iOS 26. It has no coordinates in it, but one of the addresses it leads to has, before the last one.
+SHORT_APPLE_LINK = re.compile(r'https://maps\.apple/p/[A-Za-z0-9_.~-]{1,128}')
+APPLE_MAP_HOST = re.compile(r'maps\.apple(?:\.com)?')
 GOOGLE_MAP_HOST = re.compile(r'(?:maps\.app\.goo\.gl|goo\.gl|(?:[a-z0-9-]+\.)*google\.com)')
 CONFIGURABLE = {'enabled', 'token', 'gpsSource', 'mapProvider', 'routeProvider', 'googleKey', 'turnSlowdownPercent'}
 KEEPS_ACTIVE = {'gpsSource', 'mapProvider', 'routeProvider', 'googleKey', 'turnSlowdownPercent'}
@@ -702,16 +705,20 @@ class NavigationOwner:
       return dict(test_key(key, self.session, GoogleBudget(self.google_root)), routes=routes.result(), places=places.result())
 
   def resolve_share(self, text) -> str:
-    """A shared Google Maps short link followed to the full link, which carries the place's coordinates."""
+    """A shared Google or Apple Maps short link followed to the full link, which carries the place's coordinates."""
     if not isinstance(text, str) or len(text) > 8192:
       raise ValidationError('The shared text could not be read')
+    from openpilot.starpilot.navigation.share import shared_coordinates
     match = SHORT_MAP_LINK.search(text)
+    apple = SHORT_APPLE_LINK.search(text) if match is None else None
+    match = match or apple
     if match is None:
       return text
+    hosts, extra = (APPLE_MAP_HOST, {'headers': {'User-Agent': 'Mozilla/5.0 (compatible; StarPilot)'}}) if apple else (GOOGLE_MAP_HOST, {})
     current = match.group(0)
-    for _ in range(4):
+    for _ in range(5 if apple else 4):
       try:
-        with self.session.get(current, allow_redirects=False, stream=True, timeout=(2., 2.)) as response:
+        with self.session.get(current, allow_redirects=False, stream=True, timeout=(2., 2.), **extra) as response:
           location = response.headers.get('Location') if 300 <= response.status_code < 400 else None
       except requests.RequestException:
         break
@@ -719,9 +726,15 @@ class NavigationOwner:
         break
       following = urljoin(current, location)
       parts = urlsplit(following)
-      if parts.scheme != 'https' or not GOOGLE_MAP_HOST.fullmatch(parts.hostname or '') or len(following) > 8192:
+      if parts.scheme != 'https' or not hosts.fullmatch(parts.hostname or '') or len(following) > 8192:
         break
       current = following
+      if apple and shared_coordinates(following) is not None:
+        break
+    else:
+      current = match.group(0) if apple else current
+    if apple and shared_coordinates(current) is None:
+      return text  # the words around the link are worth more than an address that leads nowhere
     return text.replace(match.group(0), current) if current != match.group(0) else text
 
   def share(self, text, expected_revision: str, authorized, intent_id=None) -> dict:

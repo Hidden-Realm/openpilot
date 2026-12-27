@@ -260,6 +260,19 @@ def test_shared_short_link_follows_google_redirects_only(owner):
     owner.resolve_share(None)
 
 
+def test_an_apple_short_link_is_followed_to_the_address_with_the_place_in_it(owner):
+  # Since iOS 26 the share sheet gives only these. What they lead to at last, for anything but an iPhone, says nothing.
+  place = 'https://maps.apple.com/place?address=1+Main+St&coordinate=41.5,-88.5&name=Apple+Park&place-id=I1'
+  short = 'https://maps.apple/p/Ab_C-12~3'
+  chain = {short: 'https://maps.apple.com/p/Ab_C-12~3', 'https://maps.apple.com/p/Ab_C-12~3': place, place: 'https://maps.apple.com/unsupported'}
+  owner.session = Redirects(chain)
+  assert owner.resolve_share(f'Apple Park {short}') == f'Apple Park {place}'
+  assert all(url != place for url, _ in owner.session.calls)
+  for broken in ({}, {short: 'https://maps.apple.com/unsupported'}, {short: 'https://evil.example/place?coordinate=1,2'}, {short: short}):
+    owner.session = Redirects(broken)
+    assert owner.resolve_share(f'Apple Park {short}') == f'Apple Park {short}'
+
+
 def geocoded(places):
   def respond(session, url, params):
     assert url.endswith('/geocode/v6/forward')
@@ -316,6 +329,12 @@ def test_share_geocodes_place_links_without_coordinates(keyed):
       keyed.share('https://www.google.com/maps/place/Nowhere,+1+Lost+Rd,+Atlantis/data=!4m2', status['revision'], True)
     assert error.value.query == 'Nowhere, 1 Lost Rd, Atlantis'
     assert [call.args[2]['q'] for call in provider.call_args_list] == ['1 Lost Rd, Atlantis', 'Nowhere, 1 Lost Rd, Atlantis']
+
+
+def test_an_apple_place_without_coordinates_is_looked_up(keyed):
+  with geocoded({'1 Main St, Springfield, IL': ('1 Main St', '1 Main St, Springfield, IL', 39.8, -89.6)}):
+    status = keyed.share('https://maps.apple.com/place?address=1+Main+St,+Springfield,+IL&map=explore', keyed.read()['revision'], True)
+  assert status['enabled'] and status['shared']['latitude'] == 39.8
 
 
 def test_share_without_a_map_place_asks_for_a_search(keyed):
