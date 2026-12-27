@@ -42,7 +42,7 @@ def test_navigation_forwards_new_phone_fixes_without_waiting_for_heartbeat(monke
       if frame[0] > 10:
         raise Finished
 
-  owner, runtime = Mock(), Mock()
+  owner, runtime = Mock(), Mock(hurries=False)
   # Only device-state validity is relevant to this loop; source selection is tested separately.
   class Master:
     valid, logMonoTime = {'deviceState': False}, {'deviceState': 0}
@@ -108,6 +108,26 @@ def configured(tmp_path):
   settings = owner.configure({'enabled': True, 'token': 'pk.test'}, '0', True)
   owner.select({'name': 'Destination', 'longitude': .01, 'latitude': 0.}, settings['revision'], True)
   return owner
+
+
+def test_a_wrong_turn_gets_a_new_route_without_delay(tmp_path, route):
+  owner, executor = configured(tmp_path), Executor()
+  runtime = RouteRuntime(owner, engine=SimpleNamespace(fetch=None), executor=executor)
+  second, at = 1_000_000_000, 10_000_000_000
+  runtime.update(at, (at, (0., 0.), 12., 90.), 9 * second)
+  assert runtime.hurries  # it waits for the first route
+  executor.jobs[0].set_result(route)
+  assert runtime.update(at + second, (at + second, (0., 0.), 12., 90.), 9 * second)['status'] == 'guiding' and not runtime.hurries
+  now, statuses = at + second, []
+  while len(executor.jobs) == 1 and now < at + 5 * second:
+    now += 200_000_000
+    statuses.append(runtime.update(now, (now, (.0005, .002), 12., 0.), 9 * second)['status'])
+    assert runtime.hurries
+  assert statuses[-1] == 'routing' and now - at - second <= 1_600_000_000  # and it is asked for in that very moment
+  executor.jobs[1].set_exception(OSError('no coverage'))
+  assert runtime.update(now + second, (now + second, (.0005, .002), 12., 0.), 9 * second)['status'] == 'routeUnavailable'
+  runtime.update(now + 7 * second, (now + 7 * second, (.0005, .002), 12., 0.), 9 * second)
+  assert len(executor.jobs) == 3
 
 
 def test_generation_discard_and_current_drive_control(tmp_path, route):

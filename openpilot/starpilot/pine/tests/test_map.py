@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from openpilot.starpilot.navigation.road_detail import CLASSES, CROSSWALK, ONE_WAY, SIGNALS, Detail, decode, encode, read_tile
+from openpilot.starpilot.navigation.road_detail import BRIDGE, CLASSES, CROSSWALK, ONE_WAY, SIGNALS, Detail, decode, encode, read_tile
 from openpilot.starpilot.navigation.road_tiles import EXTENT, TileFormatError, TileKey, decode_mvt_roads, lat_lon, meters_per_tile, world_xy
 from openpilot.starpilot.navigation.tests.test_road_tiles import _field, _geometry, _varint
 from openpilot.starpilot.pine import badge
@@ -107,6 +107,47 @@ TWO_WAY = town((CLASSES.index("tertiary"), False, "Main St", [(-900, 0), (900, 0
 
 def roads(place, detail=HIGHWAY):
   return Roads({KEY: detail}, HERE, np.array(place, float), 1)
+
+
+def drawn(detail, place=(0.0, -1.8), name="Main St"):
+  """The parts of each road that are drawn for a car on ``name``, as (flags, lowest x, lowest y, highest x, highest y)."""
+  found = roads(place, detail)
+  own = next(number for number, chain in enumerate(found.chains) if chain.name == name)
+  chain, parts = found.chains[own], []
+  for road in found.drawing(own, float(np.interp(place[0], chain.points[:, 0], chain.along)), 1, 6.0, 2)["roads"]:
+    points = np.array(road["p"]).reshape(-1, 2)[[int(item, 16) & SURFACE > 0 for item in road["m"]]] / 10
+    parts.append((road["f"], *points.min(axis=0).tolist(), *points.max(axis=0).tolist()))
+  return sorted(parts, key=lambda part: part[1])
+
+
+def test_only_what_belongs_to_the_road_ahead_is_drawn():
+  tertiary = CLASSES.index("tertiary")
+  main = (tertiary, False, "Main St", [(-900, 0), (900, 0)])
+  assert len(drawn(town(main, (STREET, False, "Behind", [(-300, 80), (300, 80)]), (SERVICE, False, "", [(-100, -40), (100, -40)])))) == 1
+  ours, across, joins, drive = drawn(town(main, (STREET, False, "Oak St", [(-60, -300), (-60, 300)]), (STREET, False, "Elm St", [(40, 0), (40, 300)]),
+                                          (SERVICE, False, "", [(90, 0), (90, -40), (160, -40)])))
+  assert -85 < across[2] < -65 and 65 < across[4] < 85 and joins[2] == 0 and 65 < joins[4] < 85  # not all the way behind the houses
+  assert -30 < drive[2] < -12 and drive[4] == 0  # the driveway's mouth, not the parking lot
+  frontage = drawn(town(main, (STREET, False, "Frontage Rd", [(-300, 20), (300, 20)])))
+  assert len(frontage) == 2 and frontage[1][3] > 150
+
+
+@pytest.mark.parametrize("half", (60, 12))
+def test_what_passes_over_us_is_not_drawn_on_our_road(half):
+  detail = town((PRIMARY, False, "Main St", [(-900, 0), (900, 0)]), (PRIMARY, False, "High St", [(100, -400), (100, -half)]),
+                (PRIMARY, False, "High St", [(100, -half), (100, half)]), (PRIMARY, False, "High St", [(100, half), (100, 400)]))
+  assert len(drawn(detail)) == 2
+  detail.flags[2] |= BRIDGE  # in two points, and without a level
+  assert len(drawn(detail)) == 1
+
+
+def test_what_was_learned_beside_one_road_does_not_shift_the_next_one_along():
+  town_map = drive_map()[0]
+  town_map.bias = np.array((0.0, 6.0))
+  town_map.heading = math.pi / 2  # turned off to the left: what was beside us is ahead now
+  for _ in range(40):
+    town_map.update(View(edges=(5.5, -5.5), road=True), 0.2)
+  assert abs(town_map.bias[1]) < 1
 
 
 def test_pieces_of_a_road_become_one_and_tiles_do_not_repeat_each_other():

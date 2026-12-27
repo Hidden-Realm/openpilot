@@ -67,6 +67,7 @@ from openpilot.starpilot.feature_capabilities import lateral_supported
 from openpilot.starpilot.controllers.mode_actions import SwitchbackStatusOwner, SwitchbackCooldown, ModeActionOwner
 from openpilot.starpilot.conditional_mode.runtime_settings import experimental_available
 from openpilot.starpilot.saved_source import read_saved
+from openpilot.starpilot.system.memory import LowMemory
 from openpilot.starpilot.feature_runtime import enabled as feature_enabled
 from openpilot.starpilot.car.volkswagen.aol import known_mqb_park_pause, mqb_esc_off_lateral_only, mqb_esc_state_current
 from openpilot.starpilot.nostalgia import LONGITUDINAL_ONLY_EVENTS, aol_no_entry, paddle_cancel, physical_cancel, saved_enabled as nostalgia_saved_enabled
@@ -101,6 +102,8 @@ HKG_ANGLE_LIMIT_WARNING_DEG = 176.0
 HKG_ANGLE_LIMIT_WARNING_NS = 200_000_000
 
 class SelfdriveD:
+  low_memory = LowMemory()
+
   def __init__(self, CP=None):
     self.params = Params()
 
@@ -544,7 +547,7 @@ class SelfdriveD:
       self.events.add(EventName.overheat)
     if self.sm['deviceState'].freeSpacePercent < 7 and not SIMULATION:
       self.events.add(EventName.outOfSpace)
-    if self.sm['deviceState'].memoryUsagePercent > 90 and not SIMULATION:
+    if self.low_memory.update(self.sm['deviceState'].memoryUsagePercent, self.sm.frame * DT_CTRL) and not SIMULATION:
       self.events.add(EventName.lowMemory)
 
     # Alert if fan isn't spinning for 5 seconds
@@ -1091,7 +1094,7 @@ class SelfdriveD:
         not self.sm.all_checks() or self.rk.lagging or
         self.sm['extrinsicsCalibration'].calStatus != log.ExtrinsicsCalibration.Status.calibrated or
         self.sm['deviceState'].thermalStatus >= ThermalStatus.overheated or
-        self.sm['deviceState'].freeSpacePercent < 7 or self.sm['deviceState'].memoryUsagePercent > 90 or
+        self.sm['deviceState'].freeSpacePercent < 7 or self.low_memory.on or
         self.sm['deviceMotion'].inputsOK is False or self.sm['deviceMotion'].posenetOK is False or
         self.sm.seen['vehicleParameters'] and not self.sm['vehicleParameters'].valid or
         any(self.sm['radarState'].radarErrors.to_dict().values()) or

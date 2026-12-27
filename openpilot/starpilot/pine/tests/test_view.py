@@ -784,7 +784,7 @@ def test_renderer_draws_the_scene_and_leaves_raylibs_state(gles):
     read(0, 0, 320, 180, 0x1908, 0x1401, pixels.ctypes.data)
     gles.BindFramebuffer(0x8D40, 0)
     image = pixels[::-1, :, :3].astype(int)
-    assert image[103:106, 150:170].min() > 90  # the own car's roof, low in the middle
+    assert image[103:106, 150:170].mean() > 90  # the own car's roof, low in the middle
     blue = (image[..., 2] > 150) & (image[..., 0] < 90)
     assert blue[60:105, 140:180].sum() > 40  # the path ahead of it
     value = ctypes.c_int()

@@ -7,6 +7,7 @@ import pytest
 from openpilot.cereal import messaging
 from openpilot.starpilot.navigation.road_tiles import DATA_ZOOM, meters_per_tile, world_xy
 from openpilot.starpilot.navigation.route_engine import PREVIEW_POINTS, NavigationRoute
+from openpilot.starpilot.pine.route import RouteLayer
 from openpilot.starpilot.pine.scene import DISTANCE, ROAD, ROUTE
 from openpilot.starpilot.pine.sense.client import keep_roads
 from openpilot.starpilot.pine.sense.roadmap import RoadMap
@@ -60,11 +61,33 @@ def test_the_reader_sends_the_stretch_around_the_car_once_and_where_it_is():
   roads.place = np.array((690.0, -2.0))
   assert route.report(roads, SECOND, 10.0)["id"] != first["id"]
   roads.place = np.array((400.0, 300.0))
-  assert route.report(roads, SECOND, 11.0) is None  # not on it
+  assert route.report(roads, SECOND, 11.0) == {"id": 0}  # not on it
   roads.place = np.array((500.0, 0.0))
-  assert route.report(roads, 9 * SECOND, 12.0) is None  # nothing has been heard of it for long
+  assert route.report(roads, 9 * SECOND, 12.0) == {"id": 0}  # nothing has been heard of it for long
   route.read(message([(0.0, 0.0), (700.0, 0.0)], status="arrived", at=9 * SECOND), 2, True)
-  assert route.report(roads, 9 * SECOND, 12.0) is None
+  assert route.report(roads, 9 * SECOND, 12.0) == {"id": 0}
+
+
+def test_after_a_wrong_turn_the_old_line_goes_and_the_new_one_comes_at_once():
+  route, roads, layer = RouteAhead(), road_map(east=300.0, north=-2.0), RouteLayer()
+
+  def show(seconds, now):
+    for step in range(round(seconds / 0.05)):
+      if step % 4 == 0 and (found := route.report(roads, SECOND, now + step * 0.05)) is not None:
+        layer.report(found, 0.1, 0.0, 0.0)
+      layer.advance(0.0, 0.0, 0.05)
+      layer.lay(np.arange(0.0, 100.0, 5.0), np.zeros(20), 80.0, True)
+  route.read(message([(0.0, 0.0), (320.0, 0.0), (320.0, 900.0)]), 1, True)
+  show(2.0, 0.0)
+  assert layer.fade > 0.9 and 5 < layer.turn_at < 25
+  route.read(message([], status="routing"), 2, True)
+  show(0.8, 2.0)
+  assert layer.fade < 0.15
+  route.read(message([(280.0, 0.0), (900.0, 0.0)]), 3, True)
+  route.report(roads, SECOND, 2.8)
+  route.again()  # the view was busy
+  show(1.0, 2.8)
+  assert layer.fade > 0.85 and layer.turn_at is None
 
 
 def test_a_road_that_is_driven_twice_is_told_apart_by_its_direction():

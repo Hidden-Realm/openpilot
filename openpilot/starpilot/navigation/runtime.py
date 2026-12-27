@@ -24,8 +24,9 @@ MOVING_MPS = 5.                 # a Google route asked for faster than this star
 TRAFFIC_EVERY_NS = 450_000_000_000  # Google's traffic corrects the arrival time this often (one Pro request)
 TRAFFIC_MIN_M = 2000.           # ...but not this close to the destination
 TRAFFIC_MATCH_M = 500.          # Google's answer must be for about the same remaining distance
-OFF_ROUTE_NS = 2_000_000_000    # off the route this long reroutes
+OFF_ROUTE_NS = 1_200_000_000    # off the route this long reroutes
 SLOW_OFF_ROUTE_NS = 8_000_000_000  # ...or this long when slower than SLOW_MPS (garages, lots)
+EVERY_NS, HURRY_NS = 1_000_000_000, 200_000_000  # between two updates, and while the car is off its route or waits for one
 JOINED_M = 25.                  # this close to the line, the car has joined the route
 UNJOINED_REROUTE_M = 300.       # before joining, only this far from where the route starts reroutes (leaving a garage or lot)
 
@@ -64,6 +65,7 @@ class RouteRuntime:
     self.fetch_key = None
     self.preview_only = False
     self.retry_after = 0
+    self.failures = 0
     self.off_route_since = 0
     self.arrived_since = 0
     self.ended_revision = None
@@ -76,6 +78,11 @@ class RouteRuntime:
     self.phone_trip = None
     self.phone_route = None
     self.phone_dropped = False
+
+  @property
+  def hurries(self) -> bool:
+    """A wrong turn: every second until there is a new route is one with the old one on the screen."""
+    return self.off_route_since > 0 or self.future is not None
 
   def update(self, now_ns: int, position, drive_id: int) -> dict:
     if position is not None:
@@ -129,7 +136,8 @@ class RouteRuntime:
         self.route = route
         if self.routes:
           self.owner.record_routes(settings['revision'], self.routes)
-        self.retry_after = now_ns + 30_000_000_000 if route is None else 0
+        self.failures = self.failures + 1 if route is None else 0
+        self.retry_after = now_ns + min(5 * 2 ** (self.failures - 1), 30) * 1_000_000_000 if route is None else 0  # a gap in coverage is often short
         if route is not None:
           self.phone_dropped = False
       self.future = None
@@ -164,11 +172,7 @@ class RouteRuntime:
     result['locationMonoTime'] = stamp
     if self.route is None:
       result['status'] = 'routeUnavailable' if unavailable else 'routing'
-      if self.future is None and now_ns >= self.retry_after:
-        self.fetch_key = self.key
-        moving = speed is not None and speed >= MOVING_MPS
-        self.future = self.executor.submit(*self._fetcher(credentials), coordinates, settings['destination'],
-                                           bearing if moving or not credentials[1] else None, exclusions)
+      self._request(now_ns, coordinates, speed, bearing, selected, credentials, exclusions)
       return result
     progress = self.route.progress(coordinates, speed, bearing)
     fresh = now_ns <= stamp + GPS_MAX_AGE_NS
@@ -187,6 +191,8 @@ class RouteRuntime:
       self.route = None
       self.routes = []
       result['status'] = 'routeUnavailable' if self.phone_dropped else 'routing'
+      self.off_route_since = 0
+      self._request(now_ns, coordinates, speed, bearing, selected, credentials, exclusions)
       return result
     arrived = self.arrived_since and now_ns - self.arrived_since >= ARRIVED_NS
     self._traffic_eta(now_ns, credentials[1], coordinates, speed, bearing, settings['destination'], exclusions, progress.instruction)
@@ -246,6 +252,15 @@ class RouteRuntime:
       self.traffic_future = self.traffic_executor.submit(self.google_engine.traffic, key, coordinates, destination,
                                                  bearing if moving else None, exclusions)
     instruction['remainingDurationSeconds'] = static * self.eta_ratio
+
+  def _request(self, now_ns: int, coordinates, speed, bearing, destination, credentials, exclusions) -> None:
+    """Ask for a route from here, unless one is on its way."""
+    if self.future is not None or now_ns < self.retry_after:
+      return
+    self.fetch_key = self.key
+    moving = speed is not None and speed >= MOVING_MPS
+    self.future = self.executor.submit(*self._fetcher(credentials), coordinates, destination,
+                                       bearing if moving or not credentials[1] else None, exclusions)
 
   def _fetcher(self, credentials):
     return (self._fetch_google, credentials) if credentials[1] else (self.engine.fetch, credentials[0])
@@ -347,9 +362,9 @@ def main():
         phone_fix = read_phone_gps(now)
         phone_stamp = phone_fix[0] if phone_fix is not None else 0
         if now >= next_update_ns or phone_stamp != last_phone_stamp:
-          next_update_ns = now + 1_000_000_000
           last_phone_stamp = phone_stamp
           value = runtime.update(now, location(sm, now, phone_fix), drive_id)
+          next_update_ns = now + (HURRY_NS if runtime.hurries else EVERY_NS) - HURRY_NS // 2  # the loop's own steps are not exact
           publish_status(pm, value, phone_fix)
       except (ValidationError, OSError, ValueError):
         cloudlog.warning('navigation settings or route unavailable')

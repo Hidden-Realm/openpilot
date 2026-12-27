@@ -35,6 +35,7 @@ from openpilot.starpilot.ui.conditional_status import ConditionalDisplayProjecto
 from openpilot.starpilot.ui.traffic_status import TrafficDisplayProjector
 from openpilot.starpilot.ui.drive_mode_notice import DriveModeNotice
 from openpilot.starpilot.controllers.mode_actions import SwitchbackStatusOwner
+from openpilot.starpilot.ui import put_away
 from openpilot.starpilot.ui.wheel_feedback import observe_wheel_acceleration
 from openpilot.starpilot.ui.wheel_rotation import observe_wheel_rotation, read_rotation
 from openpilot.starpilot.ui.torque_feedback import observe_torque_feedback
@@ -566,6 +567,8 @@ class RuntimeSnapshotAdapter:
     if display_monitor is not None:
       self._display_rhd = bool(display_monitor.isRHD)
     native_alert = current_alert(sm, now_ns, after_frame=after) if started else OnroadAlert()
+    if put_away.screen.hides(native_alert.alert_type):
+      native_alert = OnroadAlert()
     native_alert = lateral_lane_alert(native_alert, car=display_car, control=display_control,
                                       model=display_model, selfdrive=display_selfdrive)
     alert = self._personality_notice.update(

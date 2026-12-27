@@ -14,6 +14,7 @@ from collections.abc import Callable
 from pathlib import Path
 import time
 
+from openpilot.starpilot.system.memory import used_here
 from openpilot.starpilot.drive_state.forward import FORWARD_GEARS
 from openpilot.starpilot.pine import settings
 from openpilot.starpilot.pine.badge import MapBadge
@@ -225,7 +226,8 @@ class PineView:
     if self._drawn > 2:  # the first ones include loading
       self.pace.took(done - now, done)
     if done - self._told >= TELLS:
-      self.report(f"pine: drawn {self._drawn / (done - self._told):.1f}/s in {self.pace.work * 1000:.0f} ms each, screen {1 / self.pace.interval:.0f}/s")
+      self.report(f"pine: drawn {self._drawn / (done - self._told):.1f}/s in {self.pace.work * 1000:.0f} ms each, screen {1 / self.pace.interval:.0f}/s, " +
+                  f"memory {used_here():.0f} MB")
       self._told, self._drawn = done, 3
 
   def _observe(self, ui, state, now: float):

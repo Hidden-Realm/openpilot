@@ -8,14 +8,15 @@ from __future__ import annotations
 
 import math
 
-# turn, tilt, distance in meters. The first is the normal view from behind.
-VIEWS = ((0.0, math.radians(15.5), 15.4), (0.0, math.radians(72), 34.0), (math.radians(-62), math.radians(17), 14.5),
-         (math.radians(62), math.radians(17), 14.5), (math.pi, math.radians(15), 15.0))
+# turn, tilt, distance in meters. The first is the normal view from behind: through a long lens (renderer.FIELD_OF_VIEW) from
+# farther back, because a wide one from close by pushes a junction 30 m ahead up to the horizon.
+VIEWS = ((0.0, math.radians(14.5), 19.6), (0.0, math.radians(72), 43.3), (math.radians(-62), math.radians(17), 18.5),
+         (math.radians(62), math.radians(17), 18.5), (math.pi, math.radians(15), 19.1))
 LOWEST, HIGHEST = math.radians(5), math.radians(84)
 DRAG_TURN, DRAG_TILT = math.radians(270), math.radians(110)  # for a drag across the whole screen
 CENTER_X, CENTER_Z = -0.83, 0.5  # the middle of the own car
-LOOK_AHEAD = 9.8  # m the normal view looks past the car
-PACE_BACK, PACE_UP, PACE_AHEAD = 1.7, math.radians(1.7), 4.0  # added to the normal view at highway speed
+LOOK_AHEAD = 9.7  # m the normal view looks past the car
+PACE_BACK, PACE_UP, PACE_AHEAD = 2.2, math.radians(1.7), 3.5  # added to the normal view at highway speed
 
 
 def around(angle: float) -> float:
@@ -56,7 +57,7 @@ class Orbit:
       self._goal[0] = around(self._goal[0] - dx * DRAG_TURN)
       self._goal[1] = min(max(self._goal[1] + dy * DRAG_TILT, LOWEST), HIGHEST)
       # From high above, stand farther back so the road still fits.
-      self._goal[2] = 15.4 + 18.6 * max(0.0, math.sin(self._goal[1]) - 0.35) / 0.65
+      self._goal[2] = VIEWS[0][2] + 23.7 * max(0.0, math.sin(self._goal[1]) - 0.35) / 0.65
       return True
     self._finger = None
     return True

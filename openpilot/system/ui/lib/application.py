@@ -9,6 +9,7 @@ import numpy as np
 
 from openpilot.starpilot.ui.raylib import rl
 from openpilot.starpilot.ui.render_target import load_render_target
+from openpilot.starpilot.ui import put_away
 import threading
 import platform
 import subprocess
@@ -733,6 +734,8 @@ class GuiApplication:
         for mouse_event in self._mouse_events:
           if mouse_event.slot == 0:
             self._last_mouse_event = mouse_event
+          if mouse_event.left_pressed:
+            put_away.screen.tap()
 
         if before_frame is not None:
           before_frame()

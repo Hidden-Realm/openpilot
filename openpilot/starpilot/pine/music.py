@@ -595,6 +595,8 @@ class Music:
       self._start(item, "liked" if self.tab == "liked" else self.feed.player().within if self.tab == "queue" else "")
 
   def _start(self, item: dict, within: str = "") -> None:
+    if self.feed.player().pairing:
+      return  # nothing can play yet; what to do is written beside the list
     self._playing = item["uri"]
     self.card.press("next")
     self.card.release("next")  # it is busy until another song shows

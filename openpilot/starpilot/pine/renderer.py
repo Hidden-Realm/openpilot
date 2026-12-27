@@ -19,7 +19,7 @@ DIGIT_SPACING = 0.265
 DETAIL = 36.0  # m from the viewer beyond which vehicles are drawn from fewer triangles
 
 BACKGROUND = (0.052, 0.057, 0.068)
-FIELD_OF_VIEW = math.radians(34)
+FIELD_OF_VIEW = math.radians(27)
 OWN_PAINT = (0.60, 0.64, 0.70)
 VEHICLE_PAINT = (0.50, 0.53, 0.58)
 FOG = (70.0, 120.0)  # m from the car: where the scene starts to fade, and where it is gone

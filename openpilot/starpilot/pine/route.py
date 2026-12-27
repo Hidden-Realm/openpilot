@@ -47,6 +47,9 @@ class RouteLayer(Anchored):
     return self._line is not None and self._age < KEEP
 
   def report(self, report: dict, age: float, speed: float, turn: float) -> None:
+    if not report["id"]:
+      self._age = max(self._age, KEEP)
+      return
     if (points := report.get("p")) is not None and report["id"] != self._id:
       line = np.array(points, np.float64).reshape(-1, 2) / 10
       along = np.concatenate(([0.0], np.cumsum(np.hypot(*np.diff(line, axis=0).T))))
@@ -56,6 +59,7 @@ class RouteLayer(Anchored):
       line = np.stack([np.interp(places, along, line[:, axis]) for axis in (0, 1)], axis=1)
       self._line, self._along, self._id, self._laid = self._rounded(line), places, report["id"], 1e3
     if report["id"] != self._id:
+      self._age = max(self._age, KEEP)  # another route, whose points are still to come: better none than the old one
       return
     self._age, self._ends, self._mapped = 0.0, bool(report.get("end")), bool(report.get("map"))
     if self.stand(report["at"], age, speed, turn, self.fade < 0.05):

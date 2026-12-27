@@ -95,6 +95,10 @@ hotspot and wireless Android Auto alone do not provide it. After pairing, use th
 same Spotify account and turn off **Local device visibility** in Spotify to control
 the comma across networks. On iPhone, allow Spotify **Local Network** access.
 
+Soloist announces itself only when UDP port 5353 is free, which avahi holds on the
+comma. `announce.py` therefore has avahi announce Soloist's own pairing server on
+Wi-Fi, a phone's hotspot and the Galaxy hotspot. The Spotify log says on which networks.
+
 Soloist retains its account across restarts, network handoffs, output changes and
 cache clearing. Startup waits for an IPv4 or IPv6 default route. A disconnected
 Bluetooth speaker uses a private silent sink; two consecutive background checks,

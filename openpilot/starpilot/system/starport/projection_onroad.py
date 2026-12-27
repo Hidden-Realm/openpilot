@@ -11,6 +11,7 @@ from openpilot.starpilot.system.starport.projection_exit import ProjectionExit
 from openpilot.starpilot.system.starport.projection_geometry import FALLBACK_VIEWPORT
 from openpilot.starpilot.system.starport.projection_map_lease import MapLeaseWriter
 from openpilot.starpilot.drive_state.forward import FORWARD_GEARS
+from openpilot.starpilot.ui import put_away
 
 CERTIFICATE_NOTICE_NS = 10_000_000_000  # how long the expiry heads-up stays at the start of a drive
 BOOKMARK_NOTICE_NS = 2_000_000_000  # how long "Bookmark Saved" stays after the drive is bookmarked
@@ -642,6 +643,8 @@ class ProjectionOnroad:
   def handle_touches(self, events):
     placed = self.exit.document_placement(self.customization)
     for event in events:
+      if event.kind == 'down':
+        put_away.screen.tap()
       x, y = event.x * self.width, event.y * self.height
       if self.exit.touch(event.kind, x, y, placed):
         if self.favorites is not None:

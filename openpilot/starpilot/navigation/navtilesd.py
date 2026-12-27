@@ -36,6 +36,7 @@ from openpilot.starpilot.navigation.offline_roads import (
 )
 from openpilot.starpilot.navigation.state_roads import StateRoadsKeeper, cell_of, cell_path, tiles_across
 from openpilot.starpilot.navigation.road_detail import SUFFIX, encode, read_tile
+from openpilot.starpilot.system.memory import give_back
 from openpilot.starpilot.navigation.road_tiles import (
   DATA_ZOOM, MAX_DOWNLOAD_BYTES, MVT_URL, TileFormatError, TileKey, corridor_tiles, encode_road_tile, lat_lon,
   meters_per_tile, tiles_in_radius, world_xy,
@@ -628,10 +629,10 @@ class TileDaemon:
           orphans.add(key)
     self.store.demote_saved(orphans)
 
-  def maintain(self) -> None:
+  def maintain(self) -> bool:
     now = self.clock()
     if now - self.last_trim < TRIM_INTERVAL_S:
-      return
+      return False
     self.last_trim = now
     self.sweep_saved()
     self.days.flush()
@@ -641,6 +642,7 @@ class TileDaemon:
     self.sizes["driven"] = self.store.trim("driven", DRIVEN_MAX_BYTES, days)
     self.sizes["saved"] = self.store.size("saved")
     self.usage.flush()
+    return True
 
   def status(self, env: Environment, *, force: bool = False) -> None:
     now = self.clock()
@@ -761,9 +763,11 @@ def main() -> None:
       layout_checked, map_enabled, view_enabled = now, _map_enabled(), _view_enabled()
     env = _environment(sm, owner, map_enabled, time.monotonic_ns(), view_enabled)
     daemon.plan(env)
-    daemon.maintain()
+    tidied = daemon.maintain()
     # The lane counts around the car, or around where it is parked: at most one file a round, some 0.5 s of work.
     more = daemon.keeper.step(env.position or daemon.parked_at, env.network, wanted=env.view_enabled, onroad=env.onroad)
+    if tidied or more:
+      give_back()  # both take tens of megabytes for a moment
     idle = False
     deadline = time.monotonic() + 0.9
     while time.monotonic() < deadline:

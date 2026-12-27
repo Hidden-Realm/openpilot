@@ -22,6 +22,7 @@ from pathlib import Path
 
 from openpilot.starpilot.soloist import backend, bluealsa_runtime, bugsink_report, credentials, package, preferences, phone_audio
 from openpilot.starpilot.soloist import now_playing as now_playing_module
+from openpilot.starpilot.soloist.announce import Announcer
 from openpilot.starpilot.soloist.client import PlayerClient
 from openpilot.starpilot.soloist.library import Library, Refused
 from openpilot.starpilot.soloist.library import entry as listed
@@ -175,7 +176,8 @@ class Supervisor:
                make_client: Callable[[Path], PlayerClient] | None = None,
                network: Callable[[], bool] = network_ready, parked: Callable[[], bool] = parked,
                network_change: Callable[[], float] = network_change,
-               cloud: Callable[[int], bool] = cloud_connected):
+               cloud: Callable[[int], bool] = cloud_connected, announcer: Announcer | None = None):
+    self.announcer = announcer
     self.layout = layout or Layout.default()
     self.output = output or BluetoothOutput()
     self.spawn, self.clock, self.network, self.parked = spawn, clock, network, parked
@@ -243,6 +245,11 @@ class Supervisor:
       state, refused = 'pairing', self.login_failures > 0 and self.refused_key == self.secret
       name = player.get('deviceName') or preferences.load(self.layout).device_name
       message = f'On your phone, open Spotify, tap the device icon and pick {name}. Your phone and the comma must be on the same Wi‑Fi.'
+      problem = self.announcer.problem if self.announcer is not None else ''
+      if problem == 'network':
+        message = 'The comma isn’t on a Wi‑Fi network. Connect it to the same one as your phone, then pick it in Spotify.'
+      elif problem and self.clock() - self.started_at > RESTORE_SECONDS:
+        message += ' If it isn’t listed, restart the comma.'
       if refused:
         message = f'Spotify refused the last sign-in. Check that your key comes from Spotify’s Soloist API Key page, then pick {name} in Spotify again.'
     phone = self.phone_prefs if self.player is not None else None
@@ -284,6 +291,10 @@ class Supervisor:
       if label == 'soloist' and NEEDS_PAIRING.search(line):
         self.needs_pairing = True
 
+  def note(self, line: str) -> None:
+    with self.log_lock:
+      self.log.append(line)
+
   def _start(self, launch: backend.Launch, label: str) -> subprocess.Popen:
     process = self.spawn(launch.argv, env=launch.env, cwd=str(self.layout.runtime), stdin=subprocess.DEVNULL,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
@@ -296,6 +307,8 @@ class Supervisor:
     self.login_failed = self.needs_pairing = False
     self.output_generation += 1
     self.output_seen, self.output_flips, self.waiting_for = None, 0, ''
+    if self.announcer is not None:
+      self.announcer.follow(None)
     if self.client is not None:
       self.client.stop()
       self.client = None
@@ -529,6 +542,8 @@ class Supervisor:
     self.client = self.make_client(self.layout.state)
     self.client.on_change = self._changed
     self.client.start()
+    if self.announcer is not None:
+      self.announcer.follow(self.player.pid, prefs.device_name)
     self._set('running')
 
   def _watch(self, now: float, target: str) -> None:
@@ -778,6 +793,7 @@ def serve(supervisor: Supervisor, path: str = CONTROL_SOCKET, stop: threading.Ev
 def main() -> None:
   os.nice(5)  # music yields to driving-related work; the audio server sets its own priority
   supervisor = Supervisor()
+  announcer = supervisor.announcer = Announcer(log=supervisor.note).start()
   reap_orphans(supervisor.layout)
   legacy_profile = Path('/run/systemd/system/bluealsa.service.d/90-starpilot-phone.conf')
   if legacy_profile.exists() or bluealsa_runtime.paths(legacy_profile)[0].exists():
@@ -800,6 +816,7 @@ def main() -> None:
       supervisor.publish()
       stop.wait(1.0)
   finally:
+    announcer.close()
     reporter.close()
     try:
       supervisor.pairing_profile_until = 0.0

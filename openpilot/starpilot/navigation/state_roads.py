@@ -18,6 +18,8 @@ Under ``maps/roads``:
 
 from __future__ import annotations
 
+from array import array
+from collections.abc import Iterable
 from dataclasses import dataclass
 import json
 import math
@@ -46,6 +48,7 @@ MOST_CELL = 73 << 20  # what mapd accepts
 FETCHED_MOST = 600 * 1024 * 1024  # of archives fetched here
 READY_MOST = 120 * 1024 * 1024
 MIN_FREE = 1024 ** 3
+KEPT = 4  # cells in memory
 DAY = 24 * 3600
 OLD = 120 * DAY
 AGAIN, AGAIN_NONE = 600.0, 7 * DAY  # s until a failed archive is asked for again; until one that does not exist is
@@ -62,29 +65,58 @@ KINDS = tuple(CLASSES.index(name) for name in (
 _schema = None
 
 
+class Names:
+  """The roads' names, kept as they are stored: as texts they would take several times the memory of the roads."""
+
+  def __init__(self, names: Iterable[str] | bytes):
+    self.raw = names if isinstance(names, bytes) else "\n".join(name.replace("\n", " ") for name in names).encode()
+    self._ends = np.concatenate((np.flatnonzero(np.frombuffer(self.raw, np.uint8) == 10), [len(self.raw)])).astype(np.int32)
+
+  def __len__(self) -> int:
+    return len(self._ends)
+
+  def __getitem__(self, number: int) -> str:
+    if not 0 <= number < len(self._ends):
+      raise IndexError(number)
+    return self.raw[self._ends[number - 1] + 1 if number else 0:self._ends[number]].decode("utf-8", "replace")
+
+
 @dataclass
 class Cell:
-  """One quarter degree of roads. ``places`` (n, 2) is latitude and longitude; ``ends`` splits it into roads."""
-  places: np.ndarray
+  """One quarter degree of roads. ``spots`` (n, 2) is latitude and longitude in steps of 1e-7 degrees; ``ends`` splits it into
+  roads. A city's cell has half a million points, so only what is asked for is made into anything larger."""
+  spots: np.ndarray
   ends: np.ndarray
   ids: np.ndarray
   lanes: np.ndarray  # of the whole road, both directions; 0 when nobody has counted them
   kinds: np.ndarray
   flags: np.ndarray
-  names: list[str]
+  names: Names
 
   def __post_init__(self):
-    self.starts = np.concatenate(([0], self.ends[:-1])).astype(int) if len(self.ends) else np.zeros(0, int)
-    self._world: np.ndarray | None = None
+    self.starts = np.concatenate(([0], self.ends[:-1])).astype(np.int32) if len(self.ends) else np.zeros(0, np.int32)
+    empty = np.zeros((0, 2), np.int32)
+    self._low = np.minimum.reduceat(self.spots, self.starts) if len(self.ends) else empty
+    self._high = np.maximum.reduceat(self.spots, self.starts) if len(self.ends) else empty
 
   @property
-  def world(self) -> np.ndarray:
-    """The points in tiles of DATA_ZOOM."""
-    if self._world is None:
-      n = float(1 << DATA_ZOOM)
-      sine = np.sin(np.radians(self.places[:, 0]))
-      self._world = np.stack(((self.places[:, 1] + 180) / 360 * n, (0.5 - np.log((1 + sine) / (1 - sine)) / (4 * math.pi)) * n), axis=1)
-    return self._world
+  def places(self) -> np.ndarray:
+    return self.spots / _PLACES
+
+  def near(self, low: tuple[float, float], high: tuple[float, float]) -> np.ndarray:
+    """The roads that may touch a piece of the world, given by its corners' latitude and longitude."""
+    first, last = np.floor(np.array(low) * _PLACES), np.ceil(np.array(high) * _PLACES)
+    return np.flatnonzero((self._low <= last).all(axis=1) & (self._high >= first).all(axis=1))
+
+  def world(self, roads: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The points of these roads in tiles of DATA_ZOOM, and which of ``roads`` each belongs to."""
+    counts = self.ends[roads] - self.starts[roads]
+    owner = np.repeat(np.arange(len(roads)), counts)
+    first = np.concatenate(([0], np.cumsum(counts)[:-1])) if len(roads) else np.zeros(0, int)
+    places = self.spots[np.arange(len(owner)) - first[owner] + self.starts[roads][owner]] / _PLACES
+    n = float(1 << DATA_ZOOM)
+    sine = np.sin(np.radians(places[:, 0]))
+    return np.stack(((places[:, 1] + 180) / 360 * n, (0.5 - np.log((1 + sine) / (1 - sine)) / (4 * math.pi)) * n), axis=1), owner
 
 
 def cell_of(latitude: float, longitude: float) -> tuple[int, int]:
@@ -120,14 +152,17 @@ def read_mapd(data: bytes) -> Cell:
   if _schema is None:
     capnp.remove_import_hook()
     _schema = capnp.load(str(Path(__file__).with_name("state_roads.capnp")))
-  places, ends, ids, lanes, kinds, flags, names = [], [], [], [], [], [], []
+  # Plain arrays: as lists of tuples a city's points would take a hundred megabytes for a moment.
+  places, ends, ids, lanes, kinds, flags, names = array("d"), [], [], [], [], [], []
   try:
     for way in _schema.Offline.from_bytes_packed(data, traversal_limit_in_words=1 << 27).ways:
-      line = [(node.latitude, node.longitude) for node in way.nodes]
-      if len(line) < 2 or way.highwayClass >= len(KINDS):
+      nodes = way.nodes
+      if len(nodes) < 2 or way.highwayClass >= len(KINDS):
         continue
-      places += line
-      ends.append(len(places))
+      for node in nodes:
+        places.append(node.latitude)
+        places.append(node.longitude)
+      ends.append(len(places) // 2)
       ids.append(way.id)
       lanes.append(min(way.lanes, 16))
       kinds.append(KINDS[way.highwayClass])
@@ -135,17 +170,17 @@ def read_mapd(data: bytes) -> Cell:
       names.append((way.ref or way.name)[:80])
   except Exception as error:  # pycapnp raises its own kinds
     raise TileFormatError("not a state map cell") from error
-  where = np.array(places, float).reshape(-1, 2)
+  where = np.frombuffer(places, float).reshape(-1, 2) if places else np.zeros((0, 2))
   if not np.isfinite(where).all() or len(where) and (abs(where[:, 0]).max() > 85 or abs(where[:, 1]).max() > 181):
     raise TileFormatError("a road outside the world")
-  return Cell(where, np.array(ends, np.int32), np.array(ids, np.int64), np.array(lanes, np.uint8), np.array(kinds, np.uint8),
-              np.array(flags, np.uint8), names)
+  spots = np.rint(where * _PLACES).astype(np.int32)
+  return Cell(spots, np.array(ends, np.int32), np.array(ids, np.int64), np.array(lanes, np.uint8), np.array(kinds, np.uint8),
+              np.array(flags, np.uint8), Names(names))
 
 
 def encode(cell: Cell) -> bytes:
-  steps = np.rint(cell.places * _PLACES).astype(np.int64)
-  steps[1:] -= steps[:-1].copy()
-  names = "\n".join(name.replace("\n", " ") for name in cell.names).encode()
+  steps = np.diff(cell.spots, axis=0, prepend=np.zeros((1, 2), np.int32))
+  names = cell.names.raw
   body = b"".join((_COUNTS.pack(len(cell.ends), len(steps), len(names)), cell.ends.astype("<i4").tobytes(), cell.ids.astype("<i8").tobytes(),
                    cell.lanes.tobytes(), cell.kinds.tobytes(), cell.flags.tobytes(), steps.T.astype("<i4").tobytes(), names))
   return _HEADER.pack(MAGIC, VERSION, len(body), zlib.crc32(body)) + zlib.compress(body, 3)
@@ -175,10 +210,11 @@ def decode(raw: bytes) -> Cell:
     return found
   ends, ids, lanes, kinds, flags = take("<i4", count), take("<i8", count), take("u1", count), take("u1", count), take("u1", count)
   steps = take("<i4", points * 2).reshape(2, -1).T
-  names = body[at:].decode("utf-8", "replace").split("\n") if count else []
-  if len(names) != count or count and ends[-1] != points:
+  names = Names(body[at:])
+  if count and (len(names) != count or ends[-1] != points):
     raise TileFormatError("bad road cell")
-  return Cell(np.cumsum(steps, axis=0, dtype=np.int64) / _PLACES, ends, ids, lanes, kinds, flags, names)
+  # Copies, so that the unpacked file itself is let go of.
+  return Cell(np.cumsum(steps, axis=0, dtype=np.int32), ends.copy(), ids.copy(), lanes.copy(), kinds.copy(), flags.copy(), names)
 
 
 # ---------------------------------------------------------------- the reader's side
@@ -189,13 +225,14 @@ def tile_detail(cells: list[Cell], key: TileKey) -> Detail:
   for cell in cells:
     if not len(cell.ends):
       continue
-    world = cell.world - low
-    first, last = np.minimum.reduceat(world, cell.starts), np.maximum.reduceat(world, cell.starts)
-    for number in np.flatnonzero((first < 1).all(axis=1) & (last > 0).all(axis=1)).tolist():
-      if int(cell.ids[number]) in seen:
+    (north, west), (south, east) = lat_lon(key.x, key.y), lat_lon(key.x + 1, key.y + 1)
+    near = cell.near((south, west), (north, east))
+    world, owner = cell.world(near)
+    for number, line in zip(near.tolist(), np.split(world - low, np.flatnonzero(np.diff(owner)) + 1), strict=False):
+      if int(cell.ids[number]) in seen or line.min(axis=0).max() >= 1 or line.max(axis=0).min() <= 0:
         continue  # a road over the edge of a cell is in both
       seen.add(int(cell.ids[number]))
-      lines.append((world[cell.starts[number]:cell.ends[number]] * EXTENT, int(cell.kinds[number]), int(cell.flags[number]), cell.names[number]))
+      lines.append((line * EXTENT, int(cell.kinds[number]), int(cell.flags[number]), cell.names[number]))
   if not lines:
     return Detail()
   return Detail(np.rint(np.concatenate([line[0] for line in lines])).astype(np.int32), np.cumsum([len(line[0]) for line in lines]).astype(np.int32),
@@ -230,22 +267,24 @@ def _levels(lines) -> np.ndarray:
 
 
 class StateRoads:
-  """Reads ready cells. Each is kept in memory while the car is near it."""
+  """Reads ready cells. Those the car is near are kept in memory, never more than the four that meet in a corner."""
 
   def __init__(self, root: Path, clock=time.monotonic):
     self.ready, self.clock = Path(root) / "osm/ready", clock
     self._cells: dict[tuple[int, int], tuple[float, Cell | None]] = {}
 
   def _cell(self, cell: tuple[int, int]) -> Cell | None:
-    until, found = self._cells.get(cell, (-math.inf, None))
+    until, found = self._cells.pop(cell, (-math.inf, None))
+    if found is not None:
+      self._cells[cell] = until, found  # the newest
     if found is not None or self.clock() < until:
       return found
     try:
       found = decode((self.ready / f"{cell[0]}_{cell[1]}.ln").read_bytes())
     except (OSError, TileFormatError):
       found = None
-    if len(self._cells) > 8:
-      self._cells.clear()
+    while len(self._cells) >= KEPT:
+      del self._cells[next(iter(self._cells))]
     self._cells[cell] = self.clock() + 5.0, found
     return found
 
@@ -264,18 +303,19 @@ class StateRoads:
       cell = self._cell(where)
       if cell is None or not len(cell.ends):
         continue
-      world = cell.world
+      lat_reach, lon_reach = reach * 1.2 / 111_320, reach * 1.2 / 111_320 / max(math.cos(math.radians(latitude)), 0.05)
+      near = cell.near((latitude - lat_reach, longitude - lon_reach), (latitude + lat_reach, longitude + lon_reach))
+      near = near[(cell.lanes[near] > 0) & ~np.isin(cell.ids[near], list(seen))]
+      if not len(near):
+        continue
+      world, owner = cell.world(near)
       inside = (abs(world - (x, y)) < size * 1.2).all(axis=1)
-      owner = np.repeat(np.arange(len(cell.ends)), cell.ends - cell.starts)
       # A long straight piece may pass through with both its ends outside.
       low, high = np.minimum(world[:-1], world[1:]), np.maximum(world[:-1], world[1:])
       take = (inside[:-1] | inside[1:] | ((low < (x + size, y + size)) & (high > (x - size, y - size))).all(axis=1)) & (owner[:-1] == owner[1:])
-      take &= (cell.lanes > 0)[owner[:-1]]
-      if seen:
-        take &= ~np.isin(cell.ids[owner[:-1]], list(seen))
       if not take.any():
         continue
-      road = owner[:-1][take]
+      road = near[owner[:-1][take]]
       seen.update(cell.ids[np.unique(road)].tolist())
       parts.append((world[:-1][take], world[1:][take], cell.lanes[road].astype(int), cell.kinds[road].astype(int), cell.flags[road] & ONE_WAY > 0))
     return tuple(np.concatenate(column) for column in zip(*parts, strict=True)) if parts else None

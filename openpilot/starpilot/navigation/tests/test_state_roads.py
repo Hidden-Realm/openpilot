@@ -57,7 +57,7 @@ def city(mapd):
 def test_mapds_files_are_read_and_kept_small(city):
   cell = read_mapd(city)
   for one in (cell, decode(encode(cell))):
-    assert one.lanes.tolist() == [3, 5, 5, 0, 2] and one.names[:2] == ["I 15", "Main St"] and one.ids.tolist() == [1, 2, 3, 4, 5]
+    assert one.lanes.tolist() == [3, 5, 5, 0, 2] and list(one.names)[:2] == ["I 15", "Main St"] and one.ids.tolist() == [1, 2, 3, 4, 5]
     assert one.kinds.tolist() == [CLASSES.index(name) for name in ("motorway", "secondary", "secondary", "street", "street")]
     assert one.flags.tolist() == [ONE_WAY, 0, 0, 0, 0] and np.allclose(one.places[1], HERE, atol=1e-7)
   raw = encode(cell)

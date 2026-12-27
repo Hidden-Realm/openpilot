@@ -1,4 +1,5 @@
 import time
+from openpilot.starpilot.ui import put_away
 from openpilot.starpilot.ui.raylib import rl
 from dataclasses import dataclass
 from openpilot.cereal import messaging, log
@@ -101,6 +102,9 @@ def get_alert(sm: messaging.SubMaster, *, startup_alert=ALERT_STARTUP_PENDING,
 
   # Don't get old alert
   if recv_frame < ui_state.started_frame:
+    return None
+
+  if put_away.screen.hides(ss.alertType):
     return None
 
   # Return current alert

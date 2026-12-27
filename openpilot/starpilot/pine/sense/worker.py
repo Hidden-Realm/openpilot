@@ -283,6 +283,7 @@ def run(sock: socket.socket, *, cameras_on: bool = True, boost: bool = False, ro
   from openpilot.common.transformations.camera import DEVICE_CAMERAS
   from openpilot.starpilot.pine.sense.detector import YoloCpu
   from openpilot.starpilot.pine.sense.view_from import Camera
+  from openpilot.starpilot.system.memory import give_back, used_here
 
   sock.setblocking(False)
   parent = os.getppid()
@@ -312,11 +313,12 @@ def run(sock: socket.socket, *, cameras_on: bool = True, boost: bool = False, ro
   spent: dict[str, list[float]] = {"paint": [], "look": []}
   told = time.monotonic()
 
-  def say(**message) -> None:
+  def say(**message) -> bool:
     try:
       sock.send(json.dumps(message, separators=(",", ":")).encode())
+      return True
     except BlockingIOError:
-      pass  # the view is busy; the next message says the same, but newer
+      return False  # the view is busy; the next message says the same, but newer
 
   def listen() -> None:
     """What the view wants."""
@@ -427,13 +429,17 @@ def run(sock: socket.socket, *, cameras_on: bool = True, boost: bool = False, ro
     if fresh:
       age = time.clock_gettime(time.CLOCK_BOOTTIME) - eof / 1e9
       report = eyes.report()
-      say(age=round(age, 3), **(report if cameras_on else {key: report[key] for key in ("map", "route") if key in report}))
+      if not say(age=round(age, 3), **(report if cameras_on else {key: report[key] for key in ("map", "route") if key in report})) and roads_on:
+        eyes.roads.again()  # what is sent only once is sent again
+        eyes.route.again()
     if now - told > 60.0:
+      give_back()
       texts = [f"{name} {len(times) / (now - told):.1f}/s at {1000 * float(np.median(times)):.0f} ms" for name, times in spent.items() if times]
       rests = f", rested {throttle.rests}x: {throttle.reason}" if throttle.rests else ""
       mapped = f"; map {eyes.roads.state} {eyes.roads.why}".rstrip() if eyes.roads is not None else ""
       say(note=f"camera reading: {', '.join(texts) or 'resting'}; {eyes.detector.name if cameras_on else 'cameras off'}{mapped}, " +
-               f"driving model {throttle.recent:.1f} ms (usually {throttle.usual:.1f}){rests}")
+               f"driving model {throttle.recent:.1f} ms (usually {throttle.usual:.1f}){rests}, " +
+               f"memory {used_here():.0f} MB, comma {sm['deviceState'].memoryUsagePercent}% full")
       told, spent = now, {"paint": [], "look": []}
   if large is not None:
     large.close()

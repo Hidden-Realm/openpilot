@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -42,7 +43,8 @@ class CameraReader:
 
   def _launch(self, theirs: socket.socket):
     command = [sys.executable, "-m", "openpilot.starpilot.pine.sense.worker", str(theirs.fileno())]
-    return subprocess.Popen(command + self._options, pass_fds=(theirs.fileno(),), stdin=subprocess.DEVNULL)
+    # Two of the C library's heaps instead of one for each thread: what one frees another can use.
+    return subprocess.Popen(command + self._options, pass_fds=(theirs.fileno(),), stdin=subprocess.DEVNULL, env={**os.environ, "MALLOC_ARENA_MAX": "2"})
 
   def read(self, now: float) -> dict | None:
     """A report that has not been read before, or None. ``at`` in it is when its picture was taken."""

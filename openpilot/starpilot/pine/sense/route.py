@@ -18,7 +18,8 @@ FRESH_NS = 3_000_000_000
 BEHIND, AHEAD = 40.0, 420.0  # m of it that are sent
 AGAIN = 120.0  # m driven after which the next piece is sent
 AWAY = 45.0  # m from the car the route may begin
-RESEND = 5.0  # s
+RESEND = 2.0  # s
+GONE = {"id": 0}  # there was one, and it holds no more
 
 
 def on_ground(degrees: np.ndarray, anchor: tuple[float, float]) -> np.ndarray:
@@ -60,9 +61,16 @@ class RouteAhead:
       self._degrees, self._anchor = degrees if np.isfinite(degrees).all() and abs(degrees[:, 0]).max() < 84 else np.empty((0, 2)), None
     self._next = float(state.instruction.distanceMeters)
 
+  def again(self) -> None:
+    """The last report did not get through."""
+    self._sent_at = -1e9
+
   def report(self, roads, now_ns: int, now: float) -> dict | None:
     """``roads`` is the RoadMap, which knows where the car is. None without a route here."""
-    if now_ns > self._until or roads.anchor is None or not roads.placed or len(self._degrees) < 2:
+    if now_ns > self._until or len(self._degrees) < 2:
+      # Another one is being looked for, or the car has arrived. The old one goes at once and not when nothing is heard any more.
+      return dict(GONE) if self._id else None
+    if roads.anchor is None or not roads.placed:
       return None
     if roads.anchor != self._anchor:
       self._anchor, self._piece = roads.anchor, None
@@ -82,7 +90,7 @@ class RouteAhead:
     wrong = 1.0 - (step @ (math.cos(heading), math.sin(heading))) / size
     best = int((apart + 12.0 * wrong).argmin())
     if apart[best] > AWAY:
-      return None
+      return dict(GONE)  # driven away from it
     place = float(self._along[best] + along[best])
     if self._piece is None or not 0 <= place - self._piece[0] < AGAIN:
       first, last = np.searchsorted(self._along, (place - BEHIND, place + AHEAD))
