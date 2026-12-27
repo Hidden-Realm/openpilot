@@ -72,8 +72,10 @@ Apple Maps only hands over the place. The route and its turns come from Mapbox o
 
 **Music**
 
-1. Set up Spotify in Galaxy under **Spotify & Phone Audio**. The pill appears by itself. *Up Next* and *Recent* work right away.
-2. For all your playlists and liked songs, sign in once under **Playlists on the Car Screen** on the same page. It leads you through making a free Spotify app of your
+1. Set up Spotify in Galaxy under **Spotify & Phone Audio**. Then, with your phone and the comma on the same Wi-Fi, open the Spotify app, tap the device icon and pick
+   **StarPilot**. That signs the comma in, once. The pill appears by itself. *Up Next* and *Recent* work right away.
+2. For all your playlists and liked songs, sign in once under **Playlists on the Car Screen** on the same page, in Galaxy
+   in a browser. It leads you through making a free Spotify app of your
    own, as Spotify asks. The sign-in stays on your comma.
 
 ## How it works

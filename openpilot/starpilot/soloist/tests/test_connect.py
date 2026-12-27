@@ -126,7 +126,33 @@ def test_first_pairing_and_audio_lines_never_trigger_a_login_retry(tmp_path, mon
   for _ in range(5):
     now[0] += 200
     sup.tick()
-  assert len(spawned) == 2 and sup.status()['state'] == 'waiting'
+  assert len(spawned) == 2 and sup.status()['state'] == 'pairing'
+
+
+def test_a_player_that_waits_to_be_picked_says_so_instead_of_signing_in_forever(tmp_path, monkeypatch):
+  layout = Layout(tmp_path / 'soloist')
+  ready_layout(layout, monkeypatch)
+  monkeypatch.setattr(supervisor, '_kill_group', lambda _p: None)
+  sup, now = make_supervisor(layout, [], logged_in=False)
+  sup.tick()
+  assert sup.status()['state'] == 'waiting'  # a saved account may still be restored
+  sup._record(io.BytesIO(b'2026-07-28 08:06:23.046: waiting for login - connect to "StarPilot" from your Spotify app\n'), 'soloist')
+  status = sup.status()
+  assert status['state'] == 'pairing' and not status['refused']
+  assert 'pick StarPilot' in status['message'] and 'same Wi' in status['message']
+  sup._record(io.BytesIO(LOGIN_FAILED_LINE), 'soloist')
+  sup.tick()
+  now[0] += 30
+  sup.tick()
+  assert sup.status()['state'] == 'waiting'
+  now[0] += supervisor.RESTORE_SECONDS + 1  # without that line too
+  status = sup.status()
+  assert status['state'] == 'pairing' and status['refused'] and 'API Key' in status['message']
+  sup.secret = 'another-key-0123456789'
+  assert not sup.status()['refused']
+  sup.client.snapshot = lambda: {'connected': True, 'loggedIn': True, 'status': 'idle', 'active': False}
+  sup.tick()
+  assert sup.status()['state'] == 'ready' and sup.status()['message'] == ''
 
 
 def test_successful_login_clears_prior_failure_and_preserves_logout_grace(tmp_path, monkeypatch):

@@ -70,6 +70,9 @@ def network_ready() -> bool:
 EXPIRES_IN = re.compile(r'client expires in (\d+) days?')
 # Soloist logs this when restoring the saved account fails.
 LOGIN_FAILED = re.compile(r'\blogin failed\b')
+# And this when no account is saved: nothing more happens until somebody picks this device in the Spotify app.
+NEEDS_PAIRING = re.compile(r'\bwaiting for login\b')
+RESTORE_SECONDS = 25.0  # a saved account is signed in well before this
 
 _params = None
 
@@ -215,6 +218,8 @@ class Supervisor:
     self.authenticated_once = False
     self.login_failed = False
     self.login_failures = 0
+    self.refused_key = ''
+    self.needs_pairing = False
     self.answered = False
     self.last_playing = False
     self.network_change, self.cloud = network_change, cloud
@@ -233,12 +238,19 @@ class Supervisor:
     if state == 'running' and player is not None:
       state = ('connecting' if not player['connected'] else 'waiting' if not player['loggedIn'] else
                'playing' if player['status'] == 'playing' and player['active'] else 'ready')
+    message, refused = self.message, False
+    if state == 'waiting' and not self.authenticated_once and (self.needs_pairing or self.clock() - self.started_at > RESTORE_SECONDS):
+      state, refused = 'pairing', self.login_failures > 0 and self.refused_key == self.secret
+      name = player.get('deviceName') or preferences.load(self.layout).device_name
+      message = f'On your phone, open Spotify, tap the device icon and pick {name}. Your phone and the comma must be on the same Wi‑Fi.'
+      if refused:
+        message = f'Spotify refused the last sign-in. Check that your key comes from Spotify’s Soloist API Key page, then pick {name} in Spotify again.'
     phone = self.phone_prefs if self.player is not None else None
     now_playing = (now_playing_module.from_phone(self.phone_track, device=phone.phone_name) if phone is not None
                    else now_playing_module.from_spotify(player))
     with self.log_lock:
       log = list(self.log)[-20:]
-    return {'state': state, 'message': self.message, 'daysLeft': self.days_left, 'player': player,
+    return {'state': state, 'message': message, 'refused': refused, 'daysLeft': self.days_left, 'player': player,
             'nowPlaying': now_playing, 'outputWaiting': self.waiting_for if self.player is not None else '', 'log': log}
 
   def publish(self) -> None:
@@ -269,6 +281,8 @@ class Supervisor:
         self.days_left = int(match.group(1))
       if label == 'soloist' and LOGIN_FAILED.search(line):
         self.login_failed = True
+      if label == 'soloist' and NEEDS_PAIRING.search(line):
+        self.needs_pairing = True
 
   def _start(self, launch: backend.Launch, label: str) -> subprocess.Popen:
     process = self.spawn(launch.argv, env=launch.env, cwd=str(self.layout.runtime), stdin=subprocess.DEVNULL,
@@ -279,7 +293,7 @@ class Supervisor:
   def stop_children(self, *, release_phone: bool = True) -> None:
     self.unresponsive_since = None
     self.network_check_at = 0.0
-    self.login_failed = False
+    self.login_failed = self.needs_pairing = False
     self.output_generation += 1
     self.output_seen, self.output_flips, self.waiting_for = None, 0, ''
     if self.client is not None:
@@ -591,6 +605,7 @@ class Supervisor:
   def _retry_login(self, now: float) -> None:
     self.stop_children()
     self.login_failures += 1
+    self.refused_key = self.secret
     delay = min(LOGIN_RETRY_MAX_SECONDS, 5.0 * 2 ** min(self.login_failures - 1, 6)) * random.uniform(0.8, 1.2)
     self.retry_at = now + delay
     rejected = self.login_failures >= LOGIN_REJECTED_AFTER

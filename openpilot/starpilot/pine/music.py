@@ -26,7 +26,7 @@ GLASS = rl.Color(18, 19, 25, 236)
 EDGE = rl.Color(255, 255, 255, 30)
 ROAD = (96, 158, 255)  # the 3D view's own color
 SLOT = 100  # each of the pill's buttons
-IDLE_WIDTH = 520
+IDLE_WIDTH = 590
 SLOP = 18  # how far a finger may move and still tap
 ROW, THUMB = 104, 76
 TABS = (("queue", "Up Next"), ("recent", "Recent"), ("playlists", "Playlists"), ("liked", "Liked Songs"))
@@ -165,6 +165,8 @@ class Music:
     if track is None or track["status"] == ELSEWHERE:
       _note(rl.Vector2(x + 58, middle), 1.6, ACCENT)
       title, below = ("Music", "Tap to choose something") if track is None else ("Playing on another device", "Tap to choose, or to play it here")
+      if track is None and self.feed.player().pairing:
+        title, below = self._pairing()
       self._line(title, FontRole.SEMI_BOLD, 30, x + 100, middle - 17, width - 150, TEXT, "pill title")
       self._line(below, FontRole.NORMAL, 22, x + 100, middle + 21, width - 150, MUTED, "pill artist")
       return
@@ -235,6 +237,13 @@ class Music:
     self._list(places, dt)
     self._way_back(places["back"], state)
 
+  def _pairing(self) -> tuple[str, str]:
+    """What to do before anything can play."""
+    player = self.feed.player()
+    if player.pairing == "refused":
+      return "Spotify refused the sign-in", "Check the API key in Galaxy"
+    return "Connect Spotify", f"Pick {player.name or 'StarPilot'} in Spotify on your phone"
+
   def _song(self, places, track) -> None:
     x, y, side, _ = places["cover"]
     player = self.feed.player()
@@ -251,6 +260,9 @@ class Music:
         ("Nothing is playing" if player.ready or player.phone else "Not connected yet")
       below = f"Tap to play on {name}" if track is not None else "Start music on your phone" if player.phone else "Choose something" if player.ready else \
         f"Pick {name} in Spotify on your phone"
+      if track is None and player.pairing:
+        title, below = self._pairing()
+        self._middle("Your phone and the comma must share a Wi-Fi network", FontRole.NORMAL, 23, x, y + 134, width, MUTED, "song hint")
       self._middle(title, FontRole.SEMI_BOLD, 38, x, y + 44, width, TEXT, "song title")
       self._middle(below, FontRole.NORMAL, 27, x, y + 90, width, MUTED, "song artist")
       if track is not None:

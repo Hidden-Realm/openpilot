@@ -99,6 +99,18 @@ def test_without_music_there_is_no_pill(rig):
   assert rig.music.pill() is None and not rig.music.touch("down", 960, 980)
 
 
+def test_before_it_is_paired_it_says_what_to_do(rig):
+  state = json.loads(rig.feed.layout.status.read_text())
+  state["player"]["loggedIn"] = False
+  for refused, words in ((False, "Pick StarPilot"), (True, "API key")):
+    rig.feed.layout.status.write_text(json.dumps(state | {"state": "pairing", "refused": refused, "message": "long"}))
+    rig.feed.step()
+    assert not rig.feed.player().ready and words in rig.music._pairing()[1]
+  rig.status()
+  rig.feed.step()
+  assert rig.feed.player().pairing == ""
+
+
 def test_seeking_is_sent_once_when_the_finger_lifts(rig):
   rig.tap("pill", 0.2)
   left, top, width, height = rig.music._boxes["seek"]

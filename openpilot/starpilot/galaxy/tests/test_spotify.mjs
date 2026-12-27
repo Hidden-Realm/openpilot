@@ -38,6 +38,7 @@ assert.equal(serviceLabel({ enabled: false }), "Off")
 assert.equal(serviceLabel({ enabled: true, service: { state: "waiting_output", message: "Waiting for Car to connect over Bluetooth." } }),
   "Waiting for Car to connect over Bluetooth.")
 assert.equal(serviceLabel({ enabled: true, service: { state: "waiting", message: "" } }), "Signing in to Spotify…")
+assert.equal(serviceLabel({ enabled: true, service: { state: "pairing", message: "Pick StarPilot" } }), "Pick StarPilot")
 assert.match(serviceLabel({ enabled: true, service: { state: "ready", message: "", outputWaiting: "Car" } }),
   /Pick this device.*Audio waits for Car\./)
 assert.equal(serviceLabel({ enabled: true, service: { state: "waiting_network", message: "Waiting for the comma’s network…" } }),

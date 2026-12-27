@@ -81,6 +81,7 @@ const STATE_TEXT = {
   connecting: "Starting…",
   waiting_network: "Waiting for the comma’s network…",
   waiting: "Signing in to Spotify…",
+  pairing: "Pick this device in the Spotify app on your phone.",
   ready: "Ready. Pick this device in Spotify to play.",
   playing: "Playing",
   retrying: "Restarting…",

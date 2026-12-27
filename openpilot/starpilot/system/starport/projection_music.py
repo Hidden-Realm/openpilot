@@ -37,6 +37,7 @@ class Player(NamedTuple):
   ready: bool = False  # signed in, so that it plays what it is told
   name: str = ''  # of this player among the owner's devices
   message: str = ''
+  pairing: str = ''  # what is missing before it can play: 'pick' this device in Spotify, or a key that is not 'refused'
   within: str = ''  # the list that is playing
 
 
@@ -46,8 +47,9 @@ def read_player(layout: Layout) -> Player:
     return Player()
   player = status.get('player') if isinstance(status.get('player'), dict) else {}
   phone = str(status.get('state', '')).startswith(('phone', 'waiting_phone')) or (status.get('nowPlaying') or {}).get('source') == 'phone'
+  pairing = ('refused' if status.get('refused') else 'pick') if status.get('state') == 'pairing' else ''
   return Player(True, phone, bool(player.get('connected') and player.get('loggedIn')), str(player.get('deviceName') or '')[:40],
-                str(status.get('message') or '')[:120], str((player.get('context') or {}).get('uri') or ''))
+                str(status.get('message') or '')[:120], pairing, str((player.get('context') or {}).get('uri') or ''))
 
 
 def small_cover(data: bytes) -> tuple[int, int, bytes]:
