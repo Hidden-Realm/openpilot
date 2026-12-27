@@ -16,8 +16,8 @@ from openpilot.starpilot.pine.nearby import ADDRESS, NearbyVehicles, Vehicle, de
 from openpilot.starpilot.pine.orbit import HIGHEST, LOWEST, VIEWS, Orbit
 from openpilot.starpilot.pine.scene import (ACTIVE, DASHED, DISTANCE, IDLE, ROW_LANES, ROW_LANES_BEHIND, ROW_PATH,
                                                                   ROW_STOPS)
-from openpilot.starpilot.pine.view import FAILED, LOG_BYTES, LOG_NAME, SLOW, PineView, keep
-from openpilot.starpilot.pine.world import MODEL_X, World
+from openpilot.starpilot.pine.view import FAILED, LOG_BYTES, LOG_NAME, TRIES, PineView, keep
+from openpilot.starpilot.pine.world import MODEL_X, Fixed, World
 
 VIEWPORT = (1920, 1080)
 MODELS = Path(settings.__file__).with_name("assets") / "models.npz"
@@ -488,24 +488,91 @@ def test_any_error_returns_to_the_camera_and_says_so(tmp_path, where):
   error = RuntimeError("no GPU")
   rig = Rig(tmp_path, shown=True, **({"load_error": error} if where == "load" else {"error": error}))
   assert not rig.frame()
-  assert rig.view.notice[0] == FAILED and "no GPU" in rig.view.notice[2] and "no GPU" in rig.reports[0]
+  assert "no GPU" in rig.reports[0] and rig.view.notice is None
   assert not rig.frame() and rig.loads == 1  # not tried again on every frame
-  assert not settings.read(rig.path)["shown"]
+  for _ in range(400):
+    assert not rig.frame()
+  assert rig.loads == TRIES and rig.view.notice[0] == FAILED and "no GPU" in rig.view.notice[2]
+  assert settings.read(rig.path)["shown"]  # it is not the driver who switched it off
   rig.tap()
   rig.frame()
-  assert rig.loads == 2  # but the button may try again
-
-
-def test_a_renderer_that_cannot_keep_up_is_switched_off(tmp_path):
-  rig = Rig(tmp_path, shown=True)
+  assert rig.loads == TRIES + 1  # the button may try again
+  rig.view.native.ui_state.started = False
   for _ in range(400):
     rig.frame()
-  assert rig.view.active
-  for _ in range(200):
-    rig.frame(0.25)
-    if not rig.view.active:
-      break
-  assert not rig.view.active and rig.view.notice[0] == SLOW and rig.renderer.closed
+  rig.view.native.ui_state.started = True
+  assert not rig.frame() and rig.loads == TRIES + 2  # and so may the next drive
+
+
+def test_one_error_is_only_a_short_look_at_the_camera(tmp_path):
+  rig = Rig(tmp_path, shown=True)
+  assert rig.frame()
+  rig.renderer.error = RuntimeError("lost")
+  assert not rig.frame()
+  rig.renderer.error = None
+  assert not rig.frame() and rig.frame(2.5) and rig.view.active and rig.loads == 2
+
+
+def test_a_busy_comma_draws_it_less_often_and_never_switches_it_off(tmp_path):
+  rig = Rig(tmp_path, shown=True)
+  drawn, took = [], [0.008]
+
+  def draw(scene):
+    drawn.append(rig.now)
+    rig.now += took[0]
+    return 7
+  rig.renderer.draw = draw
+
+  def frames(seconds):
+    drawn.clear()
+    end = rig.now + seconds
+    while rig.now < end:
+      before = rig.now
+      assert rig.frame() and rig.view.active  # every frame shows the last picture
+      rig.now = max(before + 0.05, rig.now)
+    return len(drawn) / seconds
+  assert frames(10) == pytest.approx(17.2, abs=1.0)  # with every one
+  took[0] = 0.045
+  frames(10)
+  assert 5 < frames(10) < 11
+  took[0] = 0.300
+  frames(10)
+  assert frames(10) > 1.5
+  took[0] = 0.008
+  frames(10)
+  assert frames(10) == pytest.approx(17.2, abs=1.0) and rig.view.notice is None
+
+
+def test_a_slow_view_keeps_up_with_the_car():
+  """Whatever is on the road has come as much nearer as the car has driven, however seldom it is drawn."""
+  def ahead_after(step, every):
+    world = World()
+    world.every = every
+    world.fixed.append(Fixed("stop_sign", 90.0, -4.0, fade=1.0))
+    for _ in range(round(4.8 / step)):
+      world.update(step, speed=15.0, model=model())
+    return world.fixed[0].x
+  assert ahead_after(0.05, 1) == pytest.approx(18.0, abs=0.1)
+  assert ahead_after(0.05, 2) == ahead_after(0.05, 1) == pytest.approx(ahead_after(0.6, 1), abs=0.1)
+
+
+def test_the_road_moves_with_the_ground_while_it_waits_to_be_worked_out_again():
+  whole, waits = World(), World()
+  waits.every = 3
+  for step in range(300):
+    for world in (whole, waits):
+      world.update(0.05, speed=20.0, model=model())
+    if step < 100:
+      continue
+    seen = []
+    for world in (whole, waits):
+      c, s, x, y = world.scene.place
+      strip = world.scene.strips[9]  # one of our own lane's lines
+      points = strip[:, :, :2].mean(axis=1)
+      at = c * points[:, 0] - s * points[:, 1] + x
+      phase = np.interp(20.0, at, strip[:, 0, 4])  # where its dashes are, twenty meters ahead of the car
+      seen.append(phase % 12.0)
+    assert min(abs(seen[0] - seen[1]), 12 - abs(seen[0] - seen[1])) < 0.3
 
 
 def test_parking_hides_the_button_and_unloads(tmp_path):

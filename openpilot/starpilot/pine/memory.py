@@ -106,7 +106,12 @@ class Memory:
     self.kept.append(Kept(look, MapScene(triangles, self._number), line, self._clock, paint=1.0, rows=lines[..., :2].mean(axis=2),
                           alpha=lines[:, :, 0, 6].copy(), clear=np.ones(len(lines), bool), shown=np.zeros((len(lines), 2))))
 
-  def _follow(self, item: Kept, worth: float, place: tuple[float, float, float], dt: float) -> None:
+  def glide(self, place: tuple[float, float, float]) -> None:
+    for item in self.kept:
+      self._place(item, place)
+
+  @staticmethod
+  def _place(item: Kept, place: tuple[float, float, float]) -> tuple[float, float, float]:
     x, y, heading = item.look.place
     way = place[2] - heading
     c, s = math.cos(heading), math.sin(heading)
@@ -114,6 +119,10 @@ class Memory:
     ahead, left = c * dx + s * dy, c * dy - s * dx  # the car, seen from where it was
     c, s = math.cos(way), math.sin(way)
     item.scene.place = c, -s, -(c * ahead + s * left), s * ahead - c * left
+    return ahead, left, way
+
+  def _follow(self, item: Kept, worth: float, place: tuple[float, float, float], dt: float) -> None:
+    ahead, left, way = self._place(item, place)
     away = np.hypot(item.line[:, 0] - ahead, item.line[:, 1] - left).min() if len(item.line) else FAR + 1
     again = min(worth / max(item.look.worth, WORTH), 1.0)
     if away > FAR or self._clock - item.since > OLD or again > 0.8 and abs(_turned(way)) < SAME and self._clock - item.since > 0.6:

@@ -48,6 +48,7 @@ TWIST_MOST = math.radians(8)
 AGREE_AT, DISAGREE_AT = 0.75, 0.35
 DECIDES = 2.0  # s of comparing before a map that does not agree yet is said to be wrong
 GPS_SETTLES, BEARING_SETTLES = 1.0, 1.2  # s
+LATEST = 3.0  # s a fix may be older or newer than the picture it is compared with
 GPS_KEEPS = 8.0  # s without a fix, such as under a bridge, during which speed and turning carry the place on
 FIRST_BEARING = 4.0  # m/s, slower the GPS cannot tell the direction
 
@@ -545,7 +546,7 @@ class RoadMap:
         self.heading, self._heading_known = way, True
       else:
         self.heading = turned(self.heading + turned(way - self.heading) * (1 - math.exp(-0.1 / BEARING_SETTLES)))
-    seen += np.array((math.cos(self.heading), math.sin(self.heading))) * self.speed * min(max(age, 0.0), 1.0)
+    seen += np.array((math.cos(self.heading), math.sin(self.heading))) * self.speed * min(max(age, -LATEST), LATEST)
     jump = float(np.hypot(*(seen - self.place)))
     if self._fix_age > GPS_KEEPS or jump > 40:
       self.place = seen

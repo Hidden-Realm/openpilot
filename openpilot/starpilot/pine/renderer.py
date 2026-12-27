@@ -7,14 +7,15 @@ from pathlib import Path
 
 import numpy as np
 
-from openpilot.starpilot.pine import gl as api
-from openpilot.starpilot.pine.scene import (ACTIVE, COLUMNS, DASHED, EDGE, IDLE, MAX_QUADS, MEDIAN, ROAD, ROWS, SHADOW, SOLID,
-                                                                  STOP, STRIP_VALUES, SURFACE_ROWS, TINT_COUNT, TURN, WALK, YELLOW_PAINT, Scene)
+from openpilot.starpilot.pine import gl as api, native
+from openpilot.starpilot.pine.scene import (ACTIVE, COLUMNS, DASHED, EDGE, IDLE, MAX_QUADS, MEDIAN, ROAD, ROWS, SHADOW, SOLID, STOP, STRIP_VALUES,
+                                            SURFACE_ROWS, TINT_COUNT, TURN, WALK, YELLOW_PAINT, Scene)
 
 MODELS = Path(__file__).with_name("assets") / "models.npz"
 MODEL_STRIDE = 20
 MODEL_LAYOUT = ((3, api.FLOAT, 0, 0), (4, api.BYTE, 1, 12), (4, api.UNSIGNED_BYTE, 1, 16))
 STRIP_LAYOUT = ((3, api.FLOAT, 0, 0), (4, api.FLOAT, 0, 12))
+DIGIT_SPACING = 0.265
 DETAIL = 36.0  # m from the viewer beyond which vehicles are drawn from fewer triangles
 
 BACKGROUND = (0.052, 0.057, 0.068)
@@ -222,12 +223,14 @@ def perspective(field_of_view, aspect, near=1.0, far=260.0):
   return matrix
 
 
-def strip_indices(rows: int, columns: int, quads: int):
+def strip_indices(rows: int, columns: int):
   first = np.arange(columns - 1) * 2
   strip = np.stack([first, first + 2, first + 1, first + 1, first + 2, first + 3], axis=1).reshape(-1)
-  strips = (strip[None] + np.arange(rows)[:, None] * columns * 2).reshape(-1)
-  quad = np.array([0, 2, 1, 1, 2, 3])
-  return np.concatenate([strips, (quad[None] + np.arange(quads)[:, None] * 4).reshape(-1) + rows * columns * 2]).astype(np.uint16)
+  return (strip[None] + np.arange(rows)[:, None] * columns * 2).reshape(-1).astype(np.uint16)
+
+
+def quad_indices(quads: int):
+  return (np.array([0, 2, 1, 1, 2, 3])[None] + np.arange(quads)[:, None] * 4).reshape(-1).astype(np.uint16)
 
 
 class Renderer:
@@ -247,9 +250,9 @@ class Renderer:
       with np.load(MODELS) as arrays:
         self.meshes = {name[:-2]: self._own(api.Mesh(gl, MODEL_LAYOUT, MODEL_STRIDE, arrays[name], arrays[name[:-2] + "_i"]))
                        for name in arrays.files if name.endswith("_v")}
-      size = (ROWS * COLUMNS * 2 + MAX_QUADS * 4) * STRIP_VALUES * 4
-      self.ground = self._own(api.Mesh(gl, STRIP_LAYOUT, STRIP_VALUES * 4, size,
-                                       strip_indices(ROWS, COLUMNS, MAX_QUADS), dynamic=True))
+      self.ground = self._own(api.Mesh(gl, STRIP_LAYOUT, STRIP_VALUES * 4, ROWS * COLUMNS * 2 * STRIP_VALUES * 4, strip_indices(ROWS, COLUMNS), dynamic=True))
+      self.shadows = self._own(api.Mesh(gl, STRIP_LAYOUT, STRIP_VALUES * 4, MAX_QUADS * 4 * STRIP_VALUES * 4, quad_indices(MAX_QUADS), dynamic=True))
+      self._drawn = -1
       self._layers: dict[tuple[str, int], api.Mesh] = {}  # the mapped and the remembered roads, each built once
       self._closers.append(self._drop_layers)
       self.empty = self._own(api.Mesh(gl, ((1, api.FLOAT, 0, 0),), 4, np.zeros(1, np.float32), np.zeros(1, np.uint16)))
@@ -264,6 +267,9 @@ class Renderer:
       gl.Uniform2f(self.models["fog"], *FOG)
       gl.UseProgram(self.sky.id)
       gl.Uniform3f(self.sky["back"], *BACKGROUND)
+      self._projection = perspective(FIELD_OF_VIEW, width / height)
+      self._frame = self._fixed()
+      self._native = native.load(gl)
       if errors := api.take_errors(gl):
         # The first picture decides whether this matters.
         report(f"pine: graphics errors during setup: {self._codes(errors)}")
@@ -272,6 +278,16 @@ class Renderer:
       raise
     finally:
       api.restore(gl)
+
+  def _fixed(self) -> np.ndarray:
+    """What the drawing routine has to know; only where it is looked from changes."""
+    frame = np.zeros(1, native.FRAME)
+    values = {"scene": self.target.scene, "resolved": self.target.resolved, "sky": self.sky.id, "strips": self.strips.id, "models": self.models.id,
+              "empty": self.empty.array, "horizon": self.sky["horizon"], "strip_camera": self.strips["camera"], "strip_place": self.strips["place"],
+              "strip_part": self.strips["part"], "model_camera": self.models["camera"], "width": self.width, "height": self.height, "background": BACKGROUND}
+    for name, value in (values | {name: self.models[name] for name in ("eye", "place", "heading", "paint", "fade", "glow")}).items():
+      frame[name] = value
+    return frame
 
   @staticmethod
   def _codes(errors) -> str:
@@ -301,9 +317,8 @@ class Renderer:
   def texture(self) -> int:
     return self.target.texture
 
-  @staticmethod
-  def _shadows(scene: Scene) -> int:
-    """Behind the strips in the scene's own buffer; the strips are already there."""
+  def _shadows(self, scene: Scene) -> int:
+    """How many shadows there are; their corners are sent to the graphics chip on their own, as things move while the road waits."""
     corners: list[tuple] = []
     for thing in scene.things:
       if thing.shadow is None or thing.fade <= 0.01 or len(corners) == MAX_QUADS * 4:
@@ -313,63 +328,20 @@ class Renderer:
       for u, v in ((-1, -1), (1, -1), (-1, 1), (1, 1)):
         px, py = v * half_x, u * half_y
         corners.append((thing.x + px * c - py * s, thing.y + px * s + py * c, 0.0, u, v, SHADOW, thing.fade))
-    first = ROWS * COLUMNS * 2
     if corners:
-      scene.ground[first:first + len(corners)] = corners
+      self.shadows.update(np.array(corners, np.float32))
     return len(corners) // 4
 
   def draw(self, scene: Scene) -> int:
     gl = self.gl
-    quads = self._shadows(scene)
     try:
-      self.ground.update(scene.ground)
-      projection = perspective(FIELD_OF_VIEW, self.width / self.height)
-      camera = projection @ look_at(scene.eye, scene.look)
-      # The horizon, straight ahead of the viewer on the ground.
-      level = np.subtract(scene.look, scene.eye)[:2] / max(math.dist(scene.look[:2], scene.eye[:2]), 1e-6) * 5000
-      ahead = camera @ np.array((scene.eye[0] + level[0], scene.eye[1] + level[1], 0, 1.0))
-      matrix = np.ascontiguousarray(camera.T, np.float32)
-      self.target.begin()
-      gl.Disable(api.SCISSOR_TEST)
-      gl.DepthMask(1)
-      gl.ClearColor(*BACKGROUND, 1.0)
-      gl.Clear(api.COLOR_BUFFER_BIT | api.DEPTH_BUFFER_BIT)
-      gl.Disable(api.CULL_FACE)
-      gl.Disable(api.DEPTH_TEST)
-      gl.Disable(api.BLEND)
-      gl.UseProgram(self.sky.id)
-      gl.Uniform1f(self.sky["horizon"], float(ahead[1] / ahead[3]))
-      gl.BindVertexArray(self.empty.array)
-      gl.DrawArrays(api.TRIANGLES, 0, 3)
-
-      gl.Enable(api.BLEND)
-      gl.BlendFuncSeparate(api.SRC_ALPHA, api.ONE_MINUS_SRC_ALPHA, api.ONE, api.ONE_MINUS_SRC_ALPHA)
-      gl.UseProgram(self.strips.id)
-      gl.UniformMatrix4fv(self.strips["camera"], 1, 0, matrix.ctypes.data)
-      self._ground(scene, quads)
-
-      gl.Enable(api.DEPTH_TEST)
-      gl.Enable(api.CULL_FACE)
-      program = self.models
-      gl.UseProgram(program.id)
-      gl.UniformMatrix4fv(program["camera"], 1, 0, matrix.ctypes.data)
-      gl.Uniform3f(program["eye"], *scene.eye)
-      for thing in sorted(scene.things, key=lambda item: -math.dist((item.x, item.y), scene.eye[:2])):  # far to near, for the ones fading in or out
-        away = math.dist((thing.x, thing.y), scene.eye[:2])
-        mesh = (self.meshes.get(thing.model + "_far") if away > DETAIL else None) or self.meshes.get(thing.model)
-        # Nothing may stand right in front of the viewer; the own car never does.
-        fade = thing.fade if thing.model == "own" else thing.fade * min(max((away - 5.0) / 4.0, 0.0), 1.0)
-        if mesh is None or fade <= 0.01:
-          continue
-        gl.Uniform4f(program["place"], thing.x, thing.y, thing.z, thing.scale)
-        gl.Uniform2f(program["heading"], math.cos(thing.yaw), math.sin(thing.yaw))
-        gl.Uniform3f(program["paint"], *(OWN_PAINT if thing.model == "own" else VEHICLE_PAINT))
-        gl.Uniform1f(program["fade"], fade)
-        gl.Uniform4f(program["glow"], *thing.glow)
-        mesh.draw()
-        self._number(program, thing)
-      gl.BindVertexArray(0)
-      self.target.resolve()
+      quads = self._shadows(scene)
+      if scene.version != self._drawn:
+        self._drawn = scene.version
+        self.ground.update(scene.ground)
+      self._look_from(scene)
+      layers, models = self._layers_of(scene, quads), self._models_of(scene)
+      (self._native or self._draw)(self._frame, layers, models)
       if not self._checked:
         self._checked = True
         errors = api.take_errors(gl)
@@ -381,72 +353,127 @@ class Renderer:
     finally:
       api.restore(gl)
 
-  def _ground(self, scene: Scene, quads: int) -> None:
+  def _look_from(self, scene: Scene) -> None:
+    camera = self._projection @ look_at(scene.eye, scene.look)
+    # The horizon, straight ahead of the viewer on the ground.
+    level = np.subtract(scene.look, scene.eye)[:2] / max(math.dist(scene.look[:2], scene.eye[:2]), 1e-6) * 5000
+    ahead = camera @ np.array((scene.eye[0] + level[0], scene.eye[1] + level[1], 0, 1.0))
+    frame = self._frame[0]
+    frame["level"], frame["camera"], frame["viewer"] = ahead[1] / ahead[3], camera.T.reshape(-1), scene.eye
+
+  def _models_of(self, scene: Scene) -> np.ndarray:
+    """Everything that stands on the road, far to near for the ones that fade in or out."""
+    ex, ey = scene.eye[:2]
+    rows = []
+    for away, thing in sorted(((math.hypot(thing.x - ex, thing.y - ey), thing) for thing in scene.things), key=lambda pair: -pair[0]):
+      mesh = (self.meshes.get(thing.model + "_far") if away > DETAIL else None) or self.meshes.get(thing.model)
+      # Nothing may stand right in front of the viewer; the own car never does.
+      fade = thing.fade if thing.model == "own" else thing.fade * min(max((away - 5.0) / 4.0, 0.0), 1.0)
+      if mesh is None or fade <= 0.01:
+        continue
+      c, s = math.cos(thing.yaw), math.sin(thing.yaw)
+      look = (c, s), OWN_PAINT if thing.model == "own" else VEHICLE_PAINT, fade, thing.glow
+      rows.append((mesh.array, mesh.count, (thing.x, thing.y, thing.z, thing.scale), *look))
+      for index, character in enumerate(thing.number):  # the digits on a speed-limit sign
+        if (digit := self.meshes.get("digit_" + character)) is not None:
+          offset = ((len(thing.number) - 1) / 2 - index) * DIGIT_SPACING * thing.scale
+          rows.append((digit.array, digit.count, (thing.x - s * offset, thing.y + c * offset, thing.z, thing.scale), *look))
+    return np.array(rows, native.MODEL)
+
+  def _layers_of(self, scene: Scene, quads: int) -> np.ndarray:
     """Everything flat, from the bottom up: mapped roads, remembered ones, the road that is seen now with what is remembered of
-    its paint, then its own paint, shadows and crosswalks."""
-    mapped = scene.mapped
-    layers = {("map", mapped.number): mapped, **{("kept", old.scene.number): old.scene for old in scene.kept}}
+    its paint, then the route and its own paint, shadows and crosswalks."""
+    mapped, route = scene.mapped, scene.route
+    layers = {("map", mapped.number): mapped, ("route", route.number): route, **{("kept", old.scene.number): old.scene for old in scene.kept}}
     self._drop_layers(keep=layers.keys())
     for name, layer in layers.items():
       if name not in self._layers and layer.triangles is not None:
         self._layers[name] = api.Mesh(self.gl, STRIP_LAYOUT, STRIP_VALUES * 4, layer.triangles.vertices, layer.triangles.indices)
+    rows: list[tuple] = []
     whole = 1 << 30
+    here = (1.0, 0.0, 0.0, 0.0), (1.0, 0.0, 1.0, 1e3)
     if mapped.triangles is not None:
-      self._layer("map", mapped, mapped.alpha, 0, mapped.triangles.over)
+      self._layer(rows, "map", mapped, mapped.alpha, 0, mapped.triangles.over)
     for old in scene.kept:
-      self._layer("kept", old.scene, old.scene.alpha, 0, old.scene.triangles.over)
-      self._remembered(old, 1.0)
+      self._layer(rows, "kept", old.scene, old.scene.alpha, 0, old.scene.triangles.over)
+      self._remembered(rows, old, 1.0)
     surfaces = SURFACE_ROWS * (COLUMNS - 1) * 6
-    self._here()
-    self.ground.draw(surfaces)
+    rows.append((self.ground.array, 0, surfaces, scene.place, here[1]))
+    if route.triangles is not None:
+      self._layer(rows, "route", route, route.alpha, 0, whole)
     for old in scene.kept:
-      self._remembered(old, old.paint)
-    self._here()
-    self.ground.draw((ROWS * (COLUMNS - 1) + quads) * 6 - surfaces, first=surfaces)
+      self._remembered(rows, old, old.paint)
+    rows.append((self.ground.array, surfaces, self.ground.count - surfaces, scene.place, here[1]))
+    if quads:
+      rows.append((self.shadows.array, 0, quads * 6, *here))
     if mapped.triangles is not None:
-      self._layer("map", mapped, mapped.alpha, mapped.triangles.over, whole)
+      self._layer(rows, "map", mapped, mapped.alpha, mapped.triangles.over, whole)
+    return np.array(rows, native.LAYER)
 
-  def _here(self) -> None:
-    self.gl.Uniform4f(self.strips["place"], 1.0, 0.0, 0.0, 0.0)
-    self.gl.Uniform4f(self.strips["part"], 1.0, 0.0, 1.0, 1e3)
-
-  def _remembered(self, old, paint: float) -> None:
+  def _remembered(self, rows: list[tuple], old, paint: float) -> None:
     """The painted lines of a road drawn before, neighbors that are equally clear in one go, ahead of the car and behind it."""
     row, start = (COLUMNS - 1) * 6, old.scene.triangles.over
     for half, part in enumerate(((-6.0, 2.0, 1e3), (1e6, 2e6, -2.0))):
       shown, first = old.lines[:, half], 0
       for number in range(1, len(shown) + 1):
         if number == len(shown) or abs(shown[number] - shown[first]) > 0.02:
-          self._layer("kept", old.scene, old.scene.alpha * paint * float(shown[first]), start + first * row, start + number * row, part)
+          self._layer(rows, "kept", old.scene, old.scene.alpha * paint * float(shown[first]), start + first * row, start + number * row, part)
           first = number
 
-  def _layer(self, kind: str, layer, alpha: float, first: int, last: int, part=None) -> None:
+  def _layer(self, rows: list[tuple], kind: str, layer, alpha: float, first: int, last: int, part=None) -> None:
     mesh = self._layers.get((kind, layer.number))
     if mesh is None or alpha < 0.01:
       return
     last = min(last, mesh.count)
     if last > first:
-      self.gl.Uniform4f(self.strips["place"], *layer.place)
-      self.gl.Uniform4f(self.strips["part"], alpha, *(part or (layer.near, layer.far, layer.back)))
-      mesh.draw(last - first, first=first)
+      rows.append((mesh.array, first, last - first, layer.place, (alpha, *(part or (layer.near, layer.far, layer.back)))))
+
+  def _draw(self, frame: np.ndarray, layers: np.ndarray, models: np.ndarray) -> None:
+    """What native/draw.c does, where that is not there."""
+    gl, frame = self.gl, frame[0]
+    self.target.begin()
+    gl.Disable(api.SCISSOR_TEST)
+    gl.DepthMask(1)
+    gl.ClearColor(*BACKGROUND, 1.0)
+    gl.Clear(api.COLOR_BUFFER_BIT | api.DEPTH_BUFFER_BIT)
+    for state in (api.CULL_FACE, api.DEPTH_TEST, api.BLEND):
+      gl.Disable(state)
+    gl.UseProgram(self.sky.id)
+    gl.Uniform1f(self.sky["horizon"], float(frame["level"]))
+    gl.BindVertexArray(self.empty.array)
+    gl.DrawArrays(api.TRIANGLES, 0, 3)
+
+    gl.Enable(api.BLEND)
+    gl.BlendFuncSeparate(api.SRC_ALPHA, api.ONE_MINUS_SRC_ALPHA, api.ONE, api.ONE_MINUS_SRC_ALPHA)
+    camera = np.ascontiguousarray(frame["camera"])
+    gl.UseProgram(self.strips.id)
+    gl.UniformMatrix4fv(self.strips["camera"], 1, 0, camera.ctypes.data)
+    for array, first, count, place, part in layers.tolist():
+      gl.Uniform4f(self.strips["place"], *place)
+      gl.Uniform4f(self.strips["part"], *part)
+      gl.BindVertexArray(array)
+      gl.DrawElements(api.TRIANGLES, count, api.UNSIGNED_SHORT, first * 2 or None)
+
+    gl.Enable(api.DEPTH_TEST)
+    gl.Enable(api.CULL_FACE)
+    program = self.models
+    gl.UseProgram(program.id)
+    gl.UniformMatrix4fv(program["camera"], 1, 0, camera.ctypes.data)
+    gl.Uniform3f(program["eye"], *frame["viewer"].tolist())
+    for array, count, place, heading, paint, fade, glow in models.tolist():
+      gl.Uniform4f(program["place"], *place)
+      gl.Uniform2f(program["heading"], *heading)
+      gl.Uniform3f(program["paint"], *paint)
+      gl.Uniform1f(program["fade"], fade)
+      gl.Uniform4f(program["glow"], *glow)
+      gl.BindVertexArray(array)
+      gl.DrawElements(api.TRIANGLES, count, api.UNSIGNED_SHORT, None)
+    gl.BindVertexArray(0)
+    self.target.resolve()
 
   def _drop_layers(self, keep=()) -> None:
     for name in [name for name in self._layers if name not in keep]:
       self._layers.pop(name).close()
-
-  def _number(self, program, thing) -> None:
-    """The digits on a speed-limit sign."""
-    if not thing.number:
-      return
-    c, s = math.cos(thing.yaw), math.sin(thing.yaw)
-    spacing = 0.265
-    for index, character in enumerate(thing.number):
-      mesh = self.meshes.get("digit_" + character)
-      if mesh is None:
-        continue
-      offset = ((len(thing.number) - 1) / 2 - index) * spacing * thing.scale
-      self.gl.Uniform4f(program["place"], thing.x - s * offset, thing.y + c * offset, thing.z, thing.scale)
-      mesh.draw()
 
   def close(self) -> None:
     while self._closers:

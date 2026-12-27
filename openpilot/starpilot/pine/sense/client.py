@@ -9,8 +9,10 @@ import subprocess
 import sys
 
 STALE = 1.5  # s
-STARTS = 3
+OLDEST = 5.0  # s
+STARTS = 3  # in a row that did not last
 START_AGAIN = 10.0  # s
+LASTED = 60.0  # s after which a start was a good one
 MESSAGE_BYTES = 1 << 17
 
 
@@ -29,6 +31,7 @@ class CameraReader:
     self._socket: socket.socket | None = None
     self._process = None
     self._starts = 0
+    self._began = 0.0
     self._again = -1e9
     self._latest: dict | None = None
     self._at = -1e9
@@ -42,11 +45,13 @@ class CameraReader:
     if self._process is None or self._process.poll() is not None:
       if self._process is not None:
         self._report(f"pine: camera reader stopped ({self._process.returncode})")
+        self._starts = 0 if now - self._began > LASTED else self._starts
         self._stop()
         self._again = now + START_AGAIN
       if self._starts >= STARTS or now < self._again:
         return None
       self._starts += 1
+      self._began = now
       try:
         self._socket, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
         self._socket.setblocking(False)
@@ -74,7 +79,7 @@ class CameraReader:
           keep_roads(newest, message)
         newest = message
     if newest is not None:
-      newest["at"] = now - min(max(float(newest.get("age", 0.0)), 0.0), 1.0)
+      newest["at"] = now - min(max(float(newest.get("age", 0.0)), 0.0), OLDEST)
       self._latest, self._at = newest, now
     return newest
 

@@ -3,8 +3,9 @@
 This module is light. The renderer, its models and the scene code load only when the driver
 switches the view on, and are freed when it is switched off.
 
-The comma's driving comes first, so the view quits by itself: any error, or a renderer that
-cannot keep up, returns the screen to the normal camera view and says so.
+The comma's driving comes first. While there is little time to spare the view is drawn less often (pace.py), but
+it stays. After an error the screen shows the normal camera view for a moment and the view starts again; only when that
+does not help either does it stay off, and says why.
 """
 
 from __future__ import annotations
@@ -18,18 +19,17 @@ from openpilot.starpilot.pine import settings
 from openpilot.starpilot.pine.badge import MapBadge
 from openpilot.starpilot.pine.button import SIZE, ViewButton, position
 from openpilot.starpilot.pine.orbit import Orbit
+from openpilot.starpilot.pine.pace import Pace
 from openpilot.starpilot.system.starport.identity import LOG_DIR
 
 NOTICE_NS = 8_000_000_000
-# Switching back to the camera: this many seconds in a row slower than either limit.
-SLOW_SECONDS = 6.0
-SLOW_FRAME = 0.030  # s of work for one 3D frame
-SLOW_INTERVAL = 0.110  # s between frames; the camera delivers one every 0.050 s
+AGAIN = 2.0  # s after an error until it is started again
+TRIES, TRIES_WITHIN = 3, 60.0  # errors in so many seconds after which it stays off
+SIGNS_EVERY = 0.2  # s between looks at the messages about signs
+TELLS = 60.0  # s between two notes about how fast it is
 READER_WAITS = 2.0  # s after the view opens before the camera reader starts loading
-SETTLE_SECONDS = 3.0  # the first seconds include loading
 
 FAILED = "PINE Off: It Could Not Start"
-SLOW = "PINE Off: The comma Is Busy"
 REASON_LENGTH = 60  # shown under the notice, so a photo of the screen is enough to find the cause
 LOG_NAME = "pine.txt"
 LOG_BYTES = 64 << 10
@@ -76,8 +76,11 @@ class PineView:
     self._last: float | None = None
     self._model_stamp = 0
     self._started_at = 0.0
-    self._slow_since: float | None = None
-    self._work = self._interval = 0.0
+    self.pace = Pace()
+    self._errors: list[float] = []
+    self._again = -1e9
+    self._signs_at = self._told = -1e9
+    self._drawn = 0
     self._vasm = None
     self._vasm_second = -1
     self._occupied: tuple = ()
@@ -98,18 +101,22 @@ class PineView:
     if not self.enabled:
       return
     self.shown = not self.active
-    self._failed = False
+    self._failed, self._errors, self._again = False, [], -1e9
     settings.write(self.path, shown=self.shown)
     if not self.shown:
       self.unload()
 
-  def give_up(self, notice: str, reason: str) -> None:
-    """Back to the camera until the driver presses the button again."""
+  def stumble(self, reason: str) -> None:
+    """After an error: the camera for a moment, then again. When that keeps failing, the camera until the next drive or until
+    the driver presses the button."""
+    now = self.clock()
     self.report(f"pine: {reason}")
-    self._failed, self.shown = True, False
-    self.notice = notice, int(self.clock() * 1e9) + NOTICE_NS, reason[:REASON_LENGTH]
-    settings.write(self.path, shown=False)
     self.unload()
+    self._errors = [at for at in self._errors if now - at < TRIES_WITHIN] + [now]
+    self._again = now + AGAIN
+    if len(self._errors) >= TRIES:
+      self._failed = True
+      self.notice = FAILED, int(now * 1e9) + NOTICE_NS, reason[:REASON_LENGTH]
 
   def unload(self) -> None:
     renderer, self._renderer, self._world = self._renderer, None, None
@@ -117,7 +124,7 @@ class PineView:
     nearby, self._nearby, self._asked = self._nearby, None, None
     reader, self._reader = self._reader, None
     recorder, self._recorder = self._recorder, None
-    self._texture, self._last, self._slow_since = 0, None, None
+    self._texture, self._last, self.pace = 0, None, Pace()
     if self._jetlink is not None:
       self._jetlink.set_enabled(False)
     for resource in (reader, recorder, renderer, spot, nearby):
@@ -172,30 +179,39 @@ class PineView:
     now = self.clock()
     self._watcher.poll(now)
     ui = self.native.ui_state
-    if not self.active or not ui.started:
+    if not ui.started:
+      self._failed, self._errors = False, []  # the next drive starts anew
+    if not self.active or not ui.started or now < self._again:
       if self._renderer is not None:
         self.unload()
       return
+    if self._renderer is not None and not self.pace.due(now):
+      return  # the last picture stays for this frame
     try:
       if self._renderer is None:
         self._renderer, self._world = self._load(*self.render_size)
         self._world.orbit = self.orbit
-        self._started_at, self._last = now, None
-        self._work = self._interval = 0.0
+        self._started_at, self._last, self._drawn, self._told = now, None, 0, now
       if self._nearby is None and (cp := getattr(ui, "CP", None)) is not None and cp is not self._asked:
         self._nearby, self._asked = self._find_nearby(ui), cp  # the car is often not known yet when the view opens
+      self._world.every = self.pace.road_every
       scene = self._observe(ui, state, now)
       self._texture = self._renderer.draw(scene)
     except Exception as error:
-      self.give_up(FAILED, f"{type(error).__name__}: {error}")
+      self.stumble(f"{type(error).__name__}: {error}")
       return
-    self._pace(now, self.clock())
+    done = self.clock()
+    self._drawn += 1
+    if self._drawn > 2:  # the first ones include loading
+      self.pace.took(done - now, done)
+    if done - self._told >= TELLS:
+      self.report(f"pine: drawn {self._drawn / (done - self._told):.1f}/s in {self.pace.work * 1000:.0f} ms each, screen {1 / self.pace.interval:.0f}/s")
+      self._told, self._drawn = done, 3
 
   def _observe(self, ui, state, now: float):
     sm, now_ns, after = ui.sm, self._now_ns(), ui.started_frame
     message = self.native.display_message
     interval = 0.05 if self._last is None else now - self._last
-    self._interval += 0.05 * (interval - self._interval) if self._last is not None else 0.05 - self._interval
     self._last = now
     car = message(sm, "carState", now_ns, after_frame=after)
     speed = float(car.vEgo) if car is not None else self._world.speed
@@ -204,7 +220,9 @@ class PineView:
       stamp = int(sm.logMonoTime["modelV2"])
       model, self._model_stamp = (model if stamp != self._model_stamp else None), stamp
     radar = message(sm, "radarState", now_ns, after_frame=after)
-    self._read_signs(ui, now_ns, after, speed, state)
+    if now - self._signs_at >= SIGNS_EVERY:
+      self._signs_at = now
+      self._read_signs(ui, now_ns, after, speed, state)
     sides = self._beside(car, now_ns)
     others = self._nearby.read(now) if self._nearby is not None else ()
     sense = self._sense(now)
@@ -251,15 +269,6 @@ class PineView:
                                now_mono_ns=pair[0] if pair is not None else 0, now_boot_ns=pair[1] if pair is not None else 0)
       left, right = left or seen[0], right or seen[1]
     return left, right
-
-  def _pace(self, began: float, done: float) -> None:
-    self._work += 0.05 * (done - began - self._work)
-    if done - self._started_at < SETTLE_SECONDS or self._work <= SLOW_FRAME and self._interval <= SLOW_INTERVAL:
-      self._slow_since = None
-    elif self._slow_since is None:
-      self._slow_since = done
-    elif done - self._slow_since >= SLOW_SECONDS:
-      self.give_up(SLOW, f"too slow, {self._work * 1000:.0f} ms of work and {self._interval * 1000:.0f} ms between frames")
 
   def draw(self) -> bool:
     """Put the finished picture on the screen; False leaves the camera view to draw as usual."""

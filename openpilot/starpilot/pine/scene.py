@@ -48,8 +48,8 @@ class Thing:
 
 
 def _flat_shapes() -> np.ndarray:
-  ground = np.zeros((ROWS * COLUMNS * 2 + MAX_QUADS * 4, STRIP_VALUES), np.float32)
-  ground[:ROWS * COLUMNS * 2:2, 3], ground[1:ROWS * COLUMNS * 2:2, 3] = 1.0, -1.0
+  ground = np.zeros((ROWS * COLUMNS * 2, STRIP_VALUES), np.float32)
+  ground[::2, 3], ground[1::2, 3] = 1.0, -1.0
   return ground
 
 
@@ -76,16 +76,19 @@ class Remembered:
 
 @dataclass
 class Scene:
-  """``ground`` is what the renderer uploads: all strips, then room for the shadows. ``strips`` is its first part."""
+  """``ground`` is all strips, as the renderer uploads them whenever ``version`` has changed; ``place`` is where they are now."""
   ground: np.ndarray = field(default_factory=_flat_shapes)
   things: list[Thing] = field(default_factory=list)
   mapped: MapScene = field(default_factory=MapScene)
+  route: MapScene = field(default_factory=MapScene)
+  version: int = 0
+  place: tuple[float, float, float, float] = (1.0, 0.0, 0.0, 0.0)
   kept: list[Remembered] = field(default_factory=list)
   eye: tuple[float, float, float] = (-12.6, 0.0, 5.0)
   look: tuple[float, float, float] = (13.0, 0.0, 0.0)
 
   def __post_init__(self):
-    self.strips = self.ground[:ROWS * COLUMNS * 2].reshape(ROWS, COLUMNS, 2, STRIP_VALUES)
+    self.strips = self.ground.reshape(ROWS, COLUMNS, 2, STRIP_VALUES)
 
 
 def ribbon(strips: np.ndarray, rows, x: np.ndarray, y: np.ndarray, half_width, kinds, alpha, along) -> None:

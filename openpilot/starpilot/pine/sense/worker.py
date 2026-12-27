@@ -33,6 +33,8 @@ BIG_SETTLED = 10.0  # s a chestnut or Jetlink must have been driving before the 
 OPEN_ROAD = 8.0  # m/s from which what is far away matters more than what hangs high above a junction
 WIDE_SLOW, WIDE_FAST = 2, 3  # every how manieth look is through the wide camera: cars beside us, and what is close at a junction
 NARROW = 0.6  # focal length in picture widths from which a camera sees far
+LONGEST = 5.0  # s between two pictures, after which the camera was off rather than this process slow
+GPS_LATE = 0.12  # s after which a fix of the comma's own GPS arrives, measured against the wheel speeds
 MAX_AGE = 0.35  # s, the oldest picture worth reading
 
 
@@ -297,7 +299,7 @@ def run(sock: socket.socket, *, cameras_on: bool = True, boost: bool = False, ro
   wide = VisionIpcClient("camerad", VisionStreamType.VISION_STREAM_WIDE_ROAD, True)
   cameras: dict[str, Camera | None] = {"narrow": None, "wide": None}
   turn, big_since = 0.0, None
-  last_eof = 0
+  last_eof, last_speed = 0, 0.0
   next_paint = next_look = last_look = last_paint = 0.0
   looks = 0
   spent: dict[str, list[float]] = {"paint": [], "look": []}
@@ -339,11 +341,14 @@ def run(sock: socket.socket, *, cameras_on: bool = True, boost: bool = False, ro
     if sm["carState"].gearShifter == "reverse":
       speed = -speed
     if last_eof and eof > last_eof:
-      eyes.move(speed, turn, min((eof - last_eof) / 1e9, 0.5), (bool(sm["carState"].leftBlindspot), bool(sm["carState"].rightBlindspot)))
-    last_eof = eof
+      # However long the last look took, the car went on driving: no time may be left out, or everything here falls behind it.
+      eyes.move((speed + last_speed) / 2, turn, min((eof - last_eof) / 1e9, LONGEST), (bool(sm["carState"].leftBlindspot), bool(sm["carState"].rightBlindspot)))
+    last_eof, last_speed = eof, speed
     if gps and any(sm.updated[service] for service in gps) and (fix := select_location(sm, time.monotonic_ns())) is not None:
       stamp, place = fix
-      eyes.roads.fix(stamp, place.latitude, place.longitude, bearing(place), (time.monotonic_ns() - stamp) / 1e9)
+      # How far the car has come from there when the picture was taken, which is the time everything here is kept at.
+      taken = eof - (time.clock_gettime_ns(time.CLOCK_BOOTTIME) - time.monotonic_ns())
+      eyes.roads.fix(stamp, place.latitude, place.longitude, bearing(place), (taken - stamp) / 1e9 + GPS_LATE)
     age = time.clock_gettime(time.CLOCK_BOOTTIME) - eof / 1e9
     if not 0 <= age < MAX_AGE:
       continue

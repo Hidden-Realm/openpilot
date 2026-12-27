@@ -279,6 +279,9 @@ class Trail:
 class World:
   def __init__(self):
     self.scene = Scene()
+    self.every = 1  # of so many pictures the road is worked out for one
+    self._waited, self._since, self._moved = 0, 0.0, (0.0, 0.0, 0.0)  # since then
+    self._model = None  # the newest one, until then
     self.mapped = MapLayer()
     self.scene.mapped = self.mapped.scene
     self.orbit = Orbit()
@@ -580,13 +583,17 @@ class World:
   def update(self, dt: float, *, speed: float, model=None, lead=None, others=(), beside=(False, False), blinkers=(False, False), braking: bool = False,
              active: bool = False, parked: bool = False, sense: dict | None = None, sense_age: float = 0.0) -> Scene:
     """Advance by ``dt`` seconds. ``model`` and ``sense`` are only passed when they are new; the rest is the current state."""
-    dt = min(max(dt, 0.0), 0.25)
+    dt = min(max(dt, 0.0), 1.0)  # as long as it was: a slow frame must not leave the picture behind the car
     self.clock += dt
     self.speed = speed = max(0.0, speed) if math.isfinite(speed) else 0.0
     self.trail.move(speed, self.turn, dt)
+    self._glide(speed, dt)
     self._model_age = 0.0 if model is not None else self._model_age + dt
-    if model is not None:
-      self.read_model(model, dt)
+    self._model = self._model if model is None else model
+    build = self._waited >= self.every
+    if build and self._model is not None:
+      self.read_model(self._model, self._since)
+      self._model = None
     live = self._model_age < MODEL_STALE
     self.markings.move(speed * dt, dt)
     self.seen.advance(speed, self.turn, dt)
@@ -610,10 +617,25 @@ class World:
     self._braking = ease(self._braking, 1.0 if braking else 0.0, dt, 0.08)
 
     scene = self.scene
-    self._road(scene, dt)
+    if build:
+      self._road(scene, self._since)
+      scene.version, scene.place = scene.version + 1, (1.0, 0.0, 0.0, 0.0)
+      self._waited, self._since, self._moved = 0, 0.0, (0.0, 0.0, 0.0)
+    else:
+      self.memory.glide((float(self.trail.position[0]), float(self.trail.position[1]), self.trail.heading))
     scene.things = self._things(blinkers)
     scene.eye, scene.look = self.orbit.update(dt, min(speed / HIGHWAY, 1.0))
     return scene
+
+  def _glide(self, speed: float, dt: float) -> None:
+    """Working out the road takes longest and changes least: between two times it stays where it lies while the car moves on."""
+    self._waited += 1
+    self._since += dt
+    x, y, way = self._moved
+    middle = way + self.turn * dt / 2
+    x, y, way = self._moved = x + math.cos(middle) * speed * dt, y + math.sin(middle) * speed * dt, way + self.turn * dt
+    c, s = math.cos(way), math.sin(way)
+    self.scene.place = c, -s, -(c * x + s * y), s * x - c * y
 
   def _light_place(self, x: float) -> tuple[float, float]:
     """On its pole at the right roadside, clear of the speed readout, however wide the road is."""
@@ -670,13 +692,13 @@ class World:
   def _road(self, scene: Scene, dt: float) -> None:
     strips, seen = scene.strips, self._lane_seen
     # The model's lines are only good about as far as its plan, so like the camera view, do not draw them far beyond it.
-    self._reach = ease(self._reach, float(np.clip(self._path_end, 40, 110)), 0.05, 0.5)
+    self._reach = ease(self._reach, float(np.clip(self._path_end, 40, 110)), dt, 0.5)
     fade = self.road_fade * np.clip((self._reach + 30.0 - DISTANCE) / 30.0, 0, 1)
     # Nothing is known about the road past a stop, which may be a crossing: let it end just beyond the line or the sign.
     ends = [item.x for item in self.fixed if item.kind == "stop_sign" and item.fade > 0.3 and item.x > -4]
     if self.stop.x is not None and self.stop.fade > 0.2:
       ends.append(self.stop.x)
-    self._cut = ease(self._cut, 1.0 if ends else 0.0, 0.05, 0.3)
+    self._cut = ease(self._cut, 1.0 if ends else 0.0, dt, 0.3)
     if ends:
       self._end = max(min(ends), 2.0)
     if self._cut > 0.01:
