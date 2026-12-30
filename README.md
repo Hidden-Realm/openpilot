@@ -43,6 +43,8 @@ Then open the road view on the car screen and press the **road button** beside t
 
 - **Sees traffic.** Cars, pickups, vans, trucks, buses, motorcycles, bicycles and people, with the direction they face, in every lane, oncoming too. Drawn vehicles
   keep to their lanes, side streets and driveways. They never overlap, slide sideways or spin on the spot.
+- **Sees who is beside you.** The cabin camera looks through the side windows, where no road camera does. A car or truck there is drawn in the next lane, and
+  a lane change that would start by itself waits for it. It can miss one: look yourself, always. Nudging the wheel still starts the change.
 - **Reads paint.** Dashed, solid, double and yellow lines, turn lanes and medians, as they are on the road.
 - **Knows the road.** Matches GPS, cameras and map, and shows mapped roads only while they agree. A small sign says which: 🟢 both agree, 🟡 the map does not fit,
   🔴 no map here. Tap it to switch the map off: ⚪ cameras only.
@@ -96,7 +98,7 @@ flowchart LR
   W --> S[3D view on the car screen]
 ```
 
-Everything runs in its own low-priority process and only ever reads what driving publishes. If PINE is slow it draws less often. After an error it starts again, and only
+Everything runs in its own low-priority process and reads what driving publishes. The one thing it says to it is that somebody is beside you. If PINE is slow it draws less often. After an error it starts again, and only
 when that does not help the screen stays with the camera and says why.
 The code lives in [`openpilot/starpilot/pine`](openpilot/starpilot/pine/__init__.py); the maps in [`openpilot/starpilot/navigation`](openpilot/starpilot/navigation).
 
@@ -117,6 +119,8 @@ the comma. No picture from anybody's car was used, neither here nor to train it.
 | Moments in which a lane line is drawn double | about 1 % |
 
 The rest are real vehicles, drawn some way off. That is what one camera without depth can do; it is a picture for your eyes and never steers or brakes.
+
+The road camera with the wide view is a fisheye, and PINE counts on that: a car next to you is drawn next to you.
 
 ## Your privacy
 

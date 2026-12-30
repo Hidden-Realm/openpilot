@@ -154,3 +154,19 @@ def test_a_further_line_is_not_drawn_beside_the_same_one_seen_by_the_driving_mod
     world.update(0.05, speed=15.0, model=seen, sense={"lines": lines, "things": []}, sense_age=0.1)
     if step in (55, 115):
       assert len([y for y, alpha in painted(world) if 4.5 < y < 6.5]) == 1
+
+
+def test_a_road_that_was_drawn_wrongly_does_not_branch_off_the_one_that_is_seen():
+  """Lines are lost for a moment, and when they are back the road goes on straight where it seemed to bend away."""
+  world = World()
+
+  def bent(sure, bend):
+    seen = road((5.4, 1.8, -1.8, -5.4), 0.0, [sure] * 4, 15.0, 0.0, 0.4 if sure > 0.5 else 3.0)
+    for line in (*seen.laneLines, *seen.roadEdges):
+      line.y = (np.array(line.y) + bend * MODEL_X ** 2).tolist()
+    return seen
+  for step in range(90):
+    drive(world, 0.05, speed=15.0, model=bent(0.9 if step < 40 or step > 52 else 0.05, 0.004 if step < 40 else 0.0))
+    if 42 < step < 52:
+      assert world.scene.kept
+  assert not world.scene.kept

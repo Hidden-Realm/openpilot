@@ -36,6 +36,7 @@ OUTDO = 3.0  # how much sooner the other one is left out than the remembered one
 TWICE_BEHIND = 0.05, 0.10  # how clearly the road we drove shows a line, on average, for the remembered one to begin to go, and how much more to be gone
 YIELDS = 0.03  # s
 ONE_LINE = 1.5  # m apart, a line that is seen and one that is remembered are the same
+OTHER_WAY = 3.5, math.radians(40)  # m beside the road that is seen now, and the largest turn away from it, at which it is that road, drawn wrongly
 LOOKED_AT = slice(0, 30, 2)  # points along a remembered line where that is checked
 
 
@@ -86,6 +87,8 @@ class Memory:
       self._looks.append(Look(strips[list(ROWS)].copy(), place, worth, self._clock))
     for item in self.kept:
       self._follow(item, worth, place, dt)
+      if worth >= WORTH * LOST and self._branches(item, strips[ROW_ROAD]):
+        item.replaced = True
       self._yield(item, strips, dt)
     self.kept = [item for item in self.kept if item.fade > 0.02]
 
@@ -103,6 +106,23 @@ class Memory:
     lines = look.strips[[row for row in shown if row >= SURFACES]][:, LOOKED_AT]
     self.kept.append(Kept(look, MapScene(triangles, fresh()), line, self._clock, paint=1.0, rows=lines[..., :2].mean(axis=2),
                           alpha=lines[:, :, 0, 6].copy(), clear=np.ones(len(lines), bool), shown=np.zeros((len(lines), 2))))
+
+  @staticmethod
+  def _branches(item: Kept, road: np.ndarray) -> bool:
+    """Whether it would seem to lead off the road that is seen now, by an angle no street has. Then the model was wrong about how the road
+    goes on, before or now, and the newer look is the better one."""
+    if len(item.line) < 3:
+      return False
+    c, s, x, y = item.scene.place
+    if abs(math.atan2(s, c)) > OTHER_WAY[1]:
+      return False  # a street we turned off from
+    ahead, left = c * item.line[:, 0] - s * item.line[:, 1] + x, s * item.line[:, 0] + c * item.line[:, 1] + y
+    there = (ahead > 4.0) & (ahead < 45.0)
+    seen = road[:, 0, 6] > 0.3
+    if there.sum() < 2 or seen.sum() < 3:
+      return False
+    middle = np.interp(ahead[there], road[seen, :, 0].mean(axis=1), road[seen, :, 1].mean(axis=1))
+    return bool(abs(left[there] - middle).max() > OTHER_WAY[0] + abs(road[0, 0, 1] - road[0, 1, 1]) / 8)
 
   def glide(self, place: tuple[float, float, float]) -> None:
     for item in self.kept:

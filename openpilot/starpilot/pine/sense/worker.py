@@ -4,7 +4,7 @@ and which of the mapped roads around the car agree with them.
 It starts and stops with the 3D view and only ever reads. All its work runs with the idle policy, which
 any other program interrupts at once, on the processor core that is otherwise kept for the two driving
 models and is mostly unused. It also watches those models and the temperature, and rests when either
-suffers. Nothing here reaches the car's controls.
+suffers. Of what it sees only that a vehicle is beside us reaches the lane changes, which then do not begin by themselves (``beside.py``).
 
 Struct on the wire: one JSON document per message (see ``client``).
 """
@@ -32,8 +32,10 @@ RESTS = 3  # after this many that helped the detector stays off until the view i
 BIG_SETTLED = 10.0  # s a chestnut or Jetlink must have been driving before the graphics chip is used
 OPEN_ROAD = 8.0  # m/s from which what is far away matters more than what hangs high above a junction
 WIDE_SLOW, WIDE_FAST = 2, 3  # every how manieth look is through the wide camera: cars beside us, and what is close at a junction
+STEEP = 2.5  # m above or below us, the most the road is taken to rise or fall within what is read
 NARROW = 0.6  # focal length in picture widths from which a camera sees far
 LONGEST = 5.0  # s between two pictures, after which the camera was off rather than this process slow
+CABIN_EVERY, CABIN_RESTING = 0.2, 0.5  # s between looks through the side windows
 GPS_LATE = 0.12  # s after which a fix of the comma's own GPS arrives, measured against the wheel speeds
 MAX_AGE = 0.35  # s, the oldest picture worth reading
 
@@ -79,11 +81,11 @@ class Throttle:
 class Eyes:
   """Everything but the messages and cameras, so that recorded drives can be replayed through it."""
 
-  def __init__(self, detector, faces=None, roads=None):
+  def __init__(self, detector, faces=None, roads=None, windows=None):
     from openpilot.starpilot.pine.sense.paint import PaintReader
     from openpilot.starpilot.pine.sense.place import Level
     from openpilot.starpilot.pine.sense.tracks import Tracker
-    self.detector, self.faces, self.roads = detector, faces, roads
+    self.detector, self.faces, self.roads, self.windows = detector, faces, roads, windows
     self.route = None
     if roads is not None:
       from openpilot.starpilot.pine.sense.route import RouteAhead
@@ -95,6 +97,7 @@ class Eyes:
     self.clock = 0.0
     self._level = Level()
     self._model = None
+    self._depth = None  # how far below the camera the road is at MODEL_X
     self._speed = self._turn = 0.0
 
   def move(self, speed: float, turn: float, dt: float, beside: tuple[bool, bool] = (False, False)) -> None:
@@ -105,8 +108,9 @@ class Eyes:
     if self.roads is not None:
       self.roads.move(speed, turn, dt)
 
-  def model(self, lines, sure, edges, spread, path_x, path_y) -> None:
-    """The driving model's newest view: ``lines`` (4, 33) and ``edges`` (2, 33) to the left at MODEL_X, and its planned path."""
+  def model(self, lines, sure, edges, spread, path_x, path_y, heights=None) -> None:
+    """The driving model's newest view: ``lines`` (4, 33) and ``edges`` (2, 33) to the left at MODEL_X, its planned path, and
+    ``heights`` (4, 33), how far below the camera those lines are."""
     from openpilot.starpilot.pine.sense.paint import AHEAD
     values = [np.asarray(value, np.float64) for value in (lines, sure, edges, spread, path_x, path_y)]
     if not all(np.isfinite(value).all() for value in values):
@@ -114,12 +118,19 @@ class Eyes:
     lines, sure, edges, spread, path_x, path_y = values
     path_x = np.maximum.accumulate(path_x) + np.arange(len(path_x)) * 1e-5
     self._model = (lines, sure, edges, spread, path_x, path_y)
+    if heights is not None and np.isfinite(heights := np.asarray(heights, np.float64)).all() and max(sure[1:3]) > 0.3:
+      depth = (heights[1:3] * (sure[1:3, None] + 1e-3)).sum(axis=0) / (sure[1:3].sum() + 2e-3)
+      self._depth = depth if self._depth is None else self._depth + (depth - self._depth) * 0.5
+    elif self._depth is not None:
+      self._depth = None if abs(self._depth - self._depth[0]).max() < 0.02 else self._depth + (self._depth[0] - self._depth) * 0.1
     self._near = (np.stack([np.interp(AHEAD, MODEL_X, line) for line in lines]), np.stack([np.interp(AHEAD, MODEL_X, edge) for edge in edges]))
 
   def read_paint(self, picture, dt: float) -> None:
     if self._model is not None:
       hidden = self.boxes if self.clock - self._boxes_at < 0.5 else ()
-      self.paint.update(picture, self._near[0], self._model[1], self._near[1], self._model[3], hidden, dt)
+      from openpilot.starpilot.pine.sense.paint import AHEAD
+      rise = None if self._depth is None else np.clip(picture.camera.up - np.interp(AHEAD, MODEL_X, self._depth), -STEEP, STEEP)
+      self.paint.update(picture, self._near[0], self._model[1], self._near[1], self._model[3], hidden, dt, rise)
 
   def compare(self, dt: float) -> None:
     """Hold the map against what the cameras see now."""
@@ -188,6 +199,45 @@ class Eyes:
       return heading, -1
     return heading, int(line is not None and float(np.interp(max(x, 0.0), MODEL_X, lines[2])) - 6.0 < y < line)
 
+  def _lane(self, x: float, y: float) -> float | None:
+    """The middle of the lane something is in: ours, or the one next to it if there is one. Beyond those one look does not tell."""
+    if self._model is None or x > 60:
+      return None
+    lines, sure, edges, spread = self._model[:4]
+    left, right = (float(np.interp(max(x, 0.0), MODEL_X, lines[number])) for number in (1, 2))
+    if max(sure[1], sure[2]) < 0.4 or not 2.4 < left - right < 5.0:
+      return None
+    if right < y < left:
+      return (left + right) / 2
+    side, line, sign, outer = (0, left, 1.0, 0) if y > left else (1, right, -1.0, 3)
+    wide = min(max(left - right, 3.0), 3.9)
+    if sure[outer] > 0.4:
+      wide = min(max((float(np.interp(max(x, 0.0), MODEL_X, lines[outer])) - line) * sign, 2.6), 4.4)
+    elif spread[side] < 1.2 and (float(np.interp(max(x, 0.0), MODEL_X, edges[side])) - line) * sign < 2.6:
+      return None  # the road ends there
+    beyond = (y - line) * sign
+    return line + sign * wide / 2 if beyond < wide + 0.6 else None
+
+  def beside(self) -> list | None:
+    """What the cabin camera sees next to us, where there is a lane for it: beyond the road's edge it is parked, and beyond a yellow
+    line it is oncoming traffic."""
+    if self.windows is None:
+      return None
+    found = self.windows.report()
+    if self._model is None:
+      return found
+    lines = self._model[0]
+    yellow = self._yellow(0.0)
+    if self._lane(0.0, float(lines[1][0]) + 1.5) is None or yellow is not None and abs(yellow - float(lines[1][0])) < 1.0:
+      found[0] = None
+    if self._lane(0.0, float(lines[2][0]) - 1.5) is None:
+      found[1] = None
+    return found
+
+  def near_us(self) -> bool:
+    """Whether a vehicle is where only the wide camera sees it."""
+    return any(-4.0 < x < 16.0 and abs(y) < 7.0 for x, y in self.tracker.places())
+
   def _path(self, x: float) -> float | None:
     if self._model is None or x > self._model[4][-1]:
       return None
@@ -204,18 +254,25 @@ class Eyes:
     self.boxes = [(box.left, box.top, box.right, box.bottom) for box in found if box.kind != "light"]
     self._boxes_at = self.clock
     rows = looked.rows
-    seen = place(found, camera, picture.y, picture.uv, rows, self._way, lead, self._level, self.faces)
+    depth = None if self._depth is None else lambda x: float(np.interp(x, MODEL_X, self._depth))
+    seen = place(found, camera, picture.y, picture.uv, rows, self._way, lead, self._level, self.faces, self._lane,
+                 depth)
 
     def in_view(x: float, y: float) -> bool:
       if x < 4 or 1.05 * camera.focal / math.hypot(x, y) < READABLE * looked.grain:
         return False
       u, v, _ = camera.project(x, y)
       return bool(0.03 * camera.width < u < 0.97 * camera.width and v < rows[1] - 0.03 * camera.height)
-    self.tracker.update(seen, in_view, dt, Window(camera, rows[0], rows[1], down, looked.grain, looked.strip))
+
+    def dip(x: np.ndarray) -> np.ndarray:
+      return camera.focal * (np.clip(np.interp(x, MODEL_X, self._depth), 0.3 * camera.up, 2.5 * camera.up) - camera.up) / np.maximum(x, 4.0)
+    self.tracker.update(seen, in_view, dt, Window(camera, rows[0], rows[1], down, looked.grain, dip if depth is not None else None, looked.strip))
 
   def report(self) -> dict:
     report = {"lines": [[number, round(offset, 2), style, round(period, 1), round(phase, 2)] for number, offset, style, period, phase in self.paint.result()],
               "things": self.tracker.result(self._path)}
+    if (beside := self.beside()) is not None:
+      report["beside"] = beside
     if self.roads is not None:
       report["map"] = self.roads.report() if self.map_on else {"state": "gray", "why": ""}
       if (route := self.route.report(self.roads, time.monotonic_ns(), self.clock)) is not None:
@@ -271,7 +328,8 @@ def stored_roads():
     status = OfflineState(store.root).status() or {}
     if not status.get("hasKey", True):
       return "no Mapbox key"
-    return {"key": "Mapbox key refused", "budget": "free map data used up", "server": "Mapbox does not answer"}.get(
+    return {"key": "Mapbox key refused", "budget": "free map data used up", "server": "Mapbox does not answer",
+            "network": "no internet"}.get(
       status.get("failure"), "no map here and offline" if status.get("network") == "offline" else "no map downloaded here")
   return RoadMap(load, missing, states.counted)
 
@@ -281,13 +339,14 @@ def run(sock: socket.socket, *, cameras_on: bool = True, boost: bool = False, ro
   from msgq.visionipc import VisionIpcClient
   from openpilot.cereal.visionipc import VisionStreamType
   from openpilot.common.transformations.camera import DEVICE_CAMERAS
+  from openpilot.starpilot.pine.beside import tell
   from openpilot.starpilot.pine.sense.detector import YoloCpu
-  from openpilot.starpilot.pine.sense.view_from import Camera
+  from openpilot.starpilot.pine.sense.view_from import FISHEYE_FOCAL, Camera
   from openpilot.starpilot.system.memory import give_back, used_here
 
   sock.setblocking(False)
   parent = os.getppid()
-  small, faces, gps, trouble = None, None, (), ""
+  small, faces, windows, gps, trouble = None, None, None, (), ""
   if cameras_on:
     try:
       from openpilot.starpilot.pine.sense.faces import Faces
@@ -296,21 +355,28 @@ def run(sock: socket.socket, *, cameras_on: bool = True, boost: bool = False, ro
       if not roads_on:
         raise
       small, cameras_on, trouble = None, False, f"detector off, map only: {type(error).__name__}: {error}"
+  if cameras_on:
+    try:
+      from openpilot.starpilot.pine.sense.cabin import Windows
+      windows = Windows()
+    except Exception as error:
+      trouble = f"no look through the side windows: {type(error).__name__}: {error}"
   if roads_on:
     from openpilot.starpilot.gps.source import GPS_SERVICES, bearing, select_location
     gps = GPS_SERVICES
-  eyes, throttle = Eyes(small, faces, stored_roads() if roads_on else None), Throttle()
+  eyes, throttle = Eyes(small, faces, stored_roads() if roads_on else None, windows), Throttle()
   large = None
   boost_failed = not (boost and cameras_on)
   sm = messaging.SubMaster(["modelV2", "carState", "extrinsicsCalibration", "deviceState", "narrowRoadCameraState", *gps])
   narrow = VisionIpcClient("camerad", VisionStreamType.VISION_STREAM_NARROW_ROAD, True)
   wide = VisionIpcClient("camerad", VisionStreamType.VISION_STREAM_WIDE_ROAD, True)
+  cabin = VisionIpcClient("camerad", VisionStreamType.VISION_STREAM_CABIN, True)
   cameras: dict[str, Camera | None] = {"narrow": None, "wide": None}
-  turn, big_since = 0.0, None
+  turn, big_since, seen_beside = 0.0, None, (False, False)
   last_eof, last_speed = 0, 0.0
-  next_paint = next_look = last_look = last_paint = 0.0
+  next_paint = next_look = last_look = last_paint = next_cabin = last_cabin = 0.0
   looks = 0
-  spent: dict[str, list[float]] = {"paint": [], "look": []}
+  spent: dict[str, list[float]] = {"paint": [], "look": [], "windows": []}
   told = time.monotonic()
 
   def say(**message) -> bool:
@@ -343,6 +409,8 @@ def run(sock: socket.socket, *, cameras_on: bool = True, boost: bool = False, ro
     now = time.monotonic()
     if sm.updated["extrinsicsCalibration"] or cameras["narrow"] is None:
       cameras = _mount(sm, DEVICE_CAMERAS, Camera, narrow, wide)
+      device = DEVICE_CAMERAS.get((str(sm["deviceState"].deviceType), str(sm["narrowRoadCameraState"].sensor)))
+      cabin_focal = device.cabin.focal_length * FISHEYE_FOCAL if device is not None else 0.0
     rests = throttle.rests
     if sm.updated["modelV2"]:
       model = sm["modelV2"]
@@ -351,7 +419,7 @@ def run(sock: socket.socket, *, cameras_on: bool = True, boost: bool = False, ro
       turn = -float(rates[0]) if len(rates) and math.isfinite(rates[0]) else 0.0
       if len(model.laneLines) == 4 and len(model.roadEdges) == 2 and len(model.laneLineProbs) == 4 and len(model.position.x) == 33:
         eyes.model([-np.array(line.y) for line in model.laneLines], list(model.laneLineProbs), [-np.array(edge.y) for edge in model.roadEdges],
-                   list(model.roadEdgeStds), np.array(model.position.x), -np.array(model.position.y))
+                   list(model.roadEdgeStds), np.array(model.position.x), -np.array(model.position.y), [np.array(line.z) for line in model.laneLines])
       big_since = (big_since or now) if model.big else None
     eof = int(narrow.timestamp_eof)
     if picture is None or not eof or not sm.seen["modelV2"] or not sm.seen["carState"]:
@@ -361,13 +429,14 @@ def run(sock: socket.socket, *, cameras_on: bool = True, boost: bool = False, ro
       speed = -speed
     if last_eof and eof > last_eof:
       # However long the last look took, the car went on driving: no time may be left out, or everything here falls behind it.
-      eyes.move((speed + last_speed) / 2, turn, min((eof - last_eof) / 1e9, LONGEST), (bool(sm["carState"].leftBlindspot), bool(sm["carState"].rightBlindspot)))
+      monitor = bool(sm["carState"].leftBlindspot) or seen_beside[0], bool(sm["carState"].rightBlindspot) or seen_beside[1]
+      eyes.move((speed + last_speed) / 2, turn, min((eof - last_eof) / 1e9, LONGEST), monitor)
     last_eof, last_speed = eof, speed
     if gps and any(sm.updated[service] for service in gps) and (fix := select_location(sm, time.monotonic_ns())) is not None:
       stamp, place = fix
       # How far the car has come from there when the picture was taken, which is the time everything here is kept at.
       taken = eof - (time.clock_gettime_ns(time.CLOCK_BOOTTIME) - time.monotonic_ns())
-      eyes.roads.fix(stamp, place.latitude, place.longitude, bearing(place), (taken - stamp) / 1e9 + GPS_LATE)
+      eyes.roads.fix(stamp, place.latitude, place.longitude, bearing(place), (taken - stamp) / 1e9 + GPS_LATE, float(place.horizontalAccuracy))
     if gps and sm.updated["starpilotNavigation"]:
       eyes.route.read(sm["starpilotNavigation"], sm.logMonoTime["starpilotNavigation"], sm.valid["starpilotNavigation"])
     age = time.clock_gettime(time.CLOCK_BOOTTIME) - eof / 1e9
@@ -404,7 +473,7 @@ def run(sock: socket.socket, *, cameras_on: bool = True, boost: bool = False, ro
     if cameras_on and wait is not None and now >= next_look:
       view = picture
       looks += 1
-      if looks % (WIDE_FAST if speed > OPEN_ROAD else WIDE_SLOW) == 0 and wide.is_connected():
+      if looks % (WIDE_FAST if speed > OPEN_ROAD and not eyes.near_us() else WIDE_SLOW) == 0 and wide.is_connected():
         view = _picture(wide, cameras["wide"]) or picture
       leads = sm["modelV2"].leadsV3
       lead = (float(leads[0].x[0]), -float(leads[0].y[0]), float(leads[0].prob)) if len(leads) and len(leads[0].x) else None
@@ -426,6 +495,28 @@ def run(sock: socket.socket, *, cameras_on: bool = True, boost: bool = False, ro
       spent["look"].append(took)
       last_look, fresh = now, True
       next_look = time.monotonic() + max(took * wait, 0.4 if speed < 0.3 else 0.0)
+    if windows is not None and cameras_on and now >= next_cabin:
+      # Not much work, but the only thing that sees who is beside us: also while the detector rests for the driving model, only less often.
+      began = time.monotonic()
+      if not cabin.is_connected():
+        cabin.connect(False)
+      seen = _picture(cabin, cameras["narrow"]) if cabin.is_connected() else None
+      past = min(now - last_cabin, 1.0)
+      if seen is not None:
+        device_tilt = float(sm["extrinsicsCalibration"].rpyCalib[1]) if len(sm["extrinsicsCalibration"].rpyCalib) == 3 else 0.0
+        try:
+          windows.look(seen.y, seen.uv, cabin_focal, device_tilt, past)
+          spent["windows"].append(time.monotonic() - began)
+        except Exception as error:
+          eyes.windows = windows = None
+          seen_beside = False, False
+          say(note=f"no look through the side windows: {type(error).__name__}: {error}")
+          continue
+      else:
+        windows.rest(past)
+      last_cabin, fresh, seen_beside = now, True, windows.beside
+      tell(*seen_beside)
+      next_cabin = began + max(CABIN_EVERY if wait is not None else CABIN_RESTING, 6.0 * (time.monotonic() - began))
     if fresh:
       age = time.clock_gettime(time.CLOCK_BOOTTIME) - eof / 1e9
       report = eyes.report()
@@ -440,7 +531,7 @@ def run(sock: socket.socket, *, cameras_on: bool = True, boost: bool = False, ro
       say(note=f"camera reading: {', '.join(texts) or 'resting'}; {eyes.detector.name if cameras_on else 'cameras off'}{mapped}, " +
                f"driving model {throttle.recent:.1f} ms (usually {throttle.usual:.1f}){rests}, " +
                f"memory {used_here():.0f} MB, comma {sm['deviceState'].memoryUsagePercent}% full")
-      told, spent = now, {"paint": [], "look": []}
+      told, spent = now, {"paint": [], "look": [], "windows": []}
   if large is not None:
     large.close()
 
@@ -459,7 +550,7 @@ def _mount(sm, known, camera, narrow, wide) -> dict:
   tilt = tuple(live.wideFromDeviceEuler) if good and len(live.wideFromDeviceEuler) == 3 else (0.0, 0.0, 0.0)
   mounted = {"narrow": camera.mounted(device.narrow_road.width, device.narrow_road.height, device.narrow_road.focal_length, rpy, up), "wide": None}
   if device.wide_road.width:
-    mounted["wide"] = camera.mounted(device.wide_road.width, device.wide_road.height, device.wide_road.focal_length, rpy, up, tilt)
+    mounted["wide"] = camera.mounted(device.wide_road.width, device.wide_road.height, device.wide_road.focal_length, rpy, up, tilt, fisheye=True)
   return mounted
 
 

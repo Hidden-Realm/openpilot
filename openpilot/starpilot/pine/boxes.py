@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import math
 
+# m, from the comma's cameras behind the windshield to our own front bumper. (openpilot's 1.52 is to where a radar would be, behind the grille.)
+NOSE = 1.8
 Box = tuple[float, float, float, float, float]  # middle x and y, direction, length, width
 
 

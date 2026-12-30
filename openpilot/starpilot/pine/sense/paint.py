@@ -27,8 +27,16 @@ LANE = (2.6, 4.5)  # m between two lines of one lane
 FURTHER = np.arange(1.6, 9.51, 0.1)  # m beyond the outermost line the model is sure of
 SURE = 0.30  # model probability of a line that others may be counted from
 CONFIRM = 14.0  # m the car must drive past a further line before it is believed
+FADES = 40.0  # m after the last look at a line at which its paint is no longer known
 LASTS = 15.0  # m another style must be seen for before a line gets it
+BROAD = 0.5  # m, wider than two lines side by side
 CONTRAST = 7.0  # brightness steps a line must stand out by
+# How yellow paint is, against the road next to it, set by 2100 painted lines in comma's public pictures: white lies around 0, yellow from 0.3 up.
+TINT = 0.25  # how much of the road's own color white paint shares: more would be noise in the dark, less mistakes dusk and street lamps for paint
+HUE, HUE_RIGHT = 0.22, 0.36  # to the right of us yellow is rare, so it must be clearer: one line in fifty there is
+HUE_SLACK = 0.05  # a line keeps its color within this of the limit
+HUE_LOOKS = 6.0  # looks that count, about; the last ones the most
+HUE_LEAST = 45.0  # brightness steps, summed over looks, before a color is believed: near black there are too few of them to tell
 
 # Style bits
 LEFT_DASHED, RIGHT_DASHED, DOUBLE, YELLOW = 1, 2, 4, 8
@@ -98,6 +106,10 @@ class Line:
   """One lane line the reader follows."""
   tape: Tape = field(default_factory=Tape)
   yellow: float = 0.0  # above 0 yellow, below 0 white
+  dye: float = 0.0  # what of its brightness is yellow, summed over looks, and that brightness
+  light: float = 0.0
+  right: bool = False  # to the right of us
+  read: float = -1e9  # where on the road it was last seen
   double: float = 0.0
   style: int | None = None
   period: float = 12.2  # m between dashes
@@ -120,17 +132,22 @@ class PaintReader:
     self._held = np.zeros(4)  # where each model line was beside the car
     self.travel = 0.0
     self._looked = 0.0
+    self._rise = np.zeros(len(AHEAD))
 
   def move(self, meters: float) -> None:
     self.travel += meters
 
-  def update(self, picture: Picture, lines: np.ndarray, sure, edges: np.ndarray, edge_spread, blocked=(), dt: float = 0.2) -> None:
-    """``lines`` (4, AHEAD) and ``edges`` (2, AHEAD) are meters to the left; ``blocked`` are boxes in the picture that hide the road."""
+  def update(self, picture: Picture, lines: np.ndarray, sure, edges: np.ndarray, edge_spread, blocked=(), dt: float = 0.2,
+             rise: np.ndarray | None = None) -> None:
+    """``lines`` (4, AHEAD) and ``edges`` (2, AHEAD) are meters to the left; ``blocked`` are boxes in the picture that hide the road.
+    ``rise`` (AHEAD) is how high the road lies there above the plane we stand on: over a crest, or while the car nods, a line two
+    lanes away is a meter from where it would be on flat ground."""
+    self._rise = np.zeros(len(AHEAD)) if rise is None else rise
     self._renumber(lines[:, 0])
     driven, self._looked = self.travel - self._looked, self.travel
     for number in range(4):
       if sure[number] > 0.15:
-        self._read(self.lines.setdefault(number, Line()), picture, lines[number], blocked, dt)
+        self._read(self.lines.setdefault(number, Line(right=number >= 2)), picture, lines[number], blocked, dt)
     for side, sign, outer, inner, edge in (("left", 1.0, 0, 1, 0), ("right", -1.0, 3, 2, 1)):
       base = outer if sure[outer] > SURE else inner
       if sure[base] <= SURE:
@@ -149,6 +166,8 @@ class PaintReader:
                   abs(now[1] - self._held[1]) > 1.6), 0)
     if shift:
       self.lines = {number + shift: line for number, line in self.lines.items() if 0 <= number + shift < 4}
+      for number, line in self.lines.items():
+        line.right = number >= 2
       self.further = {"left": [], "right": []}
       for profile in self._profile.values():
         profile[:] = 0
@@ -192,7 +211,7 @@ class PaintReader:
     for place in found:
       line = next((line for line in held if abs(line.offset - place) < 0.9), None)
       if line is None:
-        line = Line(base=base, offset=place)
+        line = Line(base=base, offset=place, right=sign < 0)
         held.append(line)
       line.offset += (place - line.offset) * 0.3
       line.proven = min(line.proven + driven, 2.5 * CONFIRM)
@@ -204,7 +223,7 @@ class PaintReader:
 
   def result(self) -> list[tuple]:
     """(model line, meters left of it, style or None, dash spacing, where a dash's middle is) per line; styles are the bits above."""
-    known = [(number, 0.0, line.style, line.period, line.phase - self.travel) for number, line in self.lines.items()]
+    known = [(number, 0.0, line.style, line.period, line.phase - self.travel) for number, line in self.lines.items() if self.travel - line.read < FADES]
     for side, sign in (("left", 1.0), ("right", -1.0)):
       known += [(line.base, sign * line.offset, line.style, line.period, line.phase - self.travel)
                 for line in self.further[side] if line.proven >= CONFIRM and line.style is not None]
@@ -215,7 +234,7 @@ class PaintReader:
   def _look(self, picture: Picture, middle: np.ndarray, across: np.ndarray, blocked):
     """Brightness (AHEAD, across) around a line, and the picture places it came from."""
     # Square to the road is close enough to square to the line.
-    u, v, ahead = picture.camera.project(AHEAD[:, None], middle[:, None] + across[None])
+    u, v, ahead = picture.camera.project(AHEAD[:, None], middle[:, None] + across[None], self._rise[:, None])
     height, width = picture.y.shape
     good = (ahead > 0) & (u > 2) & (u < width - 3) & (v > 2) & (v < height - 3)
     u32, v32 = np.nan_to_num(u, nan=-9).astype(np.float32), np.nan_to_num(v, nan=-9).astype(np.float32)
@@ -236,9 +255,15 @@ class PaintReader:
     stand = cv2.blur(light, (3, 1)) - np.maximum(road, np.minimum(np.roll(wide, 7, 1), np.roll(wide, -7, 1)))
     stand[:, :3] = stand[:, -3:] = 0
     limit = np.maximum(CONTRAST, 2.5 * noise)
+    # Crosswalks, stop lines, arrows and the edge of a shadow are wider than any line: where one lies, nothing is known of the line.
+    broad = (light - road > np.maximum(0.5 * stand.max(axis=1, keepdims=True), limit)).sum(axis=1) > BROAD / 0.05
+    rows &= ~broad
+    if rows.sum() < 12:
+      return
     peak = np.where(rows, stand.argmax(axis=1), 0)
     strong = rows & (stand[np.arange(len(AHEAD)), peak] > limit[:, 0])
     # The model's line is off by a few tens of centimeters; the paint itself shows where it really is.
+    line.read = self.travel
     if strong.sum() >= 3:
       near = strong & (AHEAD < 30)
       center = float(np.median(ACROSS[peak[near]])) if near.sum() >= 3 else float(np.median(ACROSS[peak[strong]]))
@@ -273,11 +298,18 @@ class PaintReader:
       y = np.clip(np.round(v[row, column] / 2 - 0.25).astype(int), 0, picture.uv.shape[0] - 1)
       return picture.uv[y, x].astype(np.float32)
     side = np.where(peak > len(ACROSS) // 2, peak - 8, peak + 8)
-    change = chroma(peak) - chroma(np.clip(side, 0, len(ACROSS) - 1))
+    beside = chroma(np.clip(side, 0, len(ACROSS) - 1))
+    change = chroma(peak) - beside
     lift = np.maximum(light[row, peak] - road[row, 0], CONTRAST)
-    # Yellow paint has much less blue than the road next to it, whatever light falls on both.
-    yellow = float(np.median(-change[:, 0] / lift)) + 0.4 * float(np.median(change[:, 1] / lift))
-    line.yellow += (float(np.clip((yellow - 0.16) * 8, -1, 1)) - line.yellow) * 0.15
+    # Yellow paint has much less blue than the road next to it, whatever light falls on both. One look at a dim road tells a step
+    # or two of color, so what counts is the sum of many.
+    tint = (beside.mean(axis=0) - 128.0) / max(float(road[row, 0].mean()) - 16.0, 14.0) * TINT
+    change = change - lift[:, None] * tint
+    keep = 1.0 - 1.0 / HUE_LOOKS
+    line.dye = line.dye * keep + float((0.4 * change[:, 1] - change[:, 0]).mean())
+    line.light = line.light * keep + float(lift.mean())
+    if line.light > HUE_LEAST:
+      line.yellow = line.dye / line.light - (HUE_RIGHT if line.right else HUE)
 
   @staticmethod
   def _pair(line: Line, light: np.ndarray, center: float) -> None:
@@ -297,7 +329,7 @@ class PaintReader:
     double = float(min(left.max(), right.max()) > 0.35 and dip < 0.6 * min(left.max(), right.max()))
     # The gap closes from farther off, in the dark and on worn paint, but nothing makes one line look like two.
     # Two yellow ones are common, so they are believed for longer than they are seen.
-    line.double += (double - line.double) * (0.12 if double or line.yellow < 0.1 else 0.03)
+    line.double += (double - line.double) * (0.12 if double or line.yellow <= 0 else 0.03)
 
   def _judge(self, line: Line) -> None:
     tape = line.tape
@@ -312,7 +344,7 @@ class PaintReader:
       style |= DOUBLE | LEFT_DASHED * (sides[0][0] == "dashed") | RIGHT_DASHED * (sides[1][0] == "dashed")
     else:
       style |= (LEFT_DASHED | RIGHT_DASHED) * (sides[0][0] == "dashed" or sides[1][0] == "dashed")
-    if line.yellow > 0.1 or line.yellow > -0.1 and line.style is not None and line.style & YELLOW:
+    if line.yellow > HUE_SLACK or line.yellow > -HUE_SLACK and line.style is not None and line.style & YELLOW:
       style |= YELLOW
     if line.style is None or style == line.style:
       line.since = None

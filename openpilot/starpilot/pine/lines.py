@@ -13,6 +13,8 @@ DASH_MIDDLE = 2.25  # where in that measure the middle of a dash is
 # The order of the lines from left to right.
 ORDER = (5, 4, 0, 1, 2, 3, 6, 7)
 WIDE = (1.6, 6.2)  # m between two yellow lines that have a turn lane or a median between them
+SURE_AFTER = 1.2  # s two lines must look like the sides of a turn lane or a median
+DRIVEN = 20.0  # s after a vehicle drove between two lines in which that is no median
 TAKEN_BACK = 30  # frames in a row that must say otherwise before a line thought to be dashed is solid, or the reverse
 FORGET = 4.0  # s without a report before the paint is unknown again
 
@@ -32,6 +34,8 @@ class Markings:
     self.age = 1e3
     self.between: tuple[int, int, int] | None = None  # left line, right line and kind of the area between two yellow lines
     self.between_fade = 0.0
+    self._between_for = 0.0
+    self._driven: dict[int, float] = {}  # left line of a pair that a vehicle drove between, and s until that is forgotten
     self._dashed: list[bool | None] = [None, None]  # the two lines of our own lane, as guessed from what lies beyond them
     self._otherwise = [0, 0]
 
@@ -45,7 +49,8 @@ class Markings:
       self.scale[number], self.clock[number] = (old[1][came], old[2][came]) if known else (1.0, old[2][number])
     self._there[4:] = [False] * 4
     self.fade[4:] = 0.0
-    self.between, self.between_fade = None, 0.0
+    self.between, self.between_fade, self._between_for = None, 0.0, 0.0
+    self._driven.clear()
 
   def report(self, lines: list, moved: float) -> None:
     """``moved`` is how far the car has driven since the picture was taken."""
@@ -105,19 +110,30 @@ class Markings:
     guess = (SOLID, *(DASHED if dashed else SOLID for dashed in self._dashed), SOLID) + (SOLID,) * 4
     return np.array([guess[row] if style is None else PAINT + style for row, style in enumerate(self.style)], np.float64)
 
-  def find_between(self, beside: np.ndarray, shown: np.ndarray, dt: float) -> None:
-    """Two neighboring yellow lines have a turn lane between them when they are dashed on the inside, else a painted median."""
+  def find_between(self, beside: np.ndarray, shown: np.ndarray, dt: float, traffic=()) -> None:
+    """Two neighboring yellow lines have a turn lane between them when they are dashed on the inside, and a painted median when both
+    are double and solid. Two single ones may as well be the edges of two roads, or white ones in yellow light: nothing is drawn then.
+    ``traffic`` is how far to the left vehicles drive near us."""
     found = None
+    self._driven = {row: left - dt for row, left in self._driven.items() if left > dt}
     order = [row for row in ORDER if shown[row] > 0.3]
     for left, right in zip(order, order[1:], strict=False):
       one, two = self.style[left], self.style[right]
       if one is None or two is None or not one & two & YELLOW or not WIDE[0] < beside[left] - beside[right] < WIDE[1]:
         continue
-      # A single yellow line says nothing about its inside, unless it is dashed itself.
-      found = left, right, TURN if one & RIGHT_DASHED or two & LEFT_DASHED else MEDIAN
+      if any(beside[right] + 0.5 < y < beside[left] - 0.5 for y in traffic):
+        self._driven[left] = DRIVEN
+      if one & RIGHT_DASHED or two & LEFT_DASHED:
+        kind = TURN
+      elif one & two & DOUBLE and (left, right) != (1, 2) and left not in self._driven:  # nobody drives on a median, and we do not either
+        kind = MEDIAN
+      else:
+        continue
+      found = left, right, kind
       if one & two & DOUBLE:
         break
     if found is not None and (self.between is None or self.between_fade < 0.05 or self.between[:2] == found[:2]):
       self.between = found
-    same = found is not None and self.between == found
+    self._between_for = self._between_for + dt if found is not None and self.between == found else 0.0
+    same = self._between_for > SURE_AFTER
     self.between_fade += (float(same) - self.between_fade) * (1 - math.exp(-dt / 0.4))

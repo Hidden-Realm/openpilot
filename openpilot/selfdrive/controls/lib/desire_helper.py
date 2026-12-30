@@ -2,6 +2,7 @@ from openpilot.cereal import log
 from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_MDL
 from openpilot.starpilot.lateral.lane_change_preferences import LaneChangePolicy, MINIMUM_SPEED_MPS
+from openpilot.starpilot.pine.beside import seen_beside
 
 LaneChangeState = log.LaneChangeState
 LaneChangeDirection = log.LaneChangeDirection
@@ -82,7 +83,13 @@ class DesireHelper:
 
         blindspot_detected = ((carstate.leftBlindspot and self.lane_change_direction == LaneChangeDirection.left) or
                               (carstate.rightBlindspot and self.lane_change_direction == LaneChangeDirection.right))
-        auto_allowed = self.policy.auto_lane_change and engaged and not blindspot_detected and not self.auto_signal_blocked
+        # What the 3D view's reader sees through the side windows holds back a change that would begin by itself. The driver's own nudge still
+        # starts one: they have looked, and a camera can take a reflection for a car.
+        vehicle_seen = False
+        if self.policy.auto_lane_change and not blindspot_detected:
+          left, right = seen_beside()
+          vehicle_seen = left if self.lane_change_direction == LaneChangeDirection.left else right
+        auto_allowed = self.policy.auto_lane_change and engaged and not blindspot_detected and not vehicle_seen and not self.auto_signal_blocked
         # One valid-width dip can pause a countdown. A qualifying frame is still required to start.
         pause_for_width = auto_allowed and width_dip and self.pre_lane_change_timer > 0 and not self.width_dip_used
         if auto_allowed and auto_evidence:
@@ -94,7 +101,7 @@ class DesireHelper:
         else:
           self.pre_lane_change_timer = 0.0
         auto_ready = auto_allowed and auto_evidence and self.pre_lane_change_timer >= self.policy.auto_delay_s
-        if blindspot_detected:
+        if blindspot_detected or vehicle_seen:
           self.auto_status = "blindspotBlocked"
         elif self.policy.auto_lane_change and engaged:
           self.auto_status = "waitingForDelay" if auto_allowed and (auto_evidence or pause_for_width) else "laneUnavailable"

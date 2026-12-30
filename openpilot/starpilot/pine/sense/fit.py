@@ -26,6 +26,7 @@ EIGHTH = math.pi / 4  # directions are counted in eighths of a full turn, to the
 STRAIGHT = (0, 2)  # along and across; 1 and 3 are the diagonals
 NOD = 0.0035  # radians the camera nods over bumps
 STEPS = 6
+IN_LANE = 0.45  # m that a vehicle in a lane is usually off its middle
 SETTLED = 0.01  # m, a step this small is the last
 
 
@@ -57,47 +58,47 @@ def outlines(camera, x, y, scale, yaw, size, body, shift):
 class Outlines:
   """The outlines of vehicles that are turned and shaped alike all along, wherever they are moved."""
 
-  def __init__(self, camera, yaw, size, body, shift: float):
+  def __init__(self, camera, yaw, size, body, shift):
+    """``shift`` is how many picture points lower than on the flat road the calibration knows the ground is, for all or for each."""
     part = body * size[:, None, :]
     c, s = np.cos(yaw)[:, None], np.sin(yaw)[:, None]
     # Each point from the middle on the road, along the picture's axes (right, down, forward), at the usual size.
     self._points = np.stack((part[..., 0] * c - part[..., 1] * s, part[..., 0] * s + part[..., 1] * c, part[..., 2]), axis=-1) @ camera.rotation.T
     self._axes = camera.rotation.T  # what a meter forward, left and up is in the picture's axes
     self._raised = camera.rotation[:, 2] * camera.up
-    self._focal, self._middle = camera.focal, np.array((camera.width / 2, camera.height / 2 + shift))
+    self._camera = camera
+    self._middle = np.empty((len(yaw), 4))
+    self._middle[:, ::2], self._middle[:, 1::2] = camera.width / 2, camera.height / 2 + np.broadcast_to(shift, len(yaw))[:, None]
 
-  def _picture(self, x, y, scale):
+  def _points_at(self, x, y, scale):
     at = x[:, None] * self._axes[0] + y[:, None] * self._axes[1] - self._raised
-    points = at[:, None, :] + self._points * scale[:, None, None]
-    ahead = np.maximum(points[..., 2], 0.7)
-    return points, ahead, points[..., :2] * (self._focal / ahead)[..., None]
+    return at[:, None, :] + self._points * scale[:, None, None]
 
   def __call__(self, x, y, scale) -> np.ndarray:
-    flat = self._picture(x, y, scale)[2]
-    return np.concatenate((flat.min(axis=1), flat.max(axis=1)), axis=1) + np.tile(self._middle, 2)
+    flat = self._camera.flatten(self._points_at(x, y, scale))
+    return np.concatenate((flat.min(axis=1), flat.max(axis=1)), axis=1) + self._middle
 
   def slopes(self, x, y, scale) -> tuple[np.ndarray, np.ndarray]:
     """The outlines, and how each side moves with x, y and the scale (n, 4, 3): the way the one point does that it goes through."""
-    points, ahead, flat = self._picture(x, y, scale)
+    points = self._points_at(x, y, scale)
+    flat, moves = self._camera.flatten(points, slopes=True)
     rows, point = np.arange(len(x))[:, None], np.concatenate((flat.argmin(axis=1), flat.argmax(axis=1)), axis=1)
     side = np.array((0, 1, 0, 1))
-    found, near = flat[rows, point, side], ahead[rows, point]
-    grows = self._points[rows, point]  # (n, 4, 3)
-    steps = np.empty((len(x), 4, 3))
-    fades = np.where(points[rows, point, 2] > 0.7, found / self._focal, 0.0)
-    for number, (across, forward) in enumerate(((self._axes[0, side], self._axes[0, 2]), (self._axes[1, side], self._axes[1, 2]),
-                                                (grows[:, np.arange(4), side], grows[..., 2]))):
-      steps[..., number] = (across - fades * forward) * (self._focal / near)
-    return found + np.tile(self._middle, 2), steps
+    move, grows = moves[rows, point, side], self._points[rows, point]  # (n, 4, 3) both
+    steps = np.stack((move @ self._axes[0], move @ self._axes[1], (move * grows).sum(axis=-1)), axis=-1)
+    return flat[rows, point, side] + self._middle, steps
 
 
-def fit(boxes: np.ndarray, seen: np.ndarray, kinds: list[str], guess: np.ndarray, camera, way, shift: float, leads,
-        turns: list[tuple[int, ...]] | None = None, said: list[dict[str, float] | None] | None = None) -> list[list[Fit]]:
-  """``boxes`` (n, 4) with ``seen`` telling which sides are not cut off by the picture's edge; ``guess`` is a first distance along the ray.
+def fit(boxes: np.ndarray, seen: np.ndarray, kinds: list[str], guess: np.ndarray, camera, way, shift, leads,
+        turns: list[tuple[int, ...]] | None = None, said: list[dict[str, float] | None] | None = None,
+        lanes: list[float | None] | None = None) -> list[list[Fit]]:
+  """``boxes`` (n, 4) with ``seen`` telling which sides are not cut off, by the picture's edge or something in front; the vehicle
+  reaches at least that far there. ``guess`` is a first distance along the ray.
 
   ``way(x, y)`` is the road's direction there, and ``turns`` which ways of standing to try for each box. ``shift`` is
-  how many picture points the horizon is lower than the calibration says. ``leads`` holds a surer distance of the
-  middle for some of them, or None, and ``said`` how likely each kind is by its looks. Returns one ``Fit`` for each way of standing, the best first."""
+  how many picture points lower the ground is than the calibration says, for each box or all. ``leads`` holds a surer distance of the
+  middle for some of them, or None, ``said`` how likely each kind is by its looks, and ``lanes`` the middle of the lane
+  that some are most likely in, m to the left, for those along the road. Returns one ``Fit`` for each way of standing, the best first."""
   rows, names, turn, habit = [], [], [], []
   for number, kind in enumerate(kinds):
     looks = said[number] if said is not None else None
@@ -114,7 +115,7 @@ def fit(boxes: np.ndarray, seen: np.ndarray, kinds: list[str], guess: np.ndarray
   rows, turn, habit = np.array(rows), np.array(turn), np.array(habit)
   if not len(rows):
     return []
-  target, use = boxes[rows], seen[rows].astype(float)
+  target, use = boxes[rows], seen[rows]
   size = np.array([SIZES[name] for name in names])
   body = np.stack([BODIES.get(name, BRICK) for name in names])
   varies = np.array([VARIES[name] for name in names])
@@ -125,23 +126,34 @@ def fit(boxes: np.ndarray, seen: np.ndarray, kinds: list[str], guess: np.ndarray
   wide, tall = target[:, 2] - target[:, 0], target[:, 3] - target[:, 1]
   # How exactly each side can be compared: the detector's own error, and for the bottom the camera's nodding.
   loose = np.stack((0.035 * wide + 1.5, 0.05 * tall + 1.5, 0.035 * wide + 1.5, np.hypot(0.035 * tall + 1.5, camera.focal * NOD)), axis=1)
-  weight = use / loose
+  weight = 1 / loose
+  outward = np.array((1.0, 1.0, -1.0, -1.0))
+
+  def off(here: np.ndarray) -> np.ndarray:
+    """How far each side is off; one that is cut off may be anywhere farther out."""
+    error = (target - here) * weight
+    return np.where(use | (error * outward < 0), error, 0.0)
   sure_x = np.array([np.nan if leads[number] is None else leads[number] for number in rows], float)
   known = np.isfinite(sure_x)
   pull = np.where(known, 1 / (0.4 + 0.02 * np.nan_to_num(sure_x)), 0.0)
   normal = None
-  outline, small = Outlines(camera, yaw, size, body, shift), np.eye(3) * 1e-6
+  outline, small = Outlines(camera, yaw, size, body, np.broadcast_to(shift, len(boxes))[rows]), np.eye(3) * 1e-6
+  lane = np.array([np.nan if lanes is None or lanes[number] is None or side != 0 else lanes[number] for number, side in zip(rows, turn, strict=True)], float)
+  laned = np.isfinite(lane)
+  steer, lane = np.where(laned, 1 / IN_LANE, 0.0), np.nan_to_num(lane)
   usual = np.where(known, np.nan_to_num(sure_x) + (size[:, 0] - SIZES["car"][0]) / 2, 0.0)
   for _ in range(STEPS):
     here, slopes = outline.slopes(x, y, scale)
-    slopes *= weight[..., None]
-    error = (target - here) * weight
+    error = off(here)
+    slopes *= np.where(use | (error != 0), weight, 0.0)[..., None]
     normal = slopes.transpose(0, 2, 1) @ slopes + small
     toward = (error[:, None, :] @ slopes)[:, 0]
     normal[:, 2, 2] += 1 / varies ** 2
     toward[:, 2] += (1 - scale) / varies ** 2
     normal[:, 0, 0] += pull ** 2
     toward[:, 0] += pull ** 2 * np.where(known, usual - x, 0.0)
+    normal[:, 1, 1] += steer ** 2
+    toward[:, 1] += steer ** 2 * (lane - y)
     change = np.linalg.solve(normal, toward[..., None])[..., 0]
     most = 0.35 * np.maximum(np.hypot(x, y), 4.0)
     x, y = x + np.clip(change[:, 0], -most, most), y + np.clip(change[:, 1], -most, most)
@@ -151,7 +163,7 @@ def fit(boxes: np.ndarray, seen: np.ndarray, kinds: list[str], guess: np.ndarray
     x, y = x * limit, y * limit
     if abs(change[:, :2]).max() < SETTLED:
       break
-  error = (target - outline(x, y, scale)) * weight
+  error = off(outline(x, y, scale))
   misfit = (error ** 2).sum(axis=1) + ((scale - 1) / varies) ** 2 + habit
   cover = np.linalg.inv(normal)[:, :2, :2]
   result: list[list[Fit]] = []

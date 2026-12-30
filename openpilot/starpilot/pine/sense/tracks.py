@@ -12,7 +12,7 @@ import math
 
 import numpy as np
 
-from openpilot.starpilot.pine.boxes import overlap
+from openpilot.starpilot.pine.boxes import NOSE, overlap
 from openpilot.starpilot.pine.sense.fit import BODIES, BRICK, EIGHTH, SIZES, outlines
 
 LIGHT_HOUSING = 1.05  # m, a three-lamp traffic light
@@ -45,8 +45,9 @@ CRAWLS = 4.5, 0.4  # m/s, and share of our own speed: something slower than this
 CLEAR_BESIDE = 1.5  # s after which the car's own blind-spot monitor, saying nothing is there, is believed
 READABLE = 11.0  # points of the detector's picture something must be tall to be found reliably
 CLOSE = 22.0  # m, a vehicle first seen nearer than this in moving traffic came from behind or beside us, so it moves along
+SUDDEN = 12.0  # m, the same where nothing else tells which way traffic goes: what stands is seen long before it is this near
 SLOW = 12.0  # m/s, faster than this nobody around us turns
-OWN = (-0.83, 0.0, 0.0, 4.7, 1.83)  # our own car
+OWN = (NOSE - 2.35, 0.0, 0.0, 4.7, 1.83)  # our own car
 FAST = 11.0  # m/s, our own speed from which what comes toward us on the other side is taken to drive
 DOUBTED, TRUSTED = 3.0, 4.0  # looks' time without a sighting after which a vehicle is not drawn: missed by one, or only out of sight
 CLOSE_BY = 8.0  # m, nearer than this it is most likely beside us, where no camera looks
@@ -111,6 +112,7 @@ class Window:
   bottom: float
   shift: float  # picture points the horizon is lower than the calibration says
   grain: float = 1.0  # picture points in one of the detector's
+  dip: object = None  # how many more the road is lower at some distances ahead
   strip: tuple[float, float, float, float, float] | None = None  # left, top, right and bottom of a part seen larger, and its grain
 
   def reads(self, box, whole) -> bool:
@@ -164,6 +166,10 @@ class Tracker:
     noise[0, 0] += 0.0
     track.cover = step @ cover @ step.T + noise
 
+  def places(self) -> list[tuple[float, float]]:
+    """Where vehicles are now, from the car."""
+    return [self._to_car(track.state[:2]) for track in self.tracks if track.kinds.keys() & set(VEHICLES)]
+
   def _to_map(self, x: float, y: float) -> np.ndarray:
     c, s = math.cos(self.heading), math.sin(self.heading)
     return np.array((c * x - s * y, s * x + c * y)) + self.place
@@ -181,14 +187,14 @@ class Tracker:
     ahead, there = [], []
     for track in self.tracks:
       x, y = self._to_car(track.state[:2])
-      if track.id in found and x + SIZES[track.kind][0] / 2 >= 2.5:
+      if track.id in found and x + SIZES[track.kind][0] / 2 >= (0.4 if window.camera.round else 2.5):
         ahead.append(track)
         there.append((x, y, track.scale, track.yaw - self.heading))
     if ahead:
       x, y, scale, yaw = np.array(there).T
       kinds = [track.kind for track in ahead]
       every = outlines(window.camera, x, y, scale, yaw, np.array([SIZES[kind] for kind in kinds]), np.stack([BODIES.get(kind, BRICK) for kind in kinds]),
-                       window.shift).tolist()
+                       window.shift + (window.dip(x) if window.dip is not None else 0.0)).tolist()
       for track, whole in zip(ahead, every, strict=True):
         box = [max(whole[0], 0.0), max(whole[1], window.top), min(whole[2], window.camera.width), min(whole[3], window.bottom)]
         if box[2] - box[0] > 3 and box[3] - box[1] > 3:
@@ -262,6 +268,8 @@ class Tracker:
       return in_view(x, y)
     if (outline := expected[track.id]) is None or not window.reads(*outline):
       return False
+    if x + SIZES[track.kind][0] / 2 < abs(y):
+      return False  # so far to the side the car's own frame may hide it
     box, _ = outline
     # Behind something nearer it cannot be seen.
     for seen in sightings:
@@ -335,7 +343,7 @@ class Tracker:
     says = 0.0 if seen.looks is None else float(seen.looks[4] - seen.looks[0])
     if flow < 0 and says > -1.0 or flow == 0 and says > 2.5 and seen.y > 2.5:
       return -self.speed, 80.0
-    if flow > 0 and seen.x < CLOSE:
+    if flow > 0 and seen.x < CLOSE or flow == 0 and seen.x < SUDDEN and says < 0.5:
       return self.speed, 36.0
     return 0.0, 0.0
 

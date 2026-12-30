@@ -15,6 +15,9 @@ WORST = 40.0  # a box that no vehicle fits is something else
 BORDER = 4.0  # picture points from an edge at which a box is cut off by it
 SLANTED = 0.3  # how likely it must look halfway between along and across for those directions to be tried
 LAMPS = np.cos(np.arange(8) * EIGHTH)  # which directions tail lights speak for, and headlights against
+LANED = 24.0  # m, up to which the lanes are known well enough to say where across the road a vehicle is
+PILLAR = math.radians(42)  # to the side, from which the windshield's frame or the comma's mount may hide the rest of a vehicle
+HOOD = math.radians(10.5)  # below the horizon, from which our own hood or dashboard may
 SHAPE = 0.25  # how much a worse fitting outline speaks against a direction; its own error is not random from picture to picture
 
 
@@ -93,16 +96,21 @@ def reaches(found: Found, camera, rows: tuple[int, int]) -> tuple[float | None, 
   ground = None if low else camera.on_ground(middle, found.bottom)
   size = None
   if not low and found.top > rows[0] + BORDER:
-    size = camera.focal * SIZES[found.kind][2] / tall / max(math.cos(math.atan2(middle - camera.width / 2, camera.focal)), 0.3)
+    size = min(camera.tall(middle), 3.3 * camera.focal) * SIZES[found.kind][2] / tall
   return None if ground is None else math.hypot(*ground), size
 
 
 def place(found: list[Found], camera, y: np.ndarray, uv: np.ndarray, rows: tuple[int, int], way, lead=None,
-          level: Level | None = None, faces=None) -> list[Sighting]:
+          level: Level | None = None, faces=None, lane=None, depth=None) -> list[Sighting]:
   """``lead`` is the driving model's own (distance, left, sureness) of the car ahead: far better than a box can tell.
   ``way(x, y)`` is the road's direction there, along which or across which vehicles stand, and which way its traffic goes.
-  ``faces(y, uv, boxes)`` tells from which side each vehicle is seen, see ``faces.py``."""
+  ``faces(y, uv, boxes)`` tells from which side each vehicle is seen, see ``faces.py``, ``lane(x, y)`` the middle of the lane there,
+  and ``depth(x)`` how far below the camera the road is there, which is not the same everywhere on hills."""
   level = level or Level()
+
+  def dip(reach: float) -> float:
+    """What a road that is not flat adds to 1 / meters at some distance."""
+    return 0.0 if depth is None else (min(max(depth(reach) / camera.up, 0.3), 2.5) - 1) / max(reach, 4.0)
   found = [one for one in found if one.right - one.left >= 6 and one.bottom - one.top >= 6]
   result = [sighting for one in found if one.kind == "light" and (sighting := _light(one, camera, y, uv, rows)) is not None]
   vehicles = []
@@ -110,6 +118,10 @@ def place(found: list[Found], camera, y: np.ndarray, uv: np.ndarray, rows: tuple
     if one.kind == "light":
       continue
     on_road, by_size = reaches(one, camera, rows)
+    if on_road is not None and depth is not None:
+      flat = 1 / on_road
+      for _ in range(3):
+        on_road = 1 / max(flat - dip(min(on_road, FAR)), 0.5 / FAR)
     cut = one.left <= BORDER or one.right >= camera.width - BORDER
     if on_road is not None and by_size is not None and one.kind == "car" and one.sure > 0.5 and not cut:
       level.learn(on_road, by_size)
@@ -132,23 +144,24 @@ def place(found: list[Found], camera, y: np.ndarray, uv: np.ndarray, rows: tuple
       result.append(Sighting(one.kind, one.sure, x, side, 0.0, along + 0.3, 0.012 * reach + (0.9 if cut else 0.25),
                              way=way(x, side), box=(one.left, one.top, one.right, one.bottom)))
   if vehicles:
-    result += _vehicles(vehicles, camera, y, uv, rows, way, lead, level, faces)
+    result += _vehicles(vehicles, camera, y, uv, rows, way, lead, level, faces, lane, dip)
   return result
 
 
-def _vehicles(vehicles, camera, y, uv, rows, way, lead, level: Level, faces) -> list[Sighting]:
+def _vehicles(vehicles, camera, y, uv, rows, way, lead, level: Level, faces, lane, dip) -> list[Sighting]:
   boxes = np.array([(one.left, one.top, one.right, one.bottom) for one, _ in vehicles])
   whole = np.stack((boxes[:, 0] > BORDER, boxes[:, 1] > rows[0] + BORDER, boxes[:, 2] < camera.width - BORDER,
                     boxes[:, 3] < min(rows[1], camera.height) - BORDER), axis=1)
-  whole &= ~_covered(boxes)
+  whole &= ~_covered(boxes) & ~_framed(boxes, camera)
   views = faces(y, uv, boxes) if faces is not None else [None] * len(boxes)
-  leads, looks, tried, said = [], [], [], []
+  leads, looks, tried, said, lanes = [], [], [], [], []
   for (one, reach), view, sides in zip(vehicles, views, whole, strict=True):
     ray = camera.direction((one.left + one.right) / 2, one.bottom)
     bearing = math.atan2(ray[1], ray[0])
     ours = (lead is not None and lead[2] > 0.6 and 0.6 < lead[0] / max(reach, 1.0) < 1.6 and
             abs(bearing - math.atan2(lead[1], lead[0])) * lead[0] < 1.3)
     leads.append(lead[0] + SIZES["car"][0] / 2 if ours else None)
+    lanes.append(lane(reach * math.cos(bearing), reach * math.sin(bearing)) if lane is not None and reach < LANED else None)
     look, turns = 1.2 * lamps(y, uv, one) * LAMPS, STRAIGHT
     if view is not None:
       # Of something half out of the picture the network sees too little.
@@ -161,9 +174,9 @@ def _vehicles(vehicles, camera, y, uv, rows, way, lead, level: Level, faces) -> 
     tried.append(turns)
     said.append(None if view is None else view[1])
   fits = fit(boxes, whole, [one.kind for one, _ in vehicles], np.array([reach + 1.5 for _, reach in vehicles]), camera, way,
-             camera.focal * camera.up * level.off, leads, tried, said)
+             camera.focal * camera.up * (level.off + np.array([dip(reach) for _, reach in vehicles])), leads, tried, said, lanes)
   result = []
-  for (one, _), options, sides, look in zip(vehicles, fits, whole, looks, strict=True):
+  for (one, _), options, sides, look, known in zip(vehicles, fits, whole, looks, lanes, strict=True):
     # The outline and the look of it together choose; an outline that is cut off says little.
     trust = SHAPE if sides[0] and sides[2] else 0.05
     shape = np.full(8, -trust * 12.0)
@@ -174,8 +187,8 @@ def _vehicles(vehicles, camera, y, uv, rows, way, lead, level: Level, faces) -> 
     reach = math.hypot(best.x, best.y)
     if not NEAR < reach < FAR or best.misfit > WORST:
       continue
-    # Without its foot only its size tells how near it is, and what kind it is may be wrong too.
-    vague = 0.0 if sides[3] else 0.25 * reach
+    # Without its foot only its size tells how near it is, and what kind it is may be wrong too; or its lane and its front do.
+    vague = 0.0 if sides[3] else (0.25 if known is None else 0.06) * reach
     x, side, along, aside = _spread(best, vague)
     result.append(Sighting(best.kind, one.sure, x, side, 0.0, along, aside, tuple((option.turn, _spread(option, vague)) for option in options),
                            look - look.max(), way(x, side), (one.left, one.top, one.right, one.bottom), best.scale))
@@ -188,6 +201,17 @@ def _on_road(view: np.ndarray, road: float) -> np.ndarray:
   low = at.astype(int) % 8
   part = at - np.floor(at)
   return view[low] * (1 - part) + view[(low + 1) % 8] * part
+
+
+def _framed(boxes: np.ndarray, camera) -> np.ndarray:
+  """Which sides (n, 4) may be hidden by our own car, however clearly the box ends there."""
+  hidden = np.zeros(boxes.shape, bool)
+  for number, (left, _, right, bottom) in enumerate(boxes):
+    one, other = (math.atan2(*camera.direction(u, camera.height / 2)[1::-1]) for u in (left, right))
+    hidden[number, 0], hidden[number, 2] = one > PILLAR, other < -PILLAR
+    down = camera.direction((left + right) / 2, bottom)
+    hidden[number, 3] = -down[2] > math.sin(HOOD)
+  return hidden
 
 
 def _covered(boxes: np.ndarray) -> np.ndarray:

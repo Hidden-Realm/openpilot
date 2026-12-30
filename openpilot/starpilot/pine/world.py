@@ -29,6 +29,7 @@ import math
 
 import numpy as np
 
+from openpilot.starpilot.pine.boxes import NOSE
 from openpilot.starpilot.pine.lines import Markings
 from openpilot.starpilot.pine.mapped import MapLayer
 from openpilot.starpilot.pine.memory import Memory
@@ -43,13 +44,14 @@ from openpilot.starpilot.pine.snap import Road, on_road
 from openpilot.starpilot.pine.seen import LENGTHS, MODELS, SHADOWS, WIDTHS, SeenThings
 
 MODEL_X = 192.0 * (np.arange(33) / 32.0) ** 2
-CAMERA_TO_BUMPER = 1.52  # m, the windshield camera to the front bumper; radar distances start at the bumper
+CAMERA_TO_RADAR = 1.52  # m, what openpilot takes off the distances its driving model sees, to have them as a radar would
 OWN_LENGTH, VEHICLE_LENGTH = 4.70, 4.62
-OWN_X = CAMERA_TO_BUMPER - OWN_LENGTH / 2
+OWN_X = NOSE - OWN_LENGTH / 2
 OWN_SHADOW, VEHICLE_SHADOW = (2.75, 1.32), SHADOWS["car"]
 TRUCK_SCALE = 1.3
 LANE_WIDTH = 3.6
 LINE_HALF, DOUBLE_HALF, EDGE_HALF, STOP_LINE_DEPTH = 0.075, 0.20, 0.09, 0.42  # m, half of each marking's width
+PAINT_SEEN = 0.75  # how clearly a line is drawn whose paint was read
 LINE_SEEN = 0.25  # lane-line probability that counts as seen
 EDGE_TRUST = 1.6  # m, a road edge less certain than this is not drawn
 MODEL_STALE = 0.6  # s without a new model frame before the road fades
@@ -69,6 +71,8 @@ GREEN_SECONDS = 4.0
 SIGN_CONFIDENCE = 0.7
 SIGN_AHEAD = 26.0  # m, where a speed-limit sign appears once it has been read
 BLINK_SECONDS = 0.72
+SCREEN_LATE = 0.15  # s from here to the car's screen: drawing, video compression, the cable and the car's own display
+WINDOW_KEEPS = 1.5  # s without a report before what was seen through the side windows is gone
 OUT_OF_SIGHT = 124.0  # m, past the end of the fog
 TRAIL_STEP = 3.0  # m between remembered points of the road behind
 JOIN = 18.0  # m behind the car over which the remembered road blends into what is seen now
@@ -302,6 +306,8 @@ class World:
     self.signal: Fixed | None = None
     self.fixed: list[Fixed] = []
     self.beside = [0.0, 0.0]
+    self._window_there, self._window_x, self._window_truck = [False, False], [OWN_X - 2.4, OWN_X - 2.4], [False, False]
+    self._window_age = 1e3
     self.others: dict[int, Other] = {}
     self.seen = SeenThings()
     self.markings = Markings()
@@ -392,15 +398,29 @@ class World:
 
   def read_sense(self, sense: dict, age: float) -> None:
     """A report of the camera reader about a picture taken ``age`` seconds ago."""
-    age = min(max(age, 0.0), 1.0)
+    # What stands is drawn where it will be when the picture has reached the screen; at 30 m/s it comes 4 m closer until then.
+    age = min(max(age, 0.0), 1.0) + SCREEN_LATE
     if "things" in sense:
       self._streets = self.mapped.streets()
       self.seen.report(sense["things"], age, self.speed, self.turn, self._belongs)
       self.markings.report(sense["lines"], self.speed * age)
+    if "beside" in sense:
+      self._read_beside(sense["beside"])
     if "map" in sense:
       self.mapped.report(sense["map"], age, self.speed, self.turn)
     if "route" in sense:
       self.route.report(sense["route"], age, self.speed, self.turn)
+
+  def _read_beside(self, sides) -> None:
+    """Vehicles the cabin camera sees through the side windows."""
+    self._window_age = 0.0
+    for side, seen in enumerate(sides):
+      self._window_there[side] = seen is not None
+      if seen is not None:
+        x, truck = seen
+        shown = self.beside[side] > 0.05
+        self._window_x[side] = self._window_x[side] + (x - self._window_x[side]) * 0.35 if shown else x
+        self._window_truck[side] = bool(truck) if not shown or truck else self._window_truck[side]
 
   @staticmethod
   def planned_stop(model) -> float | None:
@@ -419,7 +439,7 @@ class World:
     lead = radar.leadOne
     if not lead.present:
       return None
-    values = float(lead.dRel) + CAMERA_TO_BUMPER, float(lead.yRel), float(lead.vLead), float(lead.aLeadK)
+    values = float(lead.dRel) + CAMERA_TO_RADAR, float(lead.yRel), float(lead.vLead), float(lead.aLeadK)
     return values if finite(*values) and 1.0 < values[0] < 180 else None
 
   def believe(self, lead, parked: bool, dt: float):
@@ -579,7 +599,7 @@ class World:
     for other in self.others.values():
       other.present = False
     for vehicle in vehicles:
-      x = vehicle.distance + CAMERA_TO_BUMPER
+      x = vehicle.distance + CAMERA_TO_RADAR
       y = real_side(vehicle.side, float(np.interp(x, DISTANCE, self._path)))
       if not finite(x, y) or not -12 < x < 120 or abs(y) > 20:
         continue
@@ -634,7 +654,14 @@ class World:
     if ended := self.stop.update(self._planned if live else None, self.lead.x if self.lead.fade > 0.3 else None, speed, sign_near, dt):
       self._leave_stop(ended)
     self._place_stop(speed, dt)
-    self.beside = [ease(value, 1.0 if there else 0.0, dt, 0.20) for value, there in zip(self.beside, beside, strict=True)]
+    self._window_age += dt
+    if self._window_age > WINDOW_KEEPS:
+      self._window_there = [False, False]
+    for side, there in enumerate(beside):
+      if there and not self._window_there[side] and self.beside[side] < 0.05:
+        self._window_x[side], self._window_truck[side] = OWN_X - 2.4, False  # known only to be somewhere there
+    self.beside = [ease(value, 1.0 if there or seen else 0.0, dt, 0.20)
+                   for value, there, seen in zip(self.beside, beside, self._window_there, strict=True)]
     self._braking = ease(self._braking, 1.0 if braking else 0.0, dt, 0.08)
 
     scene = self.scene
@@ -739,13 +766,15 @@ class World:
     lines[2:4], lines[4:8], lines[8:12] = self._edges, self._lanes, further
     shown = np.empty(Trail.LINES)
     shown[:2], shown[2:4], shown[4:8], shown[8:12] = 1.0, self._edge_seen, np.clip((seen - 0.10) / 0.35, 0, 1), marks.fade[4:]
+    # Where the model only suspects a line and the reader has seen its paint, there is one.
+    shown[4:8] = np.maximum(shown[4:8], [PAINT_SEEN * (style is not None and sure > 0.15) for style, sure in zip(marks.style[:4], seen, strict=True)])
     for outer, beyond in ((4, slice(8, 10)), (7, slice(10, 12))):
       # The driving model and the paint reader see the same line, a little apart: the one seen better is drawn.
       for row in range(beyond.start, beyond.stop):
         if abs(lines[row, NEAR_BY] - lines[outer, NEAR_BY]) < SAME_LINE:
           weak, strong = sorted((row, outer), key=lambda row: shown[row])
           shown[weak] *= max(1.0 - 2.0 * shown[strong], 0.0)
-    marks.find_between(lines[4:12, 0], shown[4:12], dt)
+    marks.find_between(lines[4:12, 0], shown[4:12], dt, [seen.y for seen in self.seen.known.values() if seen.moving and -8 < seen.x < 30 and seen.fade > 0.5])
     kinds = np.empty(Trail.LINES)
     kinds[:2], kinds[2:4], kinds[4:12] = ROAD, EDGE, marks.kinds(seen)
     left, right, between = marks.between or (0, 0, TURN)
@@ -793,7 +822,7 @@ class World:
       end = min(end, self.stop.x)
     track = np.concatenate(([0.0], np.cumsum(np.hypot(*np.diff(self._track, axis=1))))) + np.arange(33) * 1e-6
     ahead = np.maximum.accumulate(self._track[0]) + np.arange(33) * 1e-6
-    first, last = (float(np.interp(value, ahead, track)) for value in (CAMERA_TO_BUMPER + 0.4, end))
+    first, last = (float(np.interp(value, ahead, track)) for value in (NOSE + 0.4, end))
     length = min(last, 100.0) - first
     place = first + max(length, 0.01) * np.linspace(0, 1, COLUMNS) ** 1.4
     alpha = np.clip(1.15 - ((place - first) / max(length, 25.0)) ** 1.6, 0, 1) * np.clip((length - 1.5) / 4.0, 0, 1) * self.road_fade
@@ -859,7 +888,8 @@ class World:
         width = abs(float(self._lanes[outer][4] - self._lanes[inner][4])) if self._lane_seen[outer] > LINE_SEEN else LANE_WIDTH
         edge = float(self._lanes[inner][4]) if self._lane_seen[inner] > LINE_SEEN else sign * LANE_WIDTH / 2
         y = edge + sign * min(max(width, 3.0), 4.2) / 2
-        things.append(Thing("vehicle", OWN_X - 2.4, y, fade=shown, shadow=VEHICLE_SHADOW, glow=(0.12, 0.0, 0.0, 0.4)))
+        kind = "truck" if self._window_truck[side] else "car"
+        things.append(Thing(MODELS.get(kind, kind), self._window_x[side], y, fade=shown, shadow=SHADOWS[kind], glow=(0.12, 0.0, 0.0, 0.4)))
     for other in self.others.values():
       scale = TRUCK_SCALE if other.truck else 1.0
       x = other.x + VEHICLE_LENGTH * scale / 2

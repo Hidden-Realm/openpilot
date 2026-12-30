@@ -35,6 +35,9 @@ class Session:
       raise self.error
     return Response(self.status, self.body)
 
+  def close(self):
+    self.closed = getattr(self, "closed", 0) + 1
+
 
 class Clock:
   def __init__(self):
@@ -474,7 +477,7 @@ def test_a_states_roads_follow_its_maps_on_wifi(tmp_path):
   def fetch(key, token):
     asked.append(key)
     return b"lines"
-  fetcher = SimpleNamespace(fetch=fetch, blocked=False, failure=None, detail=encode(Detail(), 20_000))
+  fetcher = SimpleNamespace(fetch=fetch, blocked=False, failure=None, detail=encode(Detail(), 20_000), connected=lambda network, token: None)
   daemon = navtilesd.TileDaemon(store, state, fetcher, clock=lambda: now[0], wall=lambda: 1.8e9 + now[0])
   # Two cells wide; the state map says that the western one is water.
   state.add_state("us_state.UT", "Utah", [32.05, -81.2, 32.1, -80.8])
@@ -519,7 +522,7 @@ def test_a_state_leaves_free_tiles_for_driving(tmp_path):
   from openpilot.starpilot.navigation.offline_roads import OfflineState, TileStore
   state, asked = OfflineState(tmp_path), []
   state.add_state("us_state.UT", "Utah", [32.0, -81.2, 32.1, -81.0])
-  fetcher = SimpleNamespace(fetch=lambda key, token: asked.append(key), blocked=False, failure=None, detail=b"")
+  fetcher = SimpleNamespace(fetch=lambda key, token: asked.append(key), blocked=False, failure=None, detail=b"", connected=lambda network, token: None)
   daemon = navtilesd.TileDaemon(TileStore(tmp_path, min_free_bytes=0), state, fetcher)
   daemon.usage.add(165_000)
   env = navtilesd.Environment(token="pk", network="wifi")
@@ -527,3 +530,25 @@ def test_a_state_leaves_free_tiles_for_driving(tmp_path):
   assert daemon.step(env) is None and not asked
   daemon.status(env, force=True)
   assert state.status()["states"]["us_state.UT"]["state"] == "waiting_month"
+
+
+def test_one_lost_request_does_not_stop_the_map_and_another_network_starts_afresh(tmp_path):
+  clock, session = Clock(), Session(error=requests.ConnectionError())
+  d = daemon(tmp_path, session, clock)
+  d.fetcher.connected("cellular", "pk.test")
+  waits = []
+  for _ in range(4):
+    assert d.fetcher.fetch(TileKey(14, 0, 0), "pk.test") is None
+    waits.append(d.fetcher.blocked_until - clock.now)
+    clock.now = d.fetcher.blocked_until
+  assert waits == [2.0, 8.0, 15.0, 15.0] and session.closed == 4  # no connection of a network that is gone is used again
+  d.fetcher.fetch(TileKey(14, 0, 0), "pk.test")
+  d.fetcher.connected("cellular", "pk.test")
+  assert d.fetcher.blocked
+  d.fetcher.connected("wifi", "pk.test")
+  assert not d.fetcher.blocked and d.fetcher.failure is None
+  # A server that wants fewer requests is not asked again sooner because of that.
+  session.error, session.status = None, 429
+  d.fetcher.fetch(TileKey(14, 0, 0), "pk.test")
+  d.fetcher.connected("cellular", "pk.test")
+  assert d.fetcher.blocked and d.fetcher.failure == "server"

@@ -56,6 +56,15 @@ GPS_SETTLES, BEARING_SETTLES = 1.0, 1.2  # s
 LATEST = 3.0  # s a fix may be older or newer than the picture it is compared with
 GPS_KEEPS = 8.0  # s without a fix, such as under a bridge, during which speed and turning carry the place on
 FIRST_BEARING = 4.0  # m/s, slower the GPS cannot tell the direction
+# How unsure the place is, in meters. A phone's fix or one from between tall buildings is much worse than the comma's usual one, and
+# roads drawn from it join ours where there are none.
+GOOD_FIX = 3.0  # m, a fix this exact is taken as it comes
+DRIFTS = 0.25, 0.022  # m for each second, and for each meter driven, without a fix
+SURE_ENOUGH = 9.0  # m, up to which roads are drawn at all
+ROUGH = 1.2  # times as unsure as what is known already, a fix is of no use
+OUTLIER, INSISTS = 3.0, 2.5  # times what is unsure a fix may be off; s of others that agree with it after which it is believed anyway
+FIRST_WAY = 14.0  # m driven that tell the direction where the GPS says none, such as on a parking lot
+STAYS_ON = 1.0  # s without a fix from which the car is taken to stay on the road it is on
 
 
 def turned(angle):
@@ -543,6 +552,10 @@ class RoadMap:
     self.speed = 0.0
     self._heading_known = False
     self._fix_age = 1e9
+    self.doubt = 1e3  # m the place may be off
+    self._odd: tuple[float, np.ndarray] | None = None  # since when fixes say another place, and where they put us then
+    self._driven = np.zeros(3)  # x, y and heading by speed and turning alone, from wherever this began
+    self._began: tuple[np.ndarray, np.ndarray] | None = None  # that, and the place the GPS gave, a while ago
     self._stamp = 0
     self.bias = np.zeros(2)  # what has to be added to the GPS place to fit the map to the cameras
     self.twist = 0.0
@@ -568,18 +581,21 @@ class RoadMap:
   @property
   def placed(self) -> bool:
     """Whether it is known where the car is and which way it points."""
-    return self._heading_known and self._fix_age < GPS_KEEPS
+    return self._heading_known and self._fix_age < GPS_KEEPS and self.doubt < SURE_ENOUGH
 
   def move(self, speed: float, turn: float, dt: float) -> None:
     self.clock += dt
     self.speed = speed
     self._fix_age += dt
+    self.doubt = min(self.doubt + DRIFTS[0] * dt + DRIFTS[1] * abs(speed) * dt, 1e3)
     middle = self.heading + turn * dt / 2
     self.place += np.array((math.cos(middle), math.sin(middle))) * speed * dt
+    middle = self._driven[2] + turn * dt / 2
+    self._driven += (math.cos(middle) * speed * dt, math.sin(middle) * speed * dt, turn * dt)
     self.heading = turned(self.heading + turn * dt)
 
-  def fix(self, stamp: int, latitude: float, longitude: float, bearing: float | None, age: float = 0.0) -> None:
-    """A GPS fix, ``age`` seconds old. ``bearing`` is in degrees from north, clockwise."""
+  def fix(self, stamp: int, latitude: float, longitude: float, bearing: float | None, age: float = 0.0, accuracy: float = GOOD_FIX) -> None:
+    """A GPS fix, ``age`` seconds old and good to ``accuracy`` meters. ``bearing`` is in degrees from north, clockwise."""
     if stamp == self._stamp or not all(map(math.isfinite, (latitude, longitude))) or abs(latitude) > 84:
       return
     self._stamp = stamp
@@ -594,16 +610,48 @@ class RoadMap:
       if not self._heading_known:
         self.heading, self._heading_known = way, True
       else:
-        self.heading = turned(self.heading + turned(way - self.heading) * (1 - math.exp(-0.1 / BEARING_SETTLES)))
+        self.heading = turned(self.heading + turned(way - self.heading) * (1 - math.exp(-0.1 / BEARING_SETTLES)) * min(GOOD_FIX / max(accuracy, 0.1), 1.0))
+    elif not self._heading_known:
+      self._first_way(seen, accuracy)
     seen += np.array((math.cos(self.heading), math.sin(self.heading))) * self.speed * min(max(age, -LATEST), LATEST)
-    jump = float(np.hypot(*(seen - self.place)))
-    if self._fix_age > GPS_KEEPS or jump > 40:
-      self.place = seen
+    error = max(accuracy, GOOD_FIX) if math.isfinite(accuracy) else 25.0
+    if error > ROUGH * self.doubt:
+      return  # speed and turning know better for now
+    off = seen - self.place
+    if float(np.hypot(*off)) > OUTLIER * (error + min(self.doubt, 60.0)):
+      # The GPS says that we are somewhere else at once: most often it is wrong, and when it is not, the next ones say the same.
+      since, where = self._odd or (self.clock, off)
+      if np.hypot(*(off - where)) > 2 * OUTLIER * error:
+        since, where = self.clock, off
+      self._odd = since, where
+      if self.clock - since < INSISTS:
+        return
+      self.place, self.doubt, self.score, self._odd = seen, error, 0.0, None
+      self.bias[:] = 0.0
+    elif self.doubt > 4 * error:
+      self.place, self.doubt, self._odd = seen, error, None
     else:
       # Standing still the GPS wanders, and the car does not.
-      settles = GPS_SETTLES if self.speed > 1 else 8.0
-      self.place = self.place + (seen - self.place) * (1 - math.exp(-min(self._fix_age, 1.0) / settles))
+      self._odd = None
+      settles = (GPS_SETTLES if self.speed > 1 else 8.0) * max(error / max(GOOD_FIX, self.doubt), 1.0) ** 2
+      part = 1 - math.exp(-min(self._fix_age, 1.0) / settles)
+      self.place = self.place + off * part
+      self.doubt += (max(error, 1.0) - self.doubt) * part if error < self.doubt else 0.0
     self._fix_age = 0.0
+
+  def _first_way(self, seen: np.ndarray, accuracy: float) -> None:
+    """The direction from where the car has come to, for as long as it is too slow for the GPS to tell."""
+    if self._began is None or accuracy > 2 * GOOD_FIX:
+      self._began = (self._driven.copy(), seen.copy()) if accuracy <= 2 * GOOD_FIX else self._began
+      return
+    before, place = self._began
+    way, went = seen - place, self._driven - before
+    far, driven = float(np.hypot(*way)), float(np.hypot(*went[:2]))
+    if far > FIRST_WAY and 0.7 < far / max(driven, 1.0) < 1.4:
+      # The same way, once as the wheels and once as the GPS saw it.
+      self.heading, self._heading_known = turned(math.atan2(way[1], way[0]) - math.atan2(went[1], went[0]) + self._driven[2]), True
+    elif driven > 3 * FIRST_WAY:
+      self._began = None  # one of the two places was wrong
 
   def _far(self, latitude: float, longitude: float) -> bool:
     x, y = world_xy(latitude, longitude)
@@ -615,7 +663,9 @@ class RoadMap:
       # The same place, counted from a new anchor.
       scale = meters_per_tile(anchor[0])
       (x, y), (ax, ay) = world_xy(*anchor), world_xy(*self.anchor)
-      self.place = self.place - np.array(((x - ax) * scale, (ay - y) * scale))
+      moved = np.array(((x - ax) * scale, (ay - y) * scale))
+      self.place = self.place - moved
+      self._began = None
     self.anchor, self.roads, self.match, self.picture = anchor, None, None, None
     self._made_for = ()
 
@@ -676,6 +726,8 @@ class RoadMap:
     """Compare with what the cameras see now."""
     if self.anchor is None or self._fix_age > GPS_KEEPS:
       return self._off("no GPS")
+    if self.doubt > SURE_ENOUGH:
+      return self._off("GPS too inexact")
     if not self._heading_known:
       return self._off("waiting for a direction")
     self._around()
@@ -739,7 +791,7 @@ class RoadMap:
     cost = (np.maximum(apart - roads.halves, 0.0) / 4.0) ** 2 + (apart / 9.0) ** 2 + (off / math.radians(10)) ** 2
     cost += np.where((roads.kinds == SERVICE) & (self.speed > 14), 6.0, 0.0) + np.where((roads.kinds > STREETS) & (self.speed > 24), 3.0, 0.0)
     if self.match is not None:
-      cost = np.where(roads.owner == self.match.chain, cost - 2.5, cost)
+      cost = np.where(roads.owner == self.match.chain, cost - 2.5 - (6.0 if self._fix_age > STAYS_ON or self.doubt > 2 * GOOD_FIX else 0.0), cost)
     cost = np.where(usable, cost, np.inf)
     best = int(cost.argmin())
     if apart[best] > LOST + roads.halves[best]:

@@ -1,7 +1,8 @@
 """PINE, the Perception-Integrated Navigation Environment.
 
 What the comma's cameras see and what the map knows, merged into one picture of the road and drawn on the car screen.
-It only draws: nothing here steers, brakes or is read by anything that does.
+It only draws: nothing here steers or brakes. One thing it sees is read elsewhere: a vehicle beside us holds back a lane change that would begin by
+itself (beside.py).
 
     sense/       finds vehicles, people, lights and lane paint in the camera pictures, and matches the map to them
     memory, world, mapped, lines   keep one steady road out of all of that

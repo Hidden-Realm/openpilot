@@ -46,6 +46,7 @@ NEAR_RADIUS_M = 2500.0
 AHEAD_M = 6000.0
 REQUEST_TIMEOUT = (4.0, 10.0)
 NETWORK_BACKOFF_S, SERVER_BACKOFF_S, KEY_BACKOFF_S = 15.0, 30.0, 300.0
+SOON_S = 2.0                    # after the first failure of a kind; a phone's hotspot loses a request now and then, and some answer 403 themselves
 AREA_INTERVAL_S = 0.12          # at most ~8 offline-area tiles a second
 STATUS_INTERVAL_S = 2.0
 TRIM_INTERVAL_S = 300.0
@@ -109,14 +110,27 @@ class Fetcher:
     self.blocked_until = 0.0
     self.failure: str | None = None
     self.detail = b""  # of the tile fetched last
+    self._reached = ("", "")
+    self._failed = 0  # times in a row
 
   @property
   def blocked(self) -> bool:
     return self.clock() < self.blocked_until
 
   def _block(self, failure: str, seconds: float) -> None:
+    self._failed = self._failed + 1 if failure == self.failure else 1
     self.failure = failure
-    self.blocked_until = self.clock() + seconds
+    self.blocked_until = self.clock() + min(seconds, SOON_S * 4.0 ** (self._failed - 1))
+    if failure == FAILURE_NETWORK:
+      self.session.close()  # its open connections may belong to a network that is gone
+
+  def connected(self, network: str, token: str) -> None:
+    """Another network or key: what failed with the last one says nothing about it."""
+    if (network, token) != self._reached:
+      if self._reached != ("", "") and self.failure in (FAILURE_NETWORK, FAILURE_KEY):
+        self.failure, self.blocked_until, self._failed = None, 0.0, 0
+        self.session.close()
+      self._reached = network, token
 
   def fetch(self, key: TileKey, token: str) -> bytes | None:
     """Encoded road tile, or None after recording why it could not be fetched."""
@@ -125,7 +139,7 @@ class Fetcher:
     if self.usage is not None:
       from openpilot.starpilot.navigation.mapbox_budget import FREE, STOP_FRACTION
       if self.usage.snapshot()["tiles"] >= int(FREE["vectorTiles"] * STOP_FRACTION):
-        self._block(FAILURE_BUDGET, BUDGET_RECHECK_S)  # free tiles for the month are used up; resumes on the 1st
+        self.failure, self.blocked_until = FAILURE_BUDGET, self.clock() + BUDGET_RECHECK_S  # free tiles for the month are used up; resumes on the 1st
         return None
     if self.usage is not None:
       self.usage.add()
@@ -477,6 +491,7 @@ class TileDaemon:
 
   def step(self, env: Environment) -> float | None:
     """Do at most one download. Returns seconds to wait before the next step, or None when idle."""
+    self.fetcher.connected(env.network, env.token)
     if env.network == "offline" or not env.token or self.fetcher.blocked:
       return None
     if self.clock() < self.storage_retry_after:

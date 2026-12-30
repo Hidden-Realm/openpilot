@@ -23,11 +23,12 @@ from openpilot.starpilot.pine.sense.place import Level, _on_road, lit, place
 from openpilot.starpilot.pine.sense.tracks import Sighting, Tracker, Window
 from openpilot.starpilot.pine.sense.view_from import Camera
 from openpilot.starpilot.pine.sense.worker import HOT, REST, RESTS, Throttle
-from openpilot.starpilot.pine.world import World
+from openpilot.starpilot.pine.world import SCREEN_LATE, World
 from openpilot.starpilot.pine.tests.test_view import Rig, drive, model, named
 
 WIDTH, HEIGHT = 1344, 760
 CAMERA = Camera.mounted(WIDTH, HEIGHT, 1141.5, (0.0, 0.02, -0.01), 1.22)
+FISHEYE = Camera.mounted(WIDTH, HEIGHT, 425.25, (0.0, 0.02, -0.01), 1.22, fisheye=True)
 BOTH = LEFT_DASHED | RIGHT_DASHED
 
 
@@ -39,6 +40,36 @@ def test_a_place_on_the_road_and_back():
     assert CAMERA.on_ground(float(u), float(v)) == pytest.approx((x, y), rel=1e-6) and ahead > 0
   left, right = CAMERA.project(20.0, 2.0)[0], CAMERA.project(20.0, -2.0)[0]
   assert left < right and CAMERA.on_ground(WIDTH / 2, 0) is None
+
+
+def test_the_wide_camera_is_a_fisheye():
+  for x, y in ((3.0, 2.7), (0.6, -3.0), (25.0, 4.0)):
+    u, v, _ = FISHEYE.project(x, y)
+    assert FISHEYE.on_ground(float(u), float(v)) == pytest.approx((x, y), rel=1e-2, abs=0.02)
+  # Its picture's edge looks nearly straight to the side.
+  edge = FISHEYE.direction(WIDTH, HEIGHT / 2)
+  assert 70 < abs(math.degrees(math.atan2(edge[1], edge[0]))) < 90
+
+
+@pytest.mark.parametrize("x", [1.6, 3.95, 6.5, 12.0])
+@pytest.mark.parametrize("side", [1, -1])
+def test_a_car_next_to_us_is_placed_next_to_us(x, side):
+  """3.95 is a car whose rear bumper is level with our front one. The windshield's frame and our hood hide a part of it."""
+  seen = box("car", x, 3.6 * side, camera=FISHEYE)
+  limit = float(FISHEYE.project(math.cos(math.radians(62)), side * math.sin(math.radians(62)), FISHEYE.up)[0])
+  hood = float(FISHEYE.project(5.0, 0.0)[1])
+  left, right = (max(seen.left, limit), seen.right) if side > 0 else (seen.left, min(seen.right, limit))
+  found = Found("car", 0.8, left, seen.top, right, min(seen.bottom, hood))
+  placed, = place([found], FISHEYE, *GRAY, (40, HEIGHT - 40), ahead, lane=lambda x, y: 3.6 * round(y / 3.6))
+  assert (placed.x, placed.y) == pytest.approx((x, 3.6 * side), abs=0.45)
+
+
+def test_a_road_that_falls_or_rises_does_not_move_the_cars():
+  drop = lambda x: 1.22 + 0.0006 * x * x  # noqa: E731 - 1 m lower at 40 m
+  low = box("car", 40.0, 3.5)
+  down = 1141.5 * (drop(40.0) - 1.22) / 40.0
+  low = Found("car", 0.8, low.left, low.top + down, low.right, low.bottom + down)
+  assert place([low], CAMERA, *GRAY, (0, HEIGHT), ahead, depth=drop)[0].x == pytest.approx(40, abs=1.5)
 
 
 # Paint
@@ -96,6 +127,62 @@ def test_lanes_beyond_the_models_lines_are_found_only_where_there_is_paint():
   further = [(number, offset, style) for (number, offset), (style, _, _) in seen.items() if offset]
   assert further == [(3, pytest.approx(-3.6, abs=0.2), 0)]
   assert not [key for key in read([(1.8, True, None), (-1.8, False, None)], sure=(0.05, 0.95, 0.95, 0.05), edges=(9.0, -9.0)) if key[1]]
+
+
+@pytest.mark.parametrize("light", [(0.0, 0.0, 1.0), (7.0, -5.0, 0.42), (-9.0, 6.0, 0.42)])  # day, dusk, street lamps
+def test_colors_are_told_in_any_light(light, monkeypatch):
+  blue, red, bright = light
+
+  def lit_road(travel, lines, plain=road):
+    picture = plain(travel, lines)
+    y = 16 + (picture.y.astype(float) - 16) * bright
+    share = (y[::2, ::2, None] - 16) / 79.0
+    uv = 128 + (picture.uv.astype(float) - 128) * bright + np.array((blue, red)) * share
+    return Picture(y.astype(np.uint8), np.clip(np.round(uv), 0, 255).astype(np.uint8), CAMERA)
+  monkeypatch.setitem(globals(), "road", lit_road)
+  seen = read([(1.8, True, None), (-1.8, False, None), (-5.4, False, (12.2, 3.0, 4.0))])
+  styles = {number: style for (number, offset), (style, _, _) in seen.items() if offset == 0}
+  assert styles[1] == YELLOW and styles[2] == 0 and styles[3] == BOTH
+
+
+def test_a_crosswalk_is_no_lane_line():
+  bars = [(1.8, True, None), (-1.8, False, None)]
+
+  def crossing(travel, lines, plain=road):
+    picture = plain(travel, lines)
+    on = _down & ((GROUND_X + travel) % 30 < 4) & (GROUND_Y % 1.2 < 0.62)
+    y = picture.y.copy()
+    y[on] = 205
+    return Picture(y, picture.uv, CAMERA)
+  reader = PaintReader()
+  places = np.repeat(np.array([[5.4], [1.8], [-1.8], [-5.4]]), len(AHEAD), axis=1)
+  for travel in np.arange(0.0, 50.0, 2.5):
+    reader.update(crossing(travel, bars), places, (0.05, 0.95, 0.95, 0.05), np.repeat([[9.0], [-9.0]], len(AHEAD), axis=1), (0.3, 0.3), dt=0.2)
+    reader.move(2.5)
+  assert {number: style for number, offset, style, _, _ in reader.result() if not offset} == {1: YELLOW, 2: 0}
+
+
+def test_lines_are_read_where_the_road_is_not_flat():
+  """On a crest the lines two lanes away are meters from where they would be on flat ground."""
+  camera, bend = CAMERA, 0.0007
+  heights = -bend * AHEAD ** 2
+  flat = road(0.0, [])
+  y = flat.y.copy()
+  far = np.arange(5.0, 47.0, 0.05)
+  for left in (5.4, 1.8, -1.8):
+    for across in np.arange(-0.06, 0.061, 0.01):
+      u, v, _ = camera.project(far, left + across, -bend * far ** 2)
+      inside = (u > 0) & (u < WIDTH) & (v > 0) & (v < HEIGHT)
+      y[v[inside].astype(int), u[inside].astype(int)] = 200
+  places = np.repeat(np.array([[5.4], [1.8], [-1.8], [-5.4]]), len(AHEAD), axis=1)
+
+  def styles(rise):
+    reader = PaintReader()
+    for _ in range(20):
+      reader.update(Picture(y, flat.uv, camera), places, (0.9, 0.9, 0.9, 0.05), np.repeat([[9.0], [-9.0]], len(AHEAD), axis=1), (0.3, 0.3), dt=0.2, rise=rise)
+      reader.move(2.5)
+    return {number: style for number, offset, style, _, _ in reader.result() if not offset}
+  assert styles(heights) == {0: 0, 1: 0, 2: 0} and styles(None) != styles(heights)
 
 
 def test_an_unpainted_road_has_no_line_styles():
@@ -186,9 +273,10 @@ def test_a_wrong_horizon_is_learned_from_the_cars_themselves():
   assert seen.x == pytest.approx(x, rel=0.06)
 
 
-def test_an_outlines_slopes_are_how_it_really_moves():
+@pytest.mark.parametrize("camera", [CAMERA, FISHEYE])
+def test_an_outlines_slopes_are_how_it_really_moves(camera):
   kinds, yaw = ["car", "truck", "bus"], np.array([0.1, math.pi / 2, -0.7])
-  shape = Outlines(CAMERA, yaw, np.array([SIZES[kind] for kind in kinds]), np.stack([BODIES.get(kind, BRICK) for kind in kinds]), 3.0)
+  shape = Outlines(camera, yaw, np.array([SIZES[kind] for kind in kinds]), np.stack([BODIES.get(kind, BRICK) for kind in kinds]), 3.0)
   at = np.array([12.0, 30.0, 45.0]), np.array([3.0, -6.0, 1.0]), np.array([1.0, 1.05, 0.9])
   here, slopes = shape.slopes(*at)
   np.testing.assert_allclose(here, shape(*at))
@@ -570,7 +658,7 @@ def test_things_move_on_between_reports():
   world = World()
   drive(world, 1.0, speed=10.0, sense=lambda step: sense(things=[thing(1, "car", 40.0 - 0.5 * step + 1.0, -7.0)]) if step % 5 == 0 else None, sense_age=0.1)
   car, = named(drive(world, 0.5, speed=10.0), "vehicle")
-  assert car.x == pytest.approx(40 - 10 * 1.5 + 0.5, abs=0.8)
+  assert car.x == pytest.approx(40 - 10 * (1.5 + SCREEN_LATE) + 0.5, abs=0.8)  # where it is once the picture is on the screen
 
 
 def test_the_followed_car_is_drawn_once_in_the_shape_that_was_seen():
@@ -615,13 +703,25 @@ def test_lines_are_drawn_as_painted_with_dashes_where_they_are():
   assert strips[6, 0, :, 1].mean() == pytest.approx(-5.4, abs=0.1) and strips[6, 0, 0, 6] > 0.9
   # The shader puts the middle of a dash at 2.25 in every 12.
   middle = 4.0 - 0.65 * 79
-  along = np.interp(middle % 9.0, DISTANCE, strips[2, :, 0, 4])
+  along = np.interp((middle - 13.0 * SCREEN_LATE) % 9.0, DISTANCE, strips[2, :, 0, 4])
   assert abs((along - 2.25 + 6) % 12 - 6) < 0.8
   behind = scene.strips[ROW_LANES_BEHIND]
   assert behind[2, 0, 0, 4] == pytest.approx(strips[2, 0, 0, 4], abs=0.01) and behind[1, 8, 0, 5] == PAINT + double
   # The road reaches past the further line, and paint that is no longer reported is unknown again.
   assert scene.strips[ROW_ROAD, 0, 1, 1] < -5.4
   assert drive(world, 6.0).strips[ROW_LANES][2, 0, 0, 5] < PAINT
+
+
+def test_a_lane_is_never_a_median():
+  world = World()
+  # Our own lane, and one that somebody drives in; and two single yellow lines say nothing.
+  wrong = [(1, 0.0, YELLOW | DOUBLE, 12.0, 0.0), (2, 0.0, YELLOW | DOUBLE, 12.0, 0.0)]
+  assert drive(world, 3.0, model=model(seen=(0.1, 0.95, 0.95, 0.1)), sense=sense(wrong)).strips[ROW_MEDIAN][..., 6].max() < 0.05
+  single = [(0, 0.0, YELLOW, 12.0, 0.0), (1, 0.0, YELLOW, 12.0, 0.0)]
+  assert drive(World(), 3.0, model=model(seen=(0.9, 0.95, 0.95, 0.9)), sense=sense(single)).strips[ROW_MEDIAN][..., 6].max() < 0.05
+  busy = [(0, 0.0, YELLOW | DOUBLE, 12.0, 0.0), (1, 0.0, YELLOW | DOUBLE, 12.0, 0.0)]
+  car = thing(1, "car", 12.0, 3.6, vx=13.0, moving=True)
+  assert drive(World(), 3.0, model=model(seen=(0.9, 0.95, 0.95, 0.9)), sense=sense(busy, [car])).strips[ROW_MEDIAN][..., 6].max() < 0.05
 
 
 @pytest.mark.parametrize(("left", "right", "kind"), [(YELLOW | DOUBLE | RIGHT_DASHED, YELLOW | DOUBLE | LEFT_DASHED, TURN),

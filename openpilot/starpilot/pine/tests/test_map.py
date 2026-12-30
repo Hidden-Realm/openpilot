@@ -253,6 +253,51 @@ def drive_map(detail=HIGHWAY, *, seconds=6.0, start=-60.0, speed=15.0, lane=-1.8
   return found, (east + (ox - ax) * scale - x, north + (ay - oy) * scale - way * lane), heading
 
 
+def lose(found, seconds, speed=15.0, fix=None):
+  """Drive on without the usual GPS; ``fix(step)`` may give another one: meters it is off to the east and north, and how exact it says it is."""
+  scale, (ax, ay) = meters_per_tile(HERE[0]), world_xy(*HERE)
+  states, x = [], 30.0
+  for step in range(round(seconds / 0.05)):
+    x += speed * 0.05
+    found.move(speed, 0.0, 0.05)
+    if fix is not None and step % 20 == 0:
+      east, north, accuracy = fix(step)
+      found.fix(10_000 + step, *lat_lon(ax + (x + east) / scale, ay - (-1.8 + north) / scale), 90.0, 0.0, accuracy)
+    if step % 4 == 0:
+      ahead = np.arange(0.0, 90.0, 5.0)
+      found.update(View(None, (7.3, -3.7), 0.0, ahead, 1.8 + 0 * ahead, True, 3), 0.2)
+    states.append(found.state)
+  return states, x
+
+
+def off_by(found, x):
+  return found.pose()[0] + (world_xy(*found.anchor)[0] - world_xy(*HERE)[0]) * meters_per_tile(HERE[0]) - x
+
+
+def test_without_gps_the_map_goes_on_for_a_moment_and_then_stops_instead_of_guessing():
+  found, _, _ = drive_map()
+  states, _ = lose(found, 12.0)
+  assert states[60] == AGREES and states[-1] == OFF
+
+
+def test_a_rough_or_wrong_fix_does_not_drag_the_roads_along():
+  # When the comma's own GPS is lost the phone takes over, and it may be far off.
+  found, _, _ = drive_map()
+  _, x = lose(found, 4.0, fix=lambda step: (28.0, 6.0, 24.0))
+  assert abs(off_by(found, x)) < 6.0
+  found, _, _ = drive_map()
+  _, x = lose(found, 1.5, fix=lambda step: (70.0, 0.0, 3.0))  # one place now, another in a second: a reflection
+  assert abs(off_by(found, x)) < 6.0
+  found, _, _ = drive_map()
+  states, x = lose(found, 8.0, fix=lambda step: (70.0, 0.0, 3.0))  # and what stays true is believed
+  assert abs(off_by(found, x) - 70.0) < 4.0 and states[-1] == AGREES
+
+
+def test_the_direction_is_known_before_the_car_is_fast():
+  found, _, _ = drive_map(speed=2.5, seconds=14.0)
+  assert found.state == AGREES
+
+
 def test_the_map_is_moved_to_where_the_cameras_see_the_road():
   found, (along, aside), heading = drive_map()
   assert found.state == AGREES and abs(aside) < 0.3 and abs(along) < 3 and abs(heading) < 0.02
