@@ -123,7 +123,7 @@ def place(found: list[Found], camera, y: np.ndarray, uv: np.ndarray, rows: tuple
       for _ in range(3):
         on_road = 1 / max(flat - dip(min(on_road, FAR)), 0.5 / FAR)
     cut = one.left <= BORDER or one.right >= camera.width - BORDER
-    if on_road is not None and by_size is not None and one.kind == "car" and one.sure > 0.5 and not cut:
+    if not one.track and on_road is not None and by_size is not None and one.kind == "car" and one.sure > 0.5 and not cut:
       level.learn(on_road, by_size)
     guesses = []
     if on_road is not None:
@@ -142,7 +142,7 @@ def place(found: list[Found], camera, y: np.ndarray, uv: np.ndarray, rows: tuple
       bearing = math.atan2(ray[1], ray[0])
       x, side = reach * math.cos(bearing), reach * math.sin(bearing)
       result.append(Sighting(one.kind, one.sure, x, side, 0.0, along + 0.3, 0.012 * reach + (0.9 if cut else 0.25),
-                             way=way(x, side), box=(one.left, one.top, one.right, one.bottom)))
+                             way=way(x, side), box=(one.left, one.top, one.right, one.bottom), track=one.track))
   if vehicles:
     result += _vehicles(vehicles, camera, y, uv, rows, way, lead, level, faces, lane, dip)
   return result
@@ -162,7 +162,7 @@ def _vehicles(vehicles, camera, y, uv, rows, way, lead, level: Level, faces, lan
             abs(bearing - math.atan2(lead[1], lead[0])) * lead[0] < 1.3)
     leads.append(lead[0] + SIZES["car"][0] / 2 if ours else None)
     lanes.append(lane(reach * math.cos(bearing), reach * math.sin(bearing)) if lane is not None and reach < LANED else None)
-    look, turns = 1.2 * lamps(y, uv, one) * LAMPS, STRAIGHT
+    look, turns = 1.2 * (0.0 if one.track else lamps(y, uv, one)) * LAMPS, STRAIGHT
     if view is not None:
       # Of something half out of the picture the network sees too little.
       trust = 1.0 if (~sides).sum() < 2 and (sides[0] or sides[2]) else 0.3
@@ -191,7 +191,7 @@ def _vehicles(vehicles, camera, y, uv, rows, way, lead, level: Level, faces, lan
     vague = 0.0 if sides[3] else (0.25 if known is None else 0.06) * reach
     x, side, along, aside = _spread(best, vague)
     result.append(Sighting(best.kind, one.sure, x, side, 0.0, along, aside, tuple((option.turn, _spread(option, vague)) for option in options),
-                           look - look.max(), way(x, side), (one.left, one.top, one.right, one.bottom), best.scale))
+                           look - look.max(), way(x, side), (one.left, one.top, one.right, one.bottom), best.scale, track=one.track))
   return result
 
 

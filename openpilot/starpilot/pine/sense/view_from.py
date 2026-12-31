@@ -121,6 +121,14 @@ class Camera:
     angle = float(np.interp(out, _RADII, _ANGLES))
     return self.focal * (out / math.sin(angle) if angle > 1e-3 else 1.0)
 
+  def shown(self, other: Camera, box: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
+    """Where a box in the picture of another camera next to this one is in this one's."""
+    left, top, right, bottom = box
+    middle, level = (left + right) / 2, (top + bottom) / 2
+    rays = np.array([other.direction(u, v) for u, v in ((left, level), (middle, top), (right, level), (middle, bottom))]) * 1e4
+    u, v, _ = self.project(rays[:, 0], rays[:, 1], rays[:, 2] + self.up)
+    return float(u[0]), float(v[1]), float(u[2]), float(v[3])
+
   def on_ground(self, u, v) -> tuple[float, float] | None:
     """Where the road is at a picture point, or None at or above the horizon."""
     ray = self.direction(u, v)

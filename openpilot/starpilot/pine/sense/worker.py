@@ -11,11 +11,13 @@ Struct on the wire: one JSON document per message (see ``client``).
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import math
 import os
 import socket
 import sys
+import threading
 import time
 
 import numpy as np
@@ -39,6 +41,10 @@ NARROW = 0.6  # focal length in picture widths from which a camera sees far
 LONGEST = 5.0  # s between two pictures, after which the camera was off rather than this process slow
 CABIN_EVERY, CABIN_RESTING = 0.2, 0.5  # s between looks through the side windows
 GPS_LATE = 0.12  # s after which a fix of the comma's own GPS arrives, measured against the wheel speeds
+FOLLOW_EVERY = 0.1  # s, one camera after the other
+FOLLOW_REST = 5.0  # times as long as it took, the least until the next
+CLOSELY = 14.0  # m, nearer than this its outline is compared again whenever it is followed
+INNER = 6.0  # points from the edge of a picture that something in it still ends before
 MAX_AGE = 0.35  # s, the oldest picture worth reading
 
 
@@ -80,10 +86,31 @@ class Throttle:
     return (1 / SHARE - 1) * (2.5 if temperature > WARM else 1.0)
 
 
+class Looking:
+  """One look of the detector, in a thread of its own: meanwhile what is known is followed in the newer pictures."""
+
+  def __init__(self, detector, job, which: str):
+    self.detector, self.which = detector, which
+    self.done, self.took = False, 0.0
+    self.answer: tuple = ([], None)
+    self.error: Exception | None = None
+    threading.Thread(target=self._run, args=(job,), daemon=True).start()
+
+  def _run(self, job) -> None:
+    began = time.monotonic()
+    try:
+      self.answer = self.detector.answer(job)
+    except Exception as error:
+      self.error = error
+    self.took = time.monotonic() - began
+    self.done = True
+
+
 class Eyes:
   """Everything but the messages and cameras, so that recorded drives can be replayed through it."""
 
   def __init__(self, detector, faces=None, roads=None, windows=None):
+    from openpilot.starpilot.pine.sense.flow import Flow
     from openpilot.starpilot.pine.sense.paint import PaintReader
     from openpilot.starpilot.pine.sense.place import Level
     from openpilot.starpilot.pine.sense.tracks import Tracker
@@ -97,6 +124,10 @@ class Eyes:
     self.boxes: list[tuple[float, float, float, float]] = []
     self._boxes_at = -1e9
     self.clock = 0.0
+    self.flows = {"narrow": Flow(), "wide": Flow()}
+    self._cameras: dict = {"narrow": None, "wide": None}
+    self._began: tuple | None = None  # which camera the detector is looking through, and since when
+    self._found_at = 0.0
     self._level = Level()
     self._model = None
     self._depth = None  # how far below the camera the road is at MODEL_X
@@ -245,20 +276,41 @@ class Eyes:
       return None
     return float(np.interp(x, self._model[4], self._model[5]))
 
-  def look(self, picture, lead, dt: float) -> None:
-    from openpilot.starpilot.pine.sense.place import place
-    from openpilot.starpilot.pine.sense.tracks import READABLE, Window
+  def _road_below(self, x: float) -> float:
+    return float(np.interp(x, MODEL_X, self._depth))
+
+  def begin(self, picture, which: str = "narrow"):
+    """The detector's work with a picture, for ``answer`` of its own."""
     camera = picture.camera
     down = camera.focal * camera.up * self._level.off
     far, horizon, _ = camera.project(1e5, 0.0)
-    found, looked = self.detector.look(picture.y, picture.uv, (float(far), float(horizon) + down),
-                                       twice=camera.focal > NARROW * camera.width and self._speed > OPEN_ROAD)
-    self.boxes = [(box.left, box.top, box.right, box.bottom) for box in found if box.kind != "light"]
-    self._boxes_at = self.clock
-    rows = looked.rows
-    depth = None if self._depth is None else lambda x: float(np.interp(x, MODEL_X, self._depth))
-    seen = place(found, camera, picture.y, picture.uv, rows, self._way, lead, self._level, self.faces, self._lane,
-                 depth)
+    self.flows[which].begin(picture.y, self.clock)
+    self.tracker.remember()
+    self._began = which, down, picture.uv.copy(), self.clock
+    return self.detector.prepare(picture.y, picture.uv, (float(far), float(horizon) + down), twice=camera.focal > NARROW * camera.width and self._speed > OPEN_ROAD)
+
+  def give_up(self) -> None:
+    self._began = None
+
+  def finish(self, found, looked, picture, lead) -> None:
+    """What the detector found in the picture of ``begin``, once the same camera's newest one is there."""
+    from openpilot.starpilot.pine.sense.flow import Carried
+    from openpilot.starpilot.pine.sense.place import place
+    from openpilot.starpilot.pine.sense.tracks import READABLE, Window
+    if self._began is None:
+      return
+    (which, down, colors, since), self._began = self._began, None
+    flow, camera, rows, late = self.flows[which], picture.camera, looked.rows, self.clock - since
+    seen_then = flow.held()
+    flow.see(picture.y, self.clock)
+    found, lost = flow.bring(found)
+    self._boxes_seen(which, [(box.left, box.top, box.right, box.bottom) for box in found if box.kind != "light"])
+    depth = None if self._depth is None else self._road_below
+    seen = place(found, camera, picture.y, picture.uv, rows, self._way, lead, self._level, self.faces, self._lane, depth)
+    if lost:
+      # Too small, too dark or gone too fast to be followed: told as it was, seen from where we were.
+      seen += [replace(one, late=max(late, 1e-3), box=None) for one in
+               place(lost, camera, seen_then, colors, rows, self._way, lead, self._level, self.faces, self._lane, depth)]
 
     def in_view(x: float, y: float) -> bool:
       if x < 4 or 1.05 * camera.focal / math.hypot(x, y) < READABLE * looked.grain:
@@ -268,7 +320,84 @@ class Eyes:
 
     def dip(x: np.ndarray) -> np.ndarray:
       return camera.focal * (np.clip(np.interp(x, MODEL_X, self._depth), 0.3 * camera.up, 2.5 * camera.up) - camera.up) / np.maximum(x, 4.0)
-    self.tracker.update(seen, in_view, dt, Window(camera, rows[0], rows[1], down, looked.grain, dip if depth is not None else None, looked.strip))
+    window = Window(camera, rows[0], rows[1], down, looked.grain, dip if depth is not None else None, looked.strip)
+    boxes = self.tracker.update(seen, in_view, min(max(self.clock - self._found_at, 0.05), 1.0), window, {number: one.box for number, one in flow.boxes.items()})
+    self._found_at = self.clock
+    known = {track.id: track for track in self.tracker.tracks if "light" not in track.kinds}
+    for number, box in boxes.items():
+      if (track := known.get(number)) is None:
+        continue
+      x, y = self.tracker.where(track)
+      tall, middle = box[3] - box[1], camera.direction((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
+      pace = flow.boxes[number].pace if number in flow.boxes else (0.0, 0.0)
+      flow.boxes[number] = Carried(box, track.kind, self.clock, pace, (math.hypot(x, y), math.atan2(y, x) - math.atan2(middle[1], middle[0]), tall))
+    self._cameras[which] = camera
+    self._sort_out(set(known))
+
+  def _sort_out(self, known: set[int]) -> None:
+    """Each thing is followed in one camera: the far one while that shows all of it, and then the wide one."""
+    narrow, wide = self.flows["narrow"], self.flows["wide"]
+    for flow in (narrow, wide):
+      flow.boxes = {number: one for number, one in flow.boxes.items() if number in known}
+    camera, other = self._cameras["narrow"], self._cameras["wide"]
+    if camera is None or other is None or not wide.seeing:
+      return
+    for number, one in list(narrow.boxes.items()):
+      left, top, right, bottom = one.box
+      if left > INNER and top > INNER and right < camera.width - INNER and bottom < camera.height - INNER:
+        wide.boxes.pop(number, None)
+      elif number in wide.boxes:
+        del narrow.boxes[number]
+      else:
+        late = max(wide.at - narrow.at, -0.3)
+        moved = tuple(value + one.pace[side % 2] * late for side, value in enumerate(one.box))
+        box, share = other.shown(camera, moved), other.focal / camera.focal
+        reach, beside, _ = one.known or (0.0, 0.0, 0.0)
+        # From here on its size counts from what it is now.
+        now = replace(one, box=box, pace=(one.pace[0] * share, one.pace[1] * share),
+                      known=(reach * one.known[2] / max(bottom - top, 1.0), beside, box[3] - box[1]) if one.known else None)
+        wide.boxes[number] = now
+        del narrow.boxes[number]
+
+  def follow(self, picture, which: str, lead) -> None:
+    """Between the detector's looks: what it found before, in this picture."""
+    from openpilot.starpilot.pine.sense.detector import Found
+    from openpilot.starpilot.pine.sense.place import place
+    from openpilot.starpilot.pine.sense.tracks import Sighting
+    flow, camera = self.flows[which], picture.camera
+    self._cameras[which] = camera
+    flow.see(picture.y, self.clock)
+    self._sort_out({track.id for track in self.tracker.tracks})
+    near, seen = [], []
+    for number, one in flow.boxes.items():
+      left, top, right, bottom = one.box
+      cut = left < INNER or right > camera.width - INNER or bottom > camera.height - INNER
+      reach = one.known[0] * one.known[2] / max(bottom - top, 1.0) if one.known is not None else 0.0
+      if reach < CLOSELY or cut or one.known is None:
+        near.append(Found("truck" if one.kind in ("van", "pickup") else one.kind, 0.3, *one.box, track=number))
+        continue
+      # Far enough away it is as much nearer as it has grown.
+      ray = camera.direction((left + right) / 2, (top + bottom) / 2)
+      bearing = math.atan2(ray[1], ray[0]) + one.known[1]
+      x, y = reach * math.cos(bearing), reach * math.sin(bearing)
+      seen.append(Sighting(one.kind, 0.3, x, y, 0.0, 0.3 + 0.03 * reach, 0.12 + 0.005 * reach, way=self._way(x, y), track=number))
+    if near:
+      depth = None if self._depth is None else self._road_below
+      seen += place(near, camera, picture.y, picture.uv, (0, camera.height), self._way, lead, self._level, None, self._lane, depth)
+    if seen:
+      self.tracker.follow(seen)
+    self._boxes_seen(which, [one.box for one in flow.boxes.values()])
+
+  def _boxes_seen(self, which: str, boxes: list) -> None:
+    """Where the road's paint is hidden, in the pictures it is read from."""
+    if which == "narrow":
+      self.boxes, self._boxes_at = boxes, self.clock
+
+  def look(self, picture, lead, dt: float, which: str = "narrow") -> None:
+    """Both at once, for recorded drives and tests."""
+    del dt
+    found, looked = self.detector.answer(self.begin(picture, which))
+    self.finish(found, looked, picture, lead)
 
   def report(self) -> dict:
     report = {"lines": [[number, round(offset, 2), style, round(period, 1), round(phase, 2)] for number, offset, style, period, phase in self.paint.result()],
@@ -377,8 +506,10 @@ def run(sock: socket.socket, *, cameras_on: bool = True, boost: bool = False, ro
   turn, big_since, seen_beside = 0.0, None, (False, False)
   last_eof, last_speed = 0, 0.0
   next_paint = next_look = last_look = last_paint = next_cabin = last_cabin = 0.0
-  looks = 0
-  spent: dict[str, list[float]] = {"paint": [], "look": [], "windows": []}
+  next_follow = 0.0
+  looks = follows = 0
+  looking: Looking | None = None
+  spent: dict[str, list[float]] = {"paint": [], "look": [], "place": [], "follow": [], "windows": []}
   told = time.monotonic()
 
   def say(**message) -> bool:
@@ -472,31 +603,57 @@ def run(sock: socket.socket, *, cameras_on: bool = True, boost: bool = False, ro
     wait = throttle.pause(now, float(sm["deviceState"].maxTempC) if sm.seen["deviceState"] else 0.0)
     if throttle.rests > rests:
       say(note=f"detector resting: {throttle.reason}")
-    if cameras_on and wait is not None and now >= next_look:
-      view = picture
-      looks += 1
-      if looks % (WIDE_FAST if speed > OPEN_ROAD and not eyes.near_us() else WIDE_SLOW) == 0 and wide.is_connected():
-        view = _picture(wide, cameras["wide"]) or picture
-      leads = sm["modelV2"].leadsV3
-      lead = (float(leads[0].x[0]), -float(leads[0].y[0]), float(leads[0].prob)) if len(leads) and len(leads[0].x) else None
-      began = time.monotonic()
-      try:
-        eyes.look(view, lead, min(now - last_look, 1.0))
-      except Exception as error:
-        if eyes.detector is small:
-          if not roads_on:
-            raise
-          cameras_on, boost_failed = False, True  # the map goes on without it
-          say(note=f"detector off, map only: {type(error).__name__}: {error}")
-          continue
-        boost_failed = True
-        large.close()
-        large, eyes.detector = None, small
-        say(note=f"larger detector off: {error}")
-      took = time.monotonic() - began
-      spent["look"].append(took)
-      last_look, fresh = now, True
-      next_look = time.monotonic() + max(took * wait, 0.4 if speed < 0.3 else 0.0)
+    leads = sm["modelV2"].leadsV3
+    lead = (float(leads[0].x[0]), -float(leads[0].y[0]), float(leads[0].prob)) if len(leads) and len(leads[0].x) else None
+    try:
+      if looking is not None and looking.detector is not eyes.detector:
+        looking = None  # its detector is gone, and its answer with it
+        eyes.give_up()
+      if looking is not None and looking.done:
+        view, over = _picture(wide, cameras["wide"]) if looking.which == "wide" else picture, looking
+        looking, last_look = None, now
+        spent["look"].append(over.took)
+        next_look = time.monotonic() + max(over.took * (wait or 0.0), 0.4 if speed < 0.3 else 0.0)
+        if over.error is not None:
+          raise over.error
+        if view is None:
+          eyes.give_up()
+        else:
+          began = time.thread_time()
+          eyes.finish(*over.answer, view, lead)
+          spent["place"].append(time.thread_time() - began)
+          fresh = True
+      elif cameras_on and now >= next_follow:
+        # The one camera and then the other. However slow the comma is, this leaves most of the core to the detector.
+        other = "wide" if follows % 2 and wide.is_connected() else "narrow"
+        view = _picture(wide, cameras["wide"]) if other == "wide" else picture
+        follows += 1
+        if view is not None:
+          began = time.thread_time()
+          eyes.follow(view, other, lead)
+          took = time.thread_time() - began
+          spent["follow"].append(took)
+          next_follow = now + max(FOLLOW_EVERY, took * FOLLOW_REST)
+      if cameras_on and looking is None and wait is not None and now >= next_look:
+        looks += 1
+        view, which = picture, "narrow"
+        if looks % (WIDE_FAST if speed > OPEN_ROAD and not eyes.near_us() else WIDE_SLOW) == 0 and wide.is_connected():
+          if (seen := _picture(wide, cameras["wide"])) is not None:
+            view, which = seen, "wide"
+        looking, last_look = Looking(eyes.detector, eyes.begin(view, which), which), now
+    except Exception as error:
+      looking = None
+      eyes.give_up()
+      if eyes.detector is small:
+        if not roads_on:
+          raise
+        cameras_on, boost_failed = False, True  # the map goes on without it
+        say(note=f"detector off, map only: {type(error).__name__}: {error}")
+        continue
+      boost_failed = True
+      large.close()
+      large, eyes.detector = None, small
+      say(note=f"larger detector off: {error}")
     if windows is not None and cameras_on and now >= next_cabin:
       # Not much work, but the only thing that sees who is beside us: also while the detector rests for the driving model, only less often.
       began = time.monotonic()
@@ -508,6 +665,7 @@ def run(sock: socket.socket, *, cameras_on: bool = True, boost: bool = False, ro
         device_tilt = float(sm["extrinsicsCalibration"].rpyCalib[1]) if len(sm["extrinsicsCalibration"].rpyCalib) == 3 else 0.0
         try:
           windows.look(seen.y, seen.uv, cabin_focal, device_tilt, past)
+          eyes.tracker.through_windows(windows.report())
           spent["windows"].append(time.monotonic() - began)
         except Exception as error:
           eyes.windows = windows = None
@@ -533,7 +691,7 @@ def run(sock: socket.socket, *, cameras_on: bool = True, boost: bool = False, ro
       say(note=f"camera reading: {', '.join(texts) or 'resting'}; {eyes.detector.name if cameras_on else 'cameras off'}{mapped}, " +
                f"driving model {throttle.recent:.1f} ms (usually {throttle.usual:.1f}){rests}, " +
                f"memory {used_here():.0f} MB, comma {sm['deviceState'].memoryUsagePercent}% full")
-      told, spent = now, {"paint": [], "look": [], "windows": []}
+      told, spent = now, {name: [] for name in spent}
   if large is not None:
     large.close()
 

@@ -446,7 +446,8 @@ def test_the_lit_lamp_of_a_traffic_light(lamp, row, u, v):
 def test_both_detectors_come_with_their_licence_and_the_small_one_runs():
   assert (ASSETS / "yolox_nano.onnx").stat().st_size < 5_000_000 and (ASSETS / "yolox_s.onnx").stat().st_size < 20_000_000
   assert "Apache" in (ASSETS / "README.md").read_text() and "Apache License" in (ASSETS / "LICENSE").read_text()
-  found, looked = YoloCpu().look(*GRAY, (WIDTH / 2, HEIGHT / 2), twice=True)
+  detector = YoloCpu()
+  found, looked = detector.answer(detector.prepare(*GRAY, (WIDTH / 2, HEIGHT / 2), twice=True))
   assert found == [] and 0 <= looked.rows[0] < looked.rows[1] <= HEIGHT and looked.strip[4] == pytest.approx(looked.grain / 2)
 
 

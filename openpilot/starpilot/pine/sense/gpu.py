@@ -69,11 +69,15 @@ class YoloGpu:
         raise TimeoutError("The graphics detector took too long to start")
     return self.ready
 
-  def look(self, y: np.ndarray, uv: np.ndarray, far: tuple[float, float], twice: bool = False):
-    from openpilot.starpilot.pine.sense.detector import layout, looked, read_boxes, shrink
-    height, width = y.shape
-    parts = layout(width, height, far, SHAPE, twice)
-    self._socket.sendall(shrink(y, uv, parts, SHAPE).tobytes())
+  def prepare(self, y: np.ndarray, uv: np.ndarray, far: tuple[float, float], twice: bool = False):
+    from openpilot.starpilot.pine.sense.detector import layout, shrink
+    parts = layout(y.shape[1], y.shape[0], far, SHAPE, twice)
+    return shrink(y, uv, parts, SHAPE), parts
+
+  def answer(self, job):
+    from openpilot.starpilot.pine.sense.detector import looked, read_boxes
+    picture, parts = job
+    self._socket.sendall(picture.tobytes())
     count = len(self._grid[0])
     output = np.frombuffer(_take(self._socket, count * len(WANTED) * 4, ANSWER_SECONDS), np.float32).reshape(count, len(WANTED))
     return read_boxes(output, self._grid, parts, self.LEAST), looked(parts)

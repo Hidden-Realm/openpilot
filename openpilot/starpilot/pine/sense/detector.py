@@ -32,6 +32,7 @@ class Found:
   top: float
   right: float
   bottom: float
+  track: int = 0  # what it was followed as, when it was not found but carried on (flow.py)
 
 
 @dataclass(frozen=True)
@@ -176,11 +177,15 @@ class YoloCpu:
     self._net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
     self._grid = anchors(self.SHAPE)
 
-  def look(self, y: np.ndarray, uv: np.ndarray, far: tuple[float, float], twice: bool = False) -> tuple[list[Found], Looked]:
-    """What is in the picture, and what of it was looked at. ``twice`` adds the strip around the horizon."""
-    height, width = y.shape
-    parts = layout(width, height, far, self.SHAPE, twice)
-    self._net.setInput(shrink(y, uv, parts, self.SHAPE).transpose(2, 0, 1)[None].astype(np.float32))
+  def prepare(self, y: np.ndarray, uv: np.ndarray, far: tuple[float, float], twice: bool = False):
+    """What ``answer`` needs of a picture. After this the camera may write the next one over it. ``twice`` adds the strip around the horizon."""
+    parts = layout(y.shape[1], y.shape[0], far, self.SHAPE, twice)
+    return shrink(y, uv, parts, self.SHAPE), parts
+
+  def answer(self, job) -> tuple[list[Found], Looked]:
+    """What is in the picture, and what of it was looked at. Slow, but it can be done in a thread: OpenCV lets the others go on."""
+    picture, parts = job
+    self._net.setInput(picture.transpose(2, 0, 1)[None].astype(np.float32))
     return read_boxes(self._net.forward(), self._grid, parts, self.LEAST, self.VEHICLE), looked(parts)
 
   def close(self) -> None:
