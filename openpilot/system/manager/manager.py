@@ -15,6 +15,7 @@ from openpilot.common.utils import atomic_write
 from openpilot.common.params import Params, ParamKeyFlag, UnknownKeyName
 from openpilot.common.text_window import TextWindow
 from openpilot.common.hardware import HARDWARE, PC
+from openpilot.starpilot.ui.pulse import ScreenWatch
 from openpilot.system.manager.helpers import unblock_stdout, save_bootlog
 from openpilot.system.manager.nvme_fallback import NvmeFallback
 from openpilot.system.manager.process import ensure_running
@@ -180,6 +181,7 @@ def manager_thread(nvme_fallback: NvmeFallback | None = None) -> bool:
 
   started_prev = False
   ignition_prev = False
+  screen = ScreenWatch()
 
   while True:
     sm.update(1000)
@@ -205,6 +207,10 @@ def manager_thread(nvme_fallback: NvmeFallback | None = None) -> bool:
     managed_processes['modeld'].observe(sm, started)
     if nvme_fallback is not None:
       nvme_fallback.update(managed_processes, cloudlog)
+    try:
+      screen.update(managed_processes['ui'], started)
+    except Exception:  # the screen is not worth the manager
+      cloudlog.exception("screen watch")
     ensure_running(managed_processes.values(), started, params=params, CP=sm['carParams'], not_run=ignore)
     if not started:
       # Stops can be nonblocking. Repeat the cheap unlink offroad to retire late writes.

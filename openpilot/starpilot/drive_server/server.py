@@ -234,6 +234,11 @@ class Handler(BaseHTTPRequestHandler):
         return None
       if parts == ["drives"]:
         return self._list()
+      if parts == ["trouble"]:
+        body = bundle.trouble_report().encode()
+        self._head(HTTPStatus.OK, "text/plain; charset=utf-8", len(body), name="trouble_report.txt")
+        self._body(body)
+        return None
       drive = drives.find(parts[1]) if len(parts) >= 2 else None
       if drive is None:
         return self._refuse(HTTPStatus.NOT_FOUND, "No such drive")

@@ -9,7 +9,7 @@ import numpy as np
 
 from openpilot.starpilot.ui.raylib import rl
 from openpilot.starpilot.ui.render_target import load_render_target
-from openpilot.starpilot.ui import put_away
+from openpilot.starpilot.ui import carry_on, pulse, put_away
 import threading
 import platform
 import subprocess
@@ -51,6 +51,7 @@ RECORD_OUTPUT = str(Path(os.getenv("RECORD_OUTPUT", "output")).with_suffix(".mp4
 RECORD_QUALITY = int(os.getenv("RECORD_QUALITY", "23"))  # Dynamic bitrate quality level (CRF); 0 is lossless (bigger size), max is 51, default is 23 for x264
 RECORD_BITRATE = os.getenv("RECORD_BITRATE", "")  # Target bitrate e.g. "2000k" (overrides RECORD_QUALITY when set)
 RECORD_SPEED = int(os.getenv("RECORD_SPEED", "1"))  # Speed multiplier
+CARRY_ON = os.getenv("CARRY_ON") == "1"  # On a computer: keep going after an error, as on a comma
 OFFSCREEN = os.getenv("OFFSCREEN") == "1"  # Disable FPS limiting for fast offline rendering
 
 GL_VERSION = """
@@ -296,6 +297,7 @@ class GuiApplication:
     self._nav_stack_ticks: list[Callable[[], None]] = []
     self._nav_stack_widgets_to_render = 1 if self.big_ui() else 2
 
+    self._carry_on = carry_on.CarryOn()
     self._mouse = MouseState(self._scale)
     self._mouse_events: list[MouseEvent] = []
     self._last_mouse_event: MouseEvent = MouseEvent(MousePos(0, 0), 0, False, False, False, 0.0)
@@ -380,8 +382,9 @@ class GuiApplication:
 
       rl.init_window(self._scaled_width, self._scaled_height, title)
       rl.set_trace_log_level(rl.TraceLogLevel.LOG_WARNING)
-      if PC and not rl.is_window_ready():
-        raise RuntimeError("Desktop UI window could not open; check the active monitor/display session")
+      if not rl.is_window_ready():
+        # On a comma everything would go on without a display. Starting again sets it up again.
+        raise RuntimeError("Desktop UI window could not open; check the active monitor/display session" if PC else "The display could not be opened")
 
       needs_render_texture = self._scale != 1.0 or BURN_IN_MODE or RECORD
       if self._scale != 1.0:
@@ -429,6 +432,7 @@ class GuiApplication:
       self._load_fonts()
       self._patch_text_functions()
       self._patch_scissor_mode()
+      carry_on.count_matrices()
       if BURN_IN_MODE and self._burn_in_shader is None and not getattr(getattr(rl, "cpu", None), "software", False):
         self._burn_in_shader = rl.load_shader_from_memory(BURN_IN_VERTEX_SHADER, BURN_IN_FRAGMENT_SHADER)
 
@@ -704,6 +708,54 @@ class GuiApplication:
   def last_mouse_event(self) -> MouseEvent:
     return self._last_mouse_event
 
+  def _draw_widgets(self) -> None:
+    for prepare in tuple(self._render_prepare):
+      prepare()
+
+    if self._render_texture:
+      rl.begin_texture_mode(self._render_texture)
+      rl.clear_background(rl.BLACK)
+    else:
+      rl.begin_drawing()
+      rl.clear_background(rl.BLACK)
+
+    if self._scale != 1.0:
+      rl.rl_push_matrix()
+      rl.rl_scalef(self._scale, self._scale, 1.0)
+
+    # Allow a Widget to still run a function regardless of the stack depth
+    for tick in self._nav_stack_ticks:
+      tick()
+
+    # Only render top widgets, and none under one covering the screen
+    widgets = self._nav_stack[-self._nav_stack_widgets_to_render:]
+    if widgets and widgets[-1].covers_screen:
+      widgets = widgets[-1:]
+    for widget in widgets:
+      self._rendering_widget = widget
+      widget.render(rl.Rectangle(0, 0, self.width, self.height))
+    self._rendering_widget = None
+    if getattr(self, "disabled_notice", None) is not None:
+      from openpilot.starpilot.ui.disabled_feedback import draw
+      draw(self)
+
+  def _broken(self, error: Exception, after_present: Callable[[], None] | None) -> None:
+    """This picture could not be drawn. While driving the last one stays, then a plain one, and the next one is tried."""
+    if PC and not CARRY_ON:
+      raise error  # whoever works on it wants to see it
+    self._rendering_widget = None
+    due = self._carry_on.failed(error)
+    carry_on.tidy()
+    if due and self._should_render:
+      rl.begin_drawing()
+      carry_on.plain(self._scaled_width, self._scaled_height, self._fonts.get(FontWeight.BOLD))
+      rl.end_drawing()
+      self._carry_on.presented()
+      if after_present is not None:
+        after_present()
+    else:
+      time.sleep(1 / self._target_fps)
+
   def render(self, before_frame: Callable[[], None] | None = None, *, after_present: Callable[[], None] | None = None):
     try:
       if self._profile_render_frames > 0:
@@ -713,6 +765,7 @@ class GuiApplication:
         self._render_profiler.enable()
 
       while not (self._window_close_requested or rl.window_should_close()):
+        pulse.beat()
         if self._frame % self._target_fps == 0:
           multilang.refresh_language()
         frame_start = time.monotonic()
@@ -737,8 +790,13 @@ class GuiApplication:
           if mouse_event.left_pressed:
             put_away.screen.tap()
 
-        if before_frame is not None:
-          before_frame()
+        try:
+          if before_frame is not None:
+            before_frame()
+        except Exception as error:
+          self._broken(error, after_present)
+          yield False, 0.0, 0.0
+          continue
 
         # Skip rendering when screen is off
         if not self._should_render:
@@ -753,35 +811,13 @@ class GuiApplication:
           yield False, 0.0, 0.0
           continue
 
-        for prepare in tuple(self._render_prepare):
-          prepare()
-
-        if self._render_texture:
-          rl.begin_texture_mode(self._render_texture)
-          rl.clear_background(rl.BLACK)
-        else:
-          rl.begin_drawing()
-          rl.clear_background(rl.BLACK)
-
-        if self._scale != 1.0:
-          rl.rl_push_matrix()
-          rl.rl_scalef(self._scale, self._scale, 1.0)
-
-        # Allow a Widget to still run a function regardless of the stack depth
-        for tick in self._nav_stack_ticks:
-          tick()
-
-        # Only render top widgets, and none under one covering the screen
-        widgets = self._nav_stack[-self._nav_stack_widgets_to_render:]
-        if widgets and widgets[-1].covers_screen:
-          widgets = widgets[-1:]
-        for widget in widgets:
-          self._rendering_widget = widget
-          widget.render(rl.Rectangle(0, 0, self.width, self.height))
-        self._rendering_widget = None
-        if getattr(self, "disabled_notice", None) is not None:
-          from openpilot.starpilot.ui.disabled_feedback import draw
-          draw(self)
+        try:
+          self._draw_widgets()
+        except Exception as error:
+          self._broken(error, after_present)
+          yield False, 0.0, 0.0
+          continue
+        self._carry_on.good()
 
         frame_time = rl.get_frame_time()
         cpu_time = time.monotonic() - frame_start
@@ -833,6 +869,7 @@ class GuiApplication:
           self._draw_grid()
 
         rl.end_drawing()
+        self._carry_on.presented()
         if after_present is not None:
           after_present()
         if collect_timing:
@@ -982,6 +1019,8 @@ class GuiApplication:
       if log_level == rl.TraceLogLevel.LOG_ERROR:
         cloudlog.error(f"raylib: {text_str}")
       elif log_level == rl.TraceLogLevel.LOG_WARNING:
+        if (carry := getattr(self, "_carry_on", None)) is not None:
+          carry.heard(text_str)
         cloudlog.warning(f"raylib: {text_str}")
       elif log_level == rl.TraceLogLevel.LOG_INFO:
         cloudlog.info(f"raylib: {text_str}")

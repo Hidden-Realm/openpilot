@@ -173,9 +173,9 @@ procs = [
   PythonProcess("sensord", "openpilot.system.sensord.sensord", sensord_run, enabled=not PC, restart_on_exit=True),
   PythonProcess("sentry_motion", "openpilot.starpilot.sentry_mode.runtime", sentry_motion, enabled=not PC),
   PythonProcess("vasm_monitor", "openpilot.starpilot.spot_monitor.runtime", vasm_monitor, enabled=not PC),
-  PythonProcess("ui", "openpilot.selfdrive.ui.ui", always_run, restart_on_exit=True),
+  PythonProcess("ui", "openpilot.selfdrive.ui.ui", always_run, restart_on_exit=True, longest_pause=2.0),
   PythonProcess("navigationd", "openpilot.starpilot.navigation.runtime", always_run),
-  PythonProcess("navtilesd", "openpilot.starpilot.navigation.navtilesd", always_run, enabled=platform.system() == "Linux"),
+  PythonProcess("navtilesd", "openpilot.starpilot.navigation.navtilesd", always_run, enabled=platform.system() == "Linux", restart_on_exit=True),
   PythonProcess("galaxy", "openpilot.starpilot.galaxy.managed", galaxy_local),
   PythonProcess(
     "galaxy_phone",

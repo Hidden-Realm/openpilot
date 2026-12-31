@@ -12,6 +12,7 @@ from openpilot.selfdrive.ui.layouts.main import MainLayout
 from openpilot.selfdrive.ui.mici.layouts.main import MiciMainLayout
 from openpilot.selfdrive.ui.ui_state import device, ui_state
 from openpilot.starpilot.ui.presentation import Profile
+from openpilot.starpilot.ui import pulse
 from openpilot.starpilot.ui.startup import select_ui
 from openpilot.starpilot.ui.wheel_input import poll_screen_off_wheel
 
@@ -55,7 +56,11 @@ def main():
   else:
     config_realtime_process(0, Priority.UI)
 
-  selection = select_ui(Profile.LARGE if BIG_UI else Profile.COMPACT, os.environ)
+  pulse.tell_where_it_hangs()
+  environment = dict(os.environ)
+  if pulse.often():
+    environment["STARPILOT_UI"] = "upstream"  # StarPilot's went off again and again
+  selection = select_ui(Profile.LARGE if BIG_UI else Profile.COMPACT, environment)
   print(f"UI: {'StarPilot' if selection.custom else 'upstream'} selected ({selection.reason})", file=sys.stderr, flush=True)
   star_ui = selection.custom
   gui_app.init_window("UI")

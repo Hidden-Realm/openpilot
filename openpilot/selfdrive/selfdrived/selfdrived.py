@@ -26,6 +26,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.common.gps import get_gps_location_service
 from openpilot.starpilot.car.honda.hands_on import ALERT_TYPE as HANDS_ON_ALERT, hands_on_alert
 from openpilot.starpilot.car.honda.not_engaged import ALERT_TYPE as NOT_ENGAGED_ALERT, NotEngaged
+from openpilot.starpilot.car.honda.refusal import selfdrive_state
 from openpilot.starpilot.car.honda.steer_limit import IntegraSteerLimit
 from openpilot.starpilot.gps.source import observation as gps_observation
 
@@ -272,6 +273,7 @@ class SelfdriveD:
     self.last_steering_pressed_frame = 0
     self.integra_steer_limit = IntegraSteerLimit(self.CP)
     self.not_engaged = NotEngaged(self.CP, self.aol_settings)
+    self.not_engaged.state = lambda: selfdrive_state(self)
     self.hkg_angle_steering = bool(self.CP.brand == 'hyundai' and not self.CP.notCar and
       self.CP.steerControlType == car.CarParams.SteerControlType.angle and
       self.CP.flags & HyundaiFlags.CANFD and self.CP.flags & HyundaiFlags.CANFD_ANGLE_STEERING)

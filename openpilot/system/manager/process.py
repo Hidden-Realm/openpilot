@@ -14,10 +14,12 @@ from opendbc.car.structs import car
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
+from openpilot.starpilot.system.first_to_go import offer_named
 from openpilot.system import sentry
 
 
 def launcher(proc: str, name: str) -> None:
+  offer_named(name)
   sentry.init()
   sentry.set_tag("daemon", name)
   try:
@@ -44,6 +46,7 @@ def launcher(proc: str, name: str) -> None:
 
 
 def nativelauncher(pargs: list[str], cwd: str, name: str) -> None:
+  offer_named(name)
   os.environ['MANAGER_DAEMON'] = name
 
   # exec the process
@@ -161,7 +164,7 @@ class NativeProcess(ManagerProcess):
 
 
 class PythonProcess(ManagerProcess):
-  def __init__(self, name, module, should_run, enabled=True, sigkill=False, restart_on_exit=False):
+  def __init__(self, name, module, should_run, enabled=True, sigkill=False, restart_on_exit=False, longest_pause=30.0):
     self.name = name
     self.module = module
     self.should_run = should_run
@@ -169,6 +172,7 @@ class PythonProcess(ManagerProcess):
     self.sigkill = sigkill
     self.launcher = launcher
     self.restart_on_exit = restart_on_exit
+    self.longest_pause = longest_pause
     self.restart_failures = 0
     self.restart_at = 0.0
     self.started_at = 0.0
@@ -183,7 +187,7 @@ class PythonProcess(ManagerProcess):
       return True
     if self.restart_at == 0.0:
       self.restart_failures = min(self.restart_failures + 1, 6)
-      self.restart_at = now + min(2 ** (self.restart_failures - 1), 30)
+      self.restart_at = now + min(2 ** (self.restart_failures - 1), self.longest_pause)
       cloudlog.warning(f"{self.name} exited with {self.proc.exitcode}; restarting in {self.restart_at - now:.0f}s")
     if now < self.restart_at:
       return False

@@ -24,6 +24,7 @@ The page never answers on mobile data, the internet or the car's own network.
 
 | Button | What it is |
 | --- | --- |
+| Trouble report | At the top of the page: each time lane keep or cruise was refused or the comma's screen went dark, with what was known at that moment. Cleaned like the small log, and also in it |
 | Small log | The most telling logs in at most 24 MB, cleaned so that they can be posted in public. Works while driving too |
 | Side by side | Road camera on the left, 3D view on the right, one video |
 | Road, Wide, Cabin video | The full recording in original quality, all minutes joined |

@@ -6,13 +6,15 @@ This decides nothing about steering; it only looks and tells.
 """
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections import deque
+from collections.abc import Callable, Iterable
 
 from opendbc.car.structs import car
 from openpilot.cereal import log
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.selfdrived.events import Alert, ET, EVENT_NAME, Priority
 from openpilot.starpilot.aol.intent import AOL_TOGGLE
+from openpilot.starpilot import trouble
 from openpilot.starpilot.car.honda.aol import manual_integra
 
 ALERT_TYPE = 'integraNotEngaged/warning'
@@ -20,6 +22,8 @@ RED_TYPE = 'cruiseDisabled/userDisable'
 WAIT = 1.0  # s in which a button may still do what it should
 SHOWN = 6.0  # s
 MOVING = 2.0  # m/s; nothing steers at a standstill
+ANSWER = 0.7  # s in which the car turns its cruise on once the button is let go. It takes 0.04.
+STEPS = 24  # of what happened last, kept to explain what then did not
 
 Name = log.OnroadEvent.EventName
 CRUISE_BUTTONS = ('setCruise', 'decelCruise', 'resumeCruise', 'accelCruise')  # by name: the messages' own values do not work in a set
@@ -28,7 +32,8 @@ PASSING = (Name.buttonCancel, Name.wrongCarMode, Name.selfdriveInitializing)
 # They keep cruise from starting but not lane keep.
 ONLY_CRUISE = (Name.pedalPressed, Name.seatbeltNotLatched, Name.doorOpen, Name.resumeBlocked, Name.belowEngageSpeed, Name.parkBrake,
                Name.radarFault, Name.radarTempUnavailable)
-GENERIC = 'openpilot unavailable'
+GENERIC = ('openpilot unavailable', 'take control immediately')
+CAR_TITLE = 'Cruise Is Still Off'
 
 
 def said(rule, args) -> str:
@@ -37,14 +42,16 @@ def said(rule, args) -> str:
     alert = rule if isinstance(rule, Alert) else rule(*args)
   except Exception:
     return ''
-  return ': '.join(text for text in (alert.alert_text_1, alert.alert_text_2) if text and text.lower() != GENERIC)
+  return ': '.join(text for text in (alert.alert_text_1, alert.alert_text_2) if text and text.lower() not in GENERIC)
 
 
 def reasons(events, args, *, lane: bool) -> list[str]:
   """What stands in the way now, in words."""
   found = []
   for name in events.names:
-    rule = events.event_rules.get(name, {}).get(ET.NO_ENTRY)
+    rules = events.event_rules.get(name, {})
+    # what makes steering stop also keeps it from starting, and not all of it has words for that
+    rule = rules.get(ET.NO_ENTRY) or rules.get(ET.SOFT_DISABLE)
     if rule is None or name in PASSING or lane and name in ONLY_CRUISE:
       continue
     text = said(rule, args) or str(EVENT_NAME.get(name, name))
@@ -68,20 +75,66 @@ class NotEngaged:
     self._cruise_came = False
     self._until = 0.0
     self._alert: Alert | None = None
+    self._pressed_off: float | None = None  # when the cruise button was used while cruise was off
+    self._held = False
+    self._main_was_off = False  # already before this moment: the press that turns cruise off is not one that asks for it
+    self._presses = 0  # of it, without an answer
+    self._past: deque[tuple[float, str]] = deque(maxlen=STEPS)
+    self._seen: tuple | None = None
+    self.state: Callable[[], dict] = dict  # what else is worth keeping when something was refused
 
   def update(self, CP, CS, samples: Iterable, *, intent, lateral_active: bool, enabled: bool, events, args, now: float) -> Alert | None:
     if not self.enabled:
       return None
     pressed = {str(event.type) for sample in (samples or (CS,)) for event in sample.buttonEvents}
     self._wish(CS, pressed, intent, now)
+    self._main_was_off &= not CS.cruiseState.available
     if 'mainCruise' in pressed:
       self._pressed_main = now
       self._missing, self._told_lane, self._asked = None, False, None
+    self._follow(CS, pressed, lateral_active, enabled, events, now)
     self._lane(CS, lateral_active, events, args, now)
     self._cruise(CP, CS, pressed, enabled, events, args, now)
-    if lateral_active and (enabled or self._asked is None and not self._about_cruise) or now >= self._until or not CS.cruiseState.available:
+    self._main_button(CS, samples, now)
+    if (lateral_active and (enabled or self._asked is None and not self._about_cruise) or now >= self._until or
+        CS.cruiseState.available == self._about_the_car):
       self._alert = None
     return self._alert
+
+  def _follow(self, CS, pressed: set, lateral_active: bool, enabled: bool, events, now: float) -> None:
+    """The last steps before a refusal tell more than the refusal."""
+    seen = (bool(CS.cruiseState.available), bool(CS.cruiseState.enabled), bool(lateral_active), bool(enabled), bool(CS.canValid),
+            bool(CS.accFaulted), bool(CS.steerFaultTemporary or CS.steerFaultPermanent))
+    if pressed:
+      self._past.append((now, 'button ' + ' '.join(sorted(pressed))))
+    if seen != self._seen:
+      names = ('main', 'cruise', 'steers', 'engaged', 'can', 'cruise fault', 'steering fault')
+      before = self._seen or (None,) * len(seen)
+      self._past.append((now, ', '.join(f'{name} {"on" if new else "off"}' for name, old, new in zip(names, before, seen, strict=True) if old != new)))
+      self._seen = seen
+
+  def _main_button(self, CS, samples: Iterable, now: float) -> None:
+    """The car itself turns its cruise on. When it does not, nothing that openpilot could start has begun."""
+    if CS.cruiseState.available:
+      self._pressed_off, self._held, self._presses = None, False, 0
+      return
+    for sample in (samples or (CS,)):
+      for event in sample.buttonEvents:
+        if str(event.type) != 'mainCruise':
+          continue
+        if event.pressed and self._main_was_off:
+          self._held, self._pressed_off = True, now
+        elif not event.pressed:
+          self._held = False
+          if self._pressed_off is not None:
+            self._pressed_off = now
+    self._main_was_off = True
+    if self._pressed_off is not None and not self._held and now - self._pressed_off >= ANSWER:
+      self._pressed_off = None
+      self._presses += 1
+      why = 'The car reports a cruise fault' if CS.accFaulted else 'openpilot gets no messages from the car' if not CS.canValid else \
+            'The car did not turn it on. Press it again' if self._presses == 1 else 'The car keeps it off. Restart the car once stopped'
+      self._tell(CAR_TITLE, [why], now)
 
   def calm(self, alerts: list[Alert], CS, now: float) -> list[Alert]:
     """The driver's own press of the cruise button needs no alarm, and one would cover what comes after it for four seconds."""
@@ -100,6 +153,10 @@ class NotEngaged:
   @property
   def _about_cruise(self) -> bool:
     return self._alert is not None and self._alert.alert_text_1 == 'Cruise Did Not Start'
+
+  @property
+  def _about_the_car(self) -> bool:
+    return self._alert is not None and self._alert.alert_text_1 == CAR_TITLE
 
   def _wish(self, CS, pressed: set, intent, now: float) -> None:
     settings, main = self.settings, bool(CS.cruiseState.available)
@@ -151,7 +208,12 @@ class NotEngaged:
       self._tell('Cruise Did Not Start', why, now)
 
   def _tell(self, title: str, why: list[str], now: float) -> None:
-    cloudlog.event('integra_not_engaged', what=title, why=why)
+    try:
+      more = self.state()
+    except Exception as error:  # what is told must not depend on what is kept
+      cloudlog.exception('integra_not_engaged')
+      more = {'state': repr(error)}
+    trouble.note(title, why=why, before=[f'{now - when:.2f} s: {step}' for when, step in self._past], **more)
     self._alert = Alert(title, why[0], log.SelfdriveState.AlertStatus.userPrompt, log.SelfdriveState.AlertSize.mid, Priority.HIGH,
                         car.CarControl.HUDControl.VisualAlert.none, log.SelfdriveState.AudibleAlert.prompt, .1)
     self._alert.alert_type, self._alert.event_type = ALERT_TYPE, ET.PERMANENT

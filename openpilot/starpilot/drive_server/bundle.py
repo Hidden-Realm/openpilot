@@ -13,6 +13,7 @@ import threading
 import time
 import zipfile
 
+from openpilot.starpilot import trouble
 from openpilot.starpilot.drive_server import cleaned, drives, places
 from openpilot.starpilot.drive_server.packed import Item
 
@@ -107,6 +108,25 @@ def about(drive: drives.Drive) -> dict:
   return told
 
 
+def trouble_report() -> str:
+  """What went wrong lately, newest first: lane keep that was refused, the comma's screen, and the errors of programs."""
+  from openpilot.common.hardware.hw import Paths
+
+  found = [json.dumps(entry, default=str) for entry in reversed(trouble.lines(400))]
+  reports = sorted((path for path in (Path(Paths.log_root()) / "crash").glob("*.log") if not path.is_symlink()), reverse=True)[:12]
+  for path in reports:
+    try:
+      found.append(f"{path.stem}\n{path.read_text(errors='replace')[-6000:]}")
+    except OSError:
+      continue
+  try:
+    from openpilot.common.version import get_build_metadata
+    build = get_build_metadata().openpilot.git_commit
+  except Exception as error:
+    build = str(error)
+  return cleaned.text(f"Made {time.strftime('%Y-%m-%d %H:%M:%S')}, version {build}\n\n" + ("\n\n".join(found) or "Nothing went wrong.") + "\n")
+
+
 def _wanted(drive: drives.Drive) -> list[tuple[str, Path]]:
   """The most telling first."""
   logs = drives.system_logs(drive)
@@ -137,6 +157,7 @@ def quick(drive: drives.Drive) -> Path:
           archive.writestr(f"{drive.route}/{name}", cleaned.file(path), zipfile.ZIP_STORED if packed else None)
         except (OSError, ValueError, MemoryError):
           left_out.append(name)
+      archive.writestr(f"{drive.route}/trouble_report.txt", trouble_report())
       archive.writestr(f"{drive.route}/about.json", cleaned.text(json.dumps({**about(drive), "left_out": left_out}, indent=1, default=str)))
     os.replace(part, result)
   return result

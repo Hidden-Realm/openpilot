@@ -110,6 +110,7 @@ class Car(VehicleKeepalive):
   CP: car.CarParams
   controller_cruise_sock = None
   aol_process_fault_context = None
+  lane_keep_let_go = None
   curve_replay = False
   car_params_published = False
 
@@ -524,6 +525,10 @@ class Car(VehicleKeepalive):
     put_cache(self.params, "CarParamsPersistent", self.CP)
 
     self.controller_cruise_consumer = CruiseActionConsumer()
+    from openpilot.starpilot.car.honda.aol import manual_integra
+    if self.aol_card_intent is not None and manual_integra(self.CP):
+      from openpilot.starpilot.car.honda.refusal import LetGo
+      self.lane_keep_let_go = LetGo()
     self.controller_aol_owner = ModeActionOwner() if self.aol_card_intent is not None else None
     self.controller_cruise_sock = (messaging.sub_sock('slcAction', conflate=False)
                                   if self.controller_aol_owner is not None or cruise_action_eligible(self.CP) else None)
@@ -851,6 +856,8 @@ class Car(VehicleKeepalive):
       self.aol_card_intent.update(CS, consumed_buttons=consumed_buttons, fault_active=fault_active, now_ns=now_ns, native_rejection_ns=rejection_ns,
                                   standard_enabled=(host_enabled if getattr(self.aol_card_intent, 'observe_stock_engagement', False)
                                                     else host_control_enabled))
+      if self.lane_keep_let_go is not None:
+        self.lane_keep_let_go.update(self.aol_card_intent, self.aol_transport_feedback, CS)
       # AOL activity cannot prove ordinary engagement.
       engagement_ns = int(self.sm.logMonoTime.get('selfdriveState', 0))
       engagement_seen = self.sm.seen.get('selfdriveState', False)

@@ -259,6 +259,16 @@ def test_the_small_log_fits_a_message_and_says_what_is_missing(ask, disk, monkey
   assert "mapbox" not in text and "token" not in text and "password" not in text
 
 
+def test_the_trouble_report_needs_no_parked_car_and_names_nobody(ask, monkeypatch, tmp_path):
+  from openpilot.starpilot import trouble
+  monkeypatch.setattr(trouble, "starpilot_storage_root", lambda: tmp_path)
+  trouble.write(trouble.entry("Lane Keep Is Off", why=["Big Model Loading"], place="latitude: 47.123456, longitude: 8.123456"))
+  trouble.write(trouble.entry("Screen went off", code=-9))
+  text = ask("/trouble")[1].decode()
+  assert text.index("Screen went off") < text.index("Big Model Loading")  # the newest first
+  assert "47.123456" not in text
+
+
 def test_an_archive_is_a_plain_zip_whatever_its_size(tmp_path):
   items = []
   for number in range(5):

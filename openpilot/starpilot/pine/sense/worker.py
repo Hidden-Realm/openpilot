@@ -20,6 +20,8 @@ import time
 
 import numpy as np
 
+from openpilot.starpilot.system import first_to_go
+
 CORE = 7
 MODEL_X = 192.0 * (np.arange(33) / 32.0) ** 2
 PAINT_EVERY = 0.2  # s
@@ -555,6 +557,7 @@ def _mount(sm, known, camera, narrow, wide) -> dict:
 
 
 def main() -> None:
+  first_to_go.offer(first_to_go.PINE)
   _settle_in()
   sock = socket.socket(fileno=int(sys.argv[1]))
   try:
