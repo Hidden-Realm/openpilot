@@ -21,7 +21,7 @@ from opendbc.car.honda.interface import CarInterface
 from opendbc.car.honda.lane_path import MUX_CYCLE
 from opendbc.car.honda.values import CAR, DBC
 from opendbc.safety.tests.libsafety import libsafety_py
-from openpilot.cereal import messaging
+from openpilot.cereal import log, messaging
 from openpilot.common.params import Params
 from openpilot.common.prefix import OpenpilotPrefix
 from openpilot.selfdrive.car.card import Car
@@ -136,7 +136,8 @@ class TestManualIntegraCaller(unittest.TestCase):
         out.append(self.packers[bus].make_can_msg(name, parser.bus, wanted.get(name, {}) if bus == Bus.pt else camera.get(name, {})))
     return out
 
-  def drive(self, alpha=False, extra_fault=0, script=None, ticks=220, cluster=False):
+  def drive(self, alpha=False, extra_fault=0, script=None, ticks=220, cluster=False, kept_fault=None):
+    """``kept_fault`` is a panda diagnostic, by name, and the tick from which the panda reports it for good."""
     safety = libsafety_py.libsafety
     rows = []
     with (OpenpilotPrefix(), patch('opendbc.car.honda.interface.disable_ecu', return_value=True),
@@ -179,6 +180,9 @@ class TestManualIntegraCaller(unittest.TestCase):
           state.safetyModel, state.safetyParam, state.alternativeExperience = cp.safetyConfigs[0].safetyModel, word, 32
           state.ignitionLine = True
           state.faults = ['interruptRateCan2'] + (['relayMalfunction'] if extra_fault else [])
+          if kept_fault is not None and tick >= kept_fault[1]:
+            state.faults = [str(fault) for fault in state.faults] + [kept_fault[0]]
+            pandad.reported_diagnostic_mask |= 1 << log.PandaState.FaultType.schema.enumerants[kept_fault[0]]
           state.controlsAllowed = bool(safety.get_controls_allowed())
           state.safetyRxChecksInvalid = not bool(safety.safety_config_valid()) if tick > 5 else False
           device = messaging.new_message('deviceState', valid=True, logMonoTime=now)
@@ -311,6 +315,30 @@ class TestManualIntegraCaller(unittest.TestCase):
     self.assertTrue(rows[255].lat and not rows[255].enabled, rows[255])
     self.assertFalse(rows[290].lat or rows[290].permission, rows[290])
     self.assertTrue(rows[335].lat and not rows[335].enabled, rows[335])
+
+  def test_the_cruise_button_works_again_after_a_short_trouble_at_any_speed(self):
+    # Below the cruise minimum one refused moment used to hold lane keep back until the comma was restarted.
+    for kph in (12., 20., 33., 70.):
+      for off in (320, 400):  # soon after it, and later
+        with self.subTest(kph=kph, off=off):
+          rows = self.drive(ticks=700, script=lambda t, v=kph, o=off: {
+            'main': int(40 <= t < o or t >= o + 30), 'kph': v, 'eps': 5 if 200 <= t < 230 else 0})
+          self.assertTrue(rows[195].lat, rows[195])
+          self.assertFalse(any(row.lat for row in rows[205:230]))
+          self.assertFalse(any(row.lat for row in rows[off + 2:off + 30]))
+          self.assertTrue(all(row.lat and row.permission & 1 for row in rows[off + 60:]), rows[off + 60])
+          self.assertFalse([row for row in rows[off + 30:] if 'Lane Keep Is Off' in row.alert])
+
+  def test_a_kept_panda_diagnostic_does_not_end_or_hold_back_lane_keep(self):
+    def script(tick):
+      return {'main': int(40 <= tick < 300 or tick >= 340)}
+    for name in ('timer', 'interruptRateSoundDma', 'interruptRateCan1', 'registerDivergent'):
+      with self.subTest(name):
+        rows = self.drive(script=script, ticks=460, kept_fault=(name, 200))
+        self.assertTrue(all(row.lat for row in (*rows[60:295], *rows[370:])))
+    rows = self.drive(script=script, ticks=700, kept_fault=('selfTestRam', 200))
+    self.assertFalse(any(row.lat or row.permission for row in rows[210:]))
+    self.assertIn(('Lane Keep Is Off', 'Safety chip fault: selfTestRam. Restart the comma'), {(row.alert, row.alert_detail) for row in rows})
 
   def test_lane_keep_returns_after_takeover(self):
     # Hard steering makes this EPS refuse torque (NO_TORQUE_ALERT_1). Drive logs show it at about 3000 driver torque.

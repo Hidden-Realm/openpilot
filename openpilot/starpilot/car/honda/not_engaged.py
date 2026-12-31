@@ -14,6 +14,7 @@ from openpilot.cereal import log
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.selfdrived.events import Alert, ET, EVENT_NAME, Priority
 from openpilot.starpilot.aol.intent import AOL_TOGGLE
+from openpilot.starpilot.aol.panda_faults import blocking_fault_list
 from openpilot.starpilot import trouble
 from openpilot.starpilot.car.honda.aol import manual_integra
 
@@ -45,6 +46,16 @@ def said(rule, args) -> str:
   return ': '.join(text for text in (alert.alert_text_1, alert.alert_text_2) if text and text.lower() not in GENERIC)
 
 
+def mismatch(CP, sm) -> str:
+  """'Controls Mismatch' stands for several things, and only one of them needs a restart."""
+  for panda in sm['pandaStates']:
+    if blocking_fault_list(panda.faults, CP):
+      return f"Safety chip fault: {', '.join(str(fault) for fault in panda.faults if blocking_fault_list([fault], CP))}. Restart the comma"
+    if panda.safetyRxChecksInvalid:
+      return 'Messages from the car are missing'
+  return ''
+
+
 def reasons(events, args, *, lane: bool) -> list[str]:
   """What stands in the way now, in words."""
   found = []
@@ -54,7 +65,13 @@ def reasons(events, args, *, lane: bool) -> list[str]:
     rule = rules.get(ET.NO_ENTRY) or rules.get(ET.SOFT_DISABLE)
     if rule is None or name in PASSING or lane and name in ONLY_CRUISE:
       continue
-    text = said(rule, args) or str(EVENT_NAME.get(name, name))
+    text = ''
+    if name == Name.controlsMismatch:
+      try:
+        text = mismatch(args[0], args[2])
+      except Exception:
+        cloudlog.exception('integra_mismatch')
+    text = text or said(rule, args) or str(EVENT_NAME.get(name, name))
     if text not in found:
       found.append(text)
   return found
@@ -161,7 +178,7 @@ class NotEngaged:
   def _wish(self, CS, pressed: set, intent, now: float) -> None:
     settings, main = self.settings, bool(CS.cruiseState.available)
     if settings is None or not settings.enabled or not main:
-      self._wished = self._latched = False
+      self._wished = self._latched = self._told_lane = False
     else:
       if 'lkas' in pressed or 'cancel' in pressed and AOL_TOGGLE in settings.cancel_actions:
         self._toggled = now

@@ -1606,6 +1606,11 @@ class TransportPauseFeedback(HondaTransportPause):
       if self._event_first_retention(sm, cp, axis, stamp, now_ns, latched=latched, signature=signature, native=native):
         return False
       current = bool(current and (transport_healthy or cancel_native is not None))
+      if brand == 'honda' and current and not baseline and not latched and reason == 'none':
+        # Below the cruise minimum, or with cruise off, selfdrived acknowledges nothing while nothing is asked for. Waiting
+        # for that kept one short trouble for good: no press of the cruise button was taken until the comma restarted.
+        from openpilot.starpilot.car.honda.aol import idle_and_healthy
+        baseline = idle_and_healthy(cp, cs, native, signature[9:13])
       if current and baseline and not latched:
         # Healthy idle ends cold MAIN recovery.
         self.cold_main_wait_ns = 0

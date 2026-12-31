@@ -78,7 +78,7 @@ def test_other_honda_configurations_cannot_borrow_exception(mutation):
     cp = honda(CAR.HONDA_CIVIC)
   else:
     cp.carFingerprint = 'UNKNOWN HONDA'
-  assert blocking_fault_mask(1 << 3, cp)
+  assert blocking_fault_mask(1 << 3, cp) and blocking_fault_mask(1 << 29, cp)
   assert blocking_fault_list([log.PandaState.FaultType.interruptRateCan2], cp)
 
 
@@ -156,12 +156,25 @@ def manual_integra(alpha=False):
 
 @pytest.mark.parametrize('alpha', (False, True))
 @pytest.mark.parametrize('fault,value', tuple(log.PandaState.FaultType.schema.enumerants.items()))
-def test_hand_selected_manual_integra_only_allows_can2(alpha, fault, value):
+def test_manual_integra_is_only_stopped_by_faults_of_the_relay_or_the_chip_itself(alpha, fault, value):
+  # The panda keeps them until it restarts: one that was late once would keep lane keep off until the comma is power cycled.
   cp = manual_integra(alpha)
-  blocks = fault != 'interruptRateCan2'
+  blocks = fault in ('relayMalfunction', 'selfTestCpu', 'selfTestRam', 'selfTestFlash', 'ecc', 'mpu')
   assert blocking_fault_mask(1 << value, cp) == blocks
   assert blocking_fault_mask((1 << value) | (1 << 3), cp) == blocks
   assert blocking_fault_list([value], cp) == blocks
+
+
+def test_manual_integra_is_stopped_by_faults_without_a_name():
+  cp = manual_integra()
+  for bit in (30, 31):
+    assert blocking_fault_mask(1 << bit, cp) and blocking_fault_list([bit], cp)
+  assert blocking_fault_list([-1], cp) and blocking_fault_list(['timer'], cp) and blocking_fault_list([None], cp)
+  states = log.Event.new_message().init('pandaStates', 1)
+  states[0].faults = ['timer', 'interruptRateSoundDma']
+  assert not blocking_fault_list(states[0].as_reader().faults, cp)
+  states[0].faults = ['timer', 'relayMalfunction']
+  assert blocking_fault_list(states[0].as_reader().faults, cp)
 
 
 @pytest.mark.parametrize('mutation', ('automatic', 'unmarked', 'dashcam', 'passive', 'extra_panda', 'wrong_word', 'other_car'))
@@ -185,4 +198,4 @@ def test_manual_integra_exception_is_not_borrowed(mutation):
     cp.safetyConfigs[0].safetyParam = 8
   else:
     cp.carFingerprint = CAR.HONDA_CIVIC_2022
-  assert blocking_fault_mask(1 << 3, cp)
+  assert blocking_fault_mask(1 << 3, cp) and blocking_fault_mask(1 << 29, cp)

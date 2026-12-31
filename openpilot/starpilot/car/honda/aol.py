@@ -82,6 +82,17 @@ def manual_integra(cp) -> bool:
               qualified_stock(cp, marked_only=True))
 
 
+def idle_and_healthy(cp, cs, native, axes) -> bool:
+  """Whether the manual Integra's lane keep is off, with everything it needs in order: what went wrong before is over.
+
+  ``native`` is the panda's current answer, checked for its faults, configuration and messages; ``axes`` is what
+  selfdrived asks for and gets, steering and cruise. This permits nothing: a new press does, and only with the panda's consent.
+  """
+  return bool(manual_integra(cp) and native is not None and native.pandaInventory and not any(axes) and
+              not native.requestedLateral and not native.lateralAllowed and
+              not native.requestedLongitudinal and not native.longitudinalAllowed and not cs.accFaulted)
+
+
 def parked_arm_allowed(cp, cs) -> bool:
   """Let the cruise button arm lane keep while stopped with the parking brake on; nothing steers at standstill."""
   return manual_integra(cp) and cs.canValid and not cs.canTimeout and cs.standstill

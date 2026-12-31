@@ -763,8 +763,10 @@ class Car(VehicleKeepalive):
           getattr(self.aol_card_intent, 'reverse_pause', False))))
       fault_active = True if transport_reset else None
       event_ns = int(self.sm.logMonoTime['onroadEvents'])
+      # They are only sent when they change: a fault that is over must not hold back the next press until they are repeated.
+      fault_over = bool(self.lane_keep_let_go is not None and not transport_reset and self.aol_card_intent._fault_inhibit)
       if (getattr(self.aol_card_intent, 'requires_fault_observation', self.aol_card_intent.explicit_latch) and
-          self.sm.updated['onroadEvents'] and
+          (self.sm.updated['onroadEvents'] or fault_over) and
           self.sm.valid['onroadEvents'] and 0 < event_ns <= now_ns and now_ns - event_ns <= 1_500_000_000):
         # Reuse only this call's healthy observation; fault/physical paths reobserve.
         reuse_transport = rivian_brake_retained or bool(not transport_reset and not cancel_source_ns and not brake_source_ns and
