@@ -72,8 +72,10 @@ class Memory:
   _clock: float = 0.0
   _poor: float = 0.0
 
-  def update(self, strips: np.ndarray, worth: float, place: tuple[float, float, float], dt: float, jumped: bool = False) -> None:
-    """``strips`` is the road as drawn now and ``worth`` how much of it is seen; ``place`` is x, y and heading of the car on the ground."""
+  def update(self, strips: np.ndarray, worth: float, place: tuple[float, float, float], dt: float, jumped: bool = False,
+             closed=None) -> None:
+    """``strips`` is the road as drawn now and ``worth`` how much of it is seen; ``place`` is x, y and heading of the car on the ground.
+    ``closed(x, y)`` tells whether there is a wall across a road along these points."""
     self._clock += dt
     best = max(self._looks, key=lambda look: look.worth - 0.06 * (self._clock - look.at), default=None)
     if best is not None and best.worth >= WORTH:
@@ -89,6 +91,9 @@ class Memory:
       self._follow(item, worth, place, dt)
       if worth >= WORTH * LOST and self._branches(item, strips[ROW_ROAD]):
         item.replaced = True
+      if closed is not None and len(item.line):
+        c, s, x, y = item.scene.place
+        item.replaced = item.replaced or closed(c * item.line[:, 0] - s * item.line[:, 1] + x, s * item.line[:, 0] + c * item.line[:, 1] + y)
       self._yield(item, strips, dt)
     self.kept = [item for item in self.kept if item.fade > 0.02]
 

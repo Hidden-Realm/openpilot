@@ -615,6 +615,14 @@ def wall():
   return b.build()
 
 
+def panel():
+  """One meter of a wall or whatever else closes a way off, low enough to look over."""
+  b = Builder()
+  b.box((0, 0, 0.55), (0.14, 1.01, 1.10), (0.30, 0.33, 0.38), MATTE)
+  b.box((0, 0, 1.12), (0.18, 1.01, 0.05), (0.62, 0.67, 0.74), MATTE)
+  return b.build()
+
+
 def text_plate(b, text, center, size, color, *, tracking=0.0, squeeze=1.0):
   """Flat lettering traced from a bold sans font, facing -x (toward the driver)."""
   import cv2
@@ -729,7 +737,7 @@ def main():
     "vehicle": build_car(crossover(), faces=int(7000 * scale), step=step),
     "van": build_car(van()[0], faces=int(5500 * scale), step=step, more=van()[1]),
     "pickup": build_car(pickup()[0], faces=int(6500 * scale), step=step, more=pickup()[1]),
-    "truck": truck(), "bus": bus(), "motorcycle": motorcycle(), "bicycle": bicycle(), "person": person(), "wall": wall(),
+    "truck": truck(), "bus": bus(), "motorcycle": motorcycle(), "bicycle": bicycle(), "person": person(), "wall": wall(), "panel": panel(),
     "stop_sign": stop_sign(), "speed_sign": speed_sign(), "traffic_light": traffic_light(True), "hanging_light": traffic_light(False),
     **{f"digit_{value}": digit(value) for value in range(10)},
   }

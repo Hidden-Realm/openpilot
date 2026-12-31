@@ -179,7 +179,7 @@ class PineView:
       choose(choices["roads"])
     report = self._reader.read(now)
     if report is not None:
-      self._recorder.keep({key: report[key] for key in ("age", "lines", "things", "map") if key in report}, self.orbit.view, self.orbit.turn)
+      self._recorder.keep({key: report[key] for key in ("age", "lines", "things", "walls", "map") if key in report}, self.orbit.view, self.orbit.turn)
     return report
 
   @staticmethod

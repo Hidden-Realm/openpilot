@@ -42,9 +42,10 @@ Then open the road view on the car screen and press the **road button** beside t
 ## What it does
 
 - **Sees traffic.** Cars, pickups, vans, trucks, buses, motorcycles, bicycles and people, with the direction they face, in every lane, oncoming too. Drawn vehicles
-  keep to their lanes, side streets and driveways. They never overlap, slide sideways or spin on the spot.
+  keep to their lanes, side streets and driveways. One that was recognized is followed until it is gone, also when only its side is still in the picture. They never overlap, slide sideways or spin on the spot.
 - **Sees who is beside you.** The cabin camera looks through the side windows, where no road camera does. A car or truck there is drawn in the next lane, and
   a lane change that would start by itself waits for it. It can miss one: look yourself, always. Nudging the wheel still starts the change.
+- **Sees walls.** Driving slowly it measures what stands around you from how the picture moves, and ends the road there: in a parking garage, a yard or a dead end.
 - **Reads paint.** Dashed, solid, double and yellow lines, turn lanes and medians, as they are on the road.
 - **Knows the road.** Matches GPS, cameras and map, and shows mapped roads only while they agree. A small sign says which: 🟢 both agree, 🟡 the map does not fit,
   🔴 no map here. Tap it to switch the map off: ⚪ cameras only.

@@ -44,6 +44,7 @@ GPS_LATE = 0.12  # s after which a fix of the comma's own GPS arrives, measured 
 FOLLOW_EVERY = 0.1  # s, one camera after the other
 FOLLOW_REST = 5.0  # times as long as it took, the least until the next
 CLOSELY = 14.0  # m, nearer than this its outline is compared again whenever it is followed
+SOLID_EVERY, SOLID_REST = 0.12, 2.0  # s between looks for walls while driving slowly, and times as long as the last one took
 INNER = 6.0  # points from the edge of a picture that something in it still ends before
 MAX_AGE = 0.35  # s, the oldest picture worth reading
 
@@ -113,6 +114,7 @@ class Eyes:
     from openpilot.starpilot.pine.sense.flow import Flow
     from openpilot.starpilot.pine.sense.paint import PaintReader
     from openpilot.starpilot.pine.sense.place import Level
+    from openpilot.starpilot.pine.sense.solid import Solid
     from openpilot.starpilot.pine.sense.tracks import Tracker
     self.detector, self.faces, self.roads, self.windows = detector, faces, roads, windows
     self.route = None
@@ -120,7 +122,7 @@ class Eyes:
       from openpilot.starpilot.pine.sense.route import RouteAhead
       self.route = RouteAhead()
     self.map_on = True  # the driver's choice; where the car is on the map is followed anyway
-    self.paint, self.tracker = PaintReader(), Tracker()
+    self.paint, self.tracker, self.solid = PaintReader(), Tracker(), Solid()
     self.boxes: list[tuple[float, float, float, float]] = []
     self._boxes_at = -1e9
     self.clock = 0.0
@@ -137,6 +139,7 @@ class Eyes:
     self.clock += dt
     self.paint.move(speed * dt)
     self.tracker.move(speed, turn, dt, beside)
+    self.solid.move(speed, turn, dt)
     self._speed, self._turn = speed, turn
     if self.roads is not None:
       self.roads.move(speed, turn, dt)
@@ -287,7 +290,8 @@ class Eyes:
     self.flows[which].begin(picture.y, self.clock)
     self.tracker.remember()
     self._began = which, down, picture.uv.copy(), self.clock
-    return self.detector.prepare(picture.y, picture.uv, (float(far), float(horizon) + down), twice=camera.focal > NARROW * camera.width and self._speed > OPEN_ROAD)
+    twice = camera.focal > NARROW * camera.width and self._speed > OPEN_ROAD
+    return self.detector.prepare(picture.y, picture.uv, (float(far), float(horizon) + down), twice=twice)
 
   def give_up(self) -> None:
     self._began = None
@@ -321,7 +325,8 @@ class Eyes:
     def dip(x: np.ndarray) -> np.ndarray:
       return camera.focal * (np.clip(np.interp(x, MODEL_X, self._depth), 0.3 * camera.up, 2.5 * camera.up) - camera.up) / np.maximum(x, 4.0)
     window = Window(camera, rows[0], rows[1], down, looked.grain, dip if depth is not None else None, looked.strip)
-    boxes = self.tracker.update(seen, in_view, min(max(self.clock - self._found_at, 0.05), 1.0), window, {number: one.box for number, one in flow.boxes.items()})
+    followed = {number: one.box for number, one in flow.boxes.items()}
+    boxes = self.tracker.update(seen, in_view, min(max(self.clock - self._found_at, 0.05), 1.0), window, followed)
     self._found_at = self.clock
     known = {track.id: track for track in self.tracker.tracks if "light" not in track.kinds}
     for number, box in boxes.items():
@@ -388,6 +393,20 @@ class Eyes:
       self.tracker.follow(seen)
     self._boxes_seen(which, [one.box for one in flow.boxes.values()])
 
+  def slow(self) -> bool:
+    """Whether the car drives as one does where a way may end at a wall. Standing still nothing moves in the pictures, but nothing changes either."""
+    from openpilot.starpilot.pine.sense.solid import SLOW
+    return abs(self._speed) < SLOW
+
+  def look_for_walls(self, picture, which: str) -> None:
+    """What stands around us, always in the pictures of the same camera; the vehicles that are known may drive and are left out."""
+    camera = picture.camera
+    boxes = [one.box for one in self.flows[which].boxes.values()]
+    for name, flow in self.flows.items():
+      if name != which and (other := self._cameras[name]) is not None:
+        boxes += [camera.shown(other, one.box) for one in flow.boxes.values()]
+    self.solid.look(picture.y, camera, [box for box in boxes if all(math.isfinite(value) for value in box)])
+
   def _boxes_seen(self, which: str, boxes: list) -> None:
     """Where the road's paint is hidden, in the pictures it is read from."""
     if which == "narrow":
@@ -401,7 +420,7 @@ class Eyes:
 
   def report(self) -> dict:
     report = {"lines": [[number, round(offset, 2), style, round(period, 1), round(phase, 2)] for number, offset, style, period, phase in self.paint.result()],
-              "things": self.tracker.result(self._path)}
+              "things": self.tracker.result(self._path), "walls": self.solid.report()}
     if (beside := self.beside()) is not None:
       report["beside"] = beside
     if self.roads is not None:
@@ -506,10 +525,11 @@ def run(sock: socket.socket, *, cameras_on: bool = True, boost: bool = False, ro
   turn, big_since, seen_beside = 0.0, None, (False, False)
   last_eof, last_speed = 0, 0.0
   next_paint = next_look = last_look = last_paint = next_cabin = last_cabin = 0.0
-  next_follow = 0.0
+  next_follow = next_solid = 0.0
+  walls_in = ""  # the camera they are looked for in
   looks = follows = 0
   looking: Looking | None = None
-  spent: dict[str, list[float]] = {"paint": [], "look": [], "place": [], "follow": [], "windows": []}
+  spent: dict[str, list[float]] = {"paint": [], "look": [], "place": [], "follow": [], "walls": [], "windows": []}
   told = time.monotonic()
 
   def say(**message) -> bool:
@@ -634,6 +654,25 @@ def run(sock: socket.socket, *, cameras_on: bool = True, boost: bool = False, ro
           took = time.thread_time() - began
           spent["follow"].append(took)
           next_follow = now + max(FOLLOW_EVERY, took * FOLLOW_REST)
+      if cameras_on and not eyes.slow():
+        eyes.solid.rest()
+      elif cameras_on and now >= next_solid:
+        # The wide camera, which also shows what we turn toward; the other one only where there is no wide one.
+        which = "wide" if wide.is_connected() and cameras["wide"] is not None else "narrow"
+        view = _picture(wide, cameras["wide"]) if which == "wide" else picture
+        if view is not None:
+          began = time.thread_time()
+          if which != walls_in:
+            eyes.solid.rest()
+          try:
+            eyes.look_for_walls(view, which)
+          except Exception as error:  # everything else goes on without it
+            eyes.solid, next_solid = type(eyes.solid)(), math.inf
+            say(note=f"no look for walls: {type(error).__name__}: {error}")
+            continue
+          walls_in, took = which, time.thread_time() - began
+          spent["walls"].append(took)
+          next_solid = now + max(SOLID_EVERY, took * SOLID_REST)
       if cameras_on and looking is None and wait is not None and now >= next_look:
         looks += 1
         view, which = picture, "narrow"

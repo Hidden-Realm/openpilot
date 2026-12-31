@@ -684,7 +684,7 @@ def test_models_are_complete():
   with np.load(MODELS) as arrays:
     names = {name[:-2] for name in arrays.files}
     assert names == {"own", "vehicle", "van", "pickup", "vehicle_far", "van_far", "pickup_far", "truck", "bus", "motorcycle", "bicycle", "person", "wall",
-                     "stop_sign", "speed_sign", "traffic_light", "hanging_light", *(f"digit_{n}" for n in range(10))}
+                     "panel", "stop_sign", "speed_sign", "traffic_light", "hanging_light", *(f"digit_{n}" for n in range(10))}
     for name in names:
       vertices, indices = arrays[name + "_v"], arrays[name + "_i"]
       assert vertices.dtype == np.uint8 and vertices.size % 20 == 0 and indices.dtype == np.uint16

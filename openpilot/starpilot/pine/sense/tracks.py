@@ -358,7 +358,8 @@ class Tracker:
     if not BEHIND < x < 125 or abs(y) > 45 or track.hits < FOUND_TWICE and hidden > 0.6 + 0.4 * (track.missed == 0):
       return True
     known = track.hits > 3
-    if track.gone > (FORGET_SEEN if known else 0.45) and track.missed >= MISSES + (track.hits > 7) or track.missed and hidden > 1.5 and track.moving and not self._alongside(track, x, y, hidden):
+    if track.gone > (FORGET_SEEN if known else 0.45) and track.missed >= MISSES + (track.hits > 7) or \
+       track.missed and hidden > 1.5 and track.moving and not self._alongside(track, x, y, hidden):
       return True
     if track.moving and hidden > 0.5 and float(np.hypot(*track.state[2:])) < max(CRAWLS[0], CRAWLS[1] * abs(self.speed)):
       # Its little speed was most likely a wrong distance: it stays where it is, instead of rolling along with us.

@@ -13,6 +13,7 @@ Sources, and what each one can and cannot say:
   the usual blind-spot position rather than at a measured one.
 * ``slcVisionObservation``: stop signs with their box in the image, so with a real position, and
   speed-limit signs, which are read without a position and drawn at the right road edge.
+* ``sense["walls"]``, what stands around us in a parking garage or a yard (``walls``): the road ends there.
 * A planned stop in ``modelV2``: drawn as a white stop line where the car means to stop, which is
   not a measurement of the painted line. With no car and no stop sign to stop for, and no traffic light
   seen by the camera reader, a red light is inferred behind it, as it is for StarPilot's own stop-light
@@ -42,6 +43,7 @@ from openpilot.starpilot.pine.scene import (ACTIVE, COLUMNS, DISTANCE, DOUBLE, E
                                                                   Thing, band, fresh, ribbon)
 from openpilot.starpilot.pine.snap import Road, on_road
 from openpilot.starpilot.pine.seen import LENGTHS, MODELS, SHADOWS, WIDTHS, SeenThings
+from openpilot.starpilot.pine.walls import Walls
 
 MODEL_X = 192.0 * (np.arange(33) / 32.0) ** 2
 CAMERA_TO_RADAR = 1.52  # m, what openpilot takes off the distances its driving model sees, to have them as a radar would
@@ -57,6 +59,7 @@ EDGE_TRUST = 1.6  # m, a road edge less certain than this is not drawn
 MODEL_STALE = 0.6  # s without a new model frame before the road fades
 NO_LINE, SURE_LINE = 0.28, 0.45  # probability of our own lane's better line: none, and certainly one
 NO_EDGE, SURE_EDGE = 1.9, 1.5  # m of doubt about the better road edge: none, and certainly one
+SLOW_PLACE, SLOW_PLACE_SEEN = 8.0, 14.0  # m/s below which, without lane lines, no more of a road is drawn ahead than is planned, or so many m
 WALL_RANGE = 9.0  # m ahead, where something solid that is no vehicle is shown while parked
 
 STOP_SPEED = 1.0  # m/s, a planned speed below this is a planned stop
@@ -296,6 +299,8 @@ class World:
     self.orbit = Orbit()
     self.trail = Trail()
     self.memory = Memory()
+    self.walls = Walls()
+    self._least = 40.0  # m, how far the road is drawn at least
     self._renumbered = False
     self.clock = 0.0
     self.speed = self.turn = 0.0
@@ -404,6 +409,8 @@ class World:
       self._streets = self.mapped.streets()
       self.seen.report(sense["things"], age, self.speed, self.turn, self._belongs)
       self.markings.report(sense["lines"], self.speed * age)
+    if "walls" in sense:
+      self.walls.report(sense["walls"], age, self.speed, self.turn)
     if "beside" in sense:
       self._read_beside(sense["beside"])
     if "map" in sense:
@@ -556,6 +563,7 @@ class World:
     else:
       self._lead_votes = 0.0
     self.seen.make_room(taken)
+    self.walls.without(taken[1:] + [seen.box for seen in self.seen.known.values() if seen.kind in LENGTHS and seen.fade > 0.3])
 
   def _nothing_before_lead(self) -> None:
     """The driving model watches our own lane far better than the camera reader does. When it follows a car well ahead,
@@ -636,6 +644,7 @@ class World:
       self._model = None
     live = self._model_age < MODEL_STALE
     self.markings.move(speed * dt, dt)
+    self.walls.move(speed, self.turn, dt)
     self.seen.advance(speed, self.turn, dt)
     self.mapped.advance(speed, self.turn, dt)
     self.route.advance(speed, self.turn, dt)
@@ -742,8 +751,12 @@ class World:
   def _road(self, scene: Scene, dt: float) -> None:
     strips, seen = scene.strips, self._lane_seen
     # The model's lines are only good about as far as its plan, so like the camera view, do not draw them far beyond it.
-    self._reach = ease(self._reach, float(np.clip(self._path_end, 40, 110)), dt, 0.5)
-    fade = self.road_fade * np.clip((self._reach + 30.0 - DISTANCE) / 30.0, 0, 1)
+    # Slowly driving where no lane is painted, such as in a parking garage, there may be nothing beyond the plan at all.
+    vague = self.speed < SLOW_PLACE and self._lane_seen[1:3].max() < 0.5
+    self._least = ease(self._least, SLOW_PLACE_SEEN if vague else 40.0, dt, 0.8)
+    self._reach = ease(self._reach, float(np.clip(self._path_end, self._least, 110)), dt, 0.5)
+    tail = 10.0 + 20.0 * (self._least - SLOW_PLACE_SEEN) / (40.0 - SLOW_PLACE_SEEN)
+    fade = self.road_fade * np.clip((self._reach + tail - DISTANCE) / tail, 0, 1)
     # Nothing is known about the road past a stop, which may be a crossing: let it end just beyond the line or the sign.
     ends = [item.x for item in self.fixed if item.kind == "stop_sign" and item.fade > 0.3 and item.x > -4]
     if self.stop.x is not None and self.stop.fade > 0.2:
@@ -753,10 +766,13 @@ class World:
       self._end = max(min(ends), 2.0)
     if self._cut > 0.01:
       fade = fade * (1 - self._cut * (1 - np.clip((self._end + 7.0 - DISTANCE) / 6.0, 0, 1)))
+    wall, closed = self.walls.close(DISTANCE, (self._lanes[1] + self._lanes[2]) / 2, dt)
+    if closed > 0.01:
+      fade = fade * (1 - closed * (1 - np.clip((wall + 0.8 - DISTANCE) / 1.6, 0, 1)))
     # Where that ends the mapped road goes on; with no road to be seen at all, all of it is the map's.
     first = self._reach + (self._end - self._reach) * self._cut if self._cut > 0.01 else self._reach
     seen_road = self.road_fade * self.road_there
-    self.mapped.begin(*((first - 2.0, first + 14.0) if seen_road > 0.5 else (-140.0, -120.0)))
+    self.mapped.begin(*((1e3, 1.1e3) if closed > 0.5 else (first - 2.0, first + 14.0) if seen_road > 0.5 else (-140.0, -120.0)))
 
     # How sure the model is of a line or an edge decides how clearly it is drawn.
     marks, there = self.markings, self.road_there
@@ -842,7 +858,7 @@ class World:
     """Keep the road where it was drawn while less of it is seen, such as in a turn or a lane change."""
     worth = seen_road * float(0.4 + shown[5] + shown[6] + 0.5 * (shown[4] + shown[7]) + 0.6 * (shown[2] + shown[3]))
     trail = self.trail
-    self.memory.update(scene.strips, worth, (float(trail.position[0]), float(trail.position[1]), trail.heading), dt, self._renumbered)
+    self.memory.update(scene.strips, worth, (float(trail.position[0]), float(trail.position[1]), trail.heading), dt, self._renumbered, self.walls.across)
     self._renumbered = False
     scene.kept = [Remembered(item.scene, float(item.paint), item.shown) for item in self.memory.kept]
 
@@ -880,6 +896,7 @@ class World:
                           glow=(0.12 + 0.88 * self.lead.brake, 0.0, 0.0, 0.4)))
     if self._wall > 0.02:
       things.append(Thing("wall", *self._wall_at, fade=self._wall))
+    things += self.walls.things()
     things += self.seen.things(self._over_road)
     for side, (shown, sign) in enumerate(zip(self.beside, (1.0, -1.0), strict=True)):
       if shown > 0.02 and not any(other.fade > 0.3 and -9 < other.x < 4 and 1.5 < other.y * sign < 6 for other in self.others.values()) and \
