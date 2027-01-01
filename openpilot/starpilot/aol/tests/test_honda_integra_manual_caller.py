@@ -111,7 +111,7 @@ class TestManualIntegraCaller(unittest.TestCase):
       return Car()
 
   def frames(self, ci, *, main, button=0, cruise=0, reverse=0, brake=0, kph=70., parkbrake=0, setting=0,
-             driver=0, eps=0, hands=0):
+             driver=0, eps=0, hands=0, gas=0):
     if not hasattr(self, 'packers') or self.packed_ci is not ci:
       ci.update([])
       self.packed_ci, self.packers = ci, {bus: CANPacker(p.dbc.name) for bus, p in ci.can_parsers.items()}
@@ -120,7 +120,7 @@ class TestManualIntegraCaller(unittest.TestCase):
       'STEER_STATUS': {'STEER_TORQUE_SENSOR': driver, 'STEER_STATUS': eps},
       'WHEEL_SPEEDS': {f'WHEEL_SPEED_{w}': kph for w in ('FL', 'FR', 'RL', 'RR')},
       'CAR_SPEED': {'CAR_SPEED': kph},
-      'POWERTRAIN_DATA': {'ACC_STATUS': cruise, 'BRAKE_PRESSED': brake, 'BRAKE_SWITCH': brake},
+      'POWERTRAIN_DATA': {'ACC_STATUS': cruise, 'BRAKE_PRESSED': brake, 'BRAKE_SWITCH': brake, 'PEDAL_GAS': gas},
       'SEATBELT_STATUS': {'SEATBELT_DRIVER_LATCHED': 1},
       ci.CS.car_state_scm_msg: {'MAIN_ON': main, 'REVERSE_LIGHT': reverse, 'PARKING_BRAKE_ON': parkbrake},
       'ACC_HUD': {'CRUISE_SPEED': 45.0},
@@ -136,8 +136,9 @@ class TestManualIntegraCaller(unittest.TestCase):
         out.append(self.packers[bus].make_can_msg(name, parser.bus, wanted.get(name, {}) if bus == Bus.pt else camera.get(name, {})))
     return out
 
-  def drive(self, alpha=False, extra_fault=0, script=None, ticks=220, cluster=False, kept_fault=None):
-    """``kept_fault`` is a panda diagnostic, by name, and the tick from which the panda reports it for good."""
+  def drive(self, alpha=False, extra_fault=0, script=None, ticks=220, cluster=False, kept_fault=None, late=()):
+    """``kept_fault`` is a panda diagnostic, by name, and the tick from which the panda reports it for good; in the ticks
+    of ``late`` selfdrived does not get its turn."""
     safety = libsafety_py.libsafety
     rows = []
     with (OpenpilotPrefix(), patch('opendbc.car.honda.interface.disable_ecu', return_value=True),
@@ -212,8 +213,9 @@ class TestManualIntegraCaller(unittest.TestCase):
                 patch.object(card.pm, 'send', side_effect=sent)):
             card.step()
           absent = messaging.new_message('aolSafetyWire', 0, valid=False, logMonoTime=now)
-          new = selfdrive_step(sd, published, receipt if receipt is not None else absent, control, cp, safety, now,
-                               calibration='calibrated', panda_health=panda.as_reader())
+          new = {} if tick in late else selfdrive_step(
+            sd, published, receipt if receipt is not None else absent, control, cp, safety, now,
+            calibration='calibrated', panda_health=panda.as_reader())
           driven.update(new)
           if tick % 10 == 0:
             receipt, _ = pandad.step(driven, published, now)
@@ -328,6 +330,28 @@ class TestManualIntegraCaller(unittest.TestCase):
           self.assertFalse(any(row.lat for row in rows[off + 2:off + 30]))
           self.assertTrue(all(row.lat and row.permission & 1 for row in rows[off + 60:]), rows[off + 60])
           self.assertFalse([row for row in rows[off + 30:] if 'Lane Keep Is Off' in row.alert])
+
+  def test_a_press_is_not_lost_when_selfdrived_answers_late(self):
+    # It then still answers to the moment before the press, when cruise was off.
+    for kph in (20., 90.):
+      for late in ((340,), (340, 341, 342), (338, 339, 340, 341, 342), (341, 342)):
+        with self.subTest(kph=kph, late=late):
+          rows = self.drive(ticks=480, late=late, script=lambda t, v=kph: {
+            'main': int(40 <= t < 300 or t >= 340), 'kph': v, 'gas': 40, 'button': int(294 <= t < 310 or 322 <= t < 338)})
+          self.assertFalse(any(row.lat for row in rows[303:340]))
+          self.assertTrue(all(row.lat and row.permission & 1 for row in rows[380:]), rows[380])
+          self.assertFalse([row for row in rows[340:] if 'Lane Keep Is Off' in row.alert])
+
+  def test_cruise_that_goes_off_just_before_its_button_was_the_drivers_press(self):
+    for cruise in (False, True):
+      with self.subTest(cruise=cruise):
+        rows = self.drive(ticks=1040, script=lambda t, c=cruise: {
+          'main': int(40 <= t < 900), 'button': 3 if c and 640 <= t < 652 else int(902 <= t < 916), 'cruise': int(c and 652 <= t < 900)})
+        self.assertFalse([row for row in rows[904:] if row.alert_status != 'normal' or 'Still Off' in row.alert])
+        self.assertEqual(any(row.alert == 'Cruise Off' for row in rows[904:]), cruise)
+    # Without the button it was not the driver, and the alarm stays.
+    rows = self.drive(ticks=1040, script=lambda t: {'main': int(40 <= t < 900), 'button': 3 if 640 <= t < 652 else 0, 'cruise': int(652 <= t < 900)})
+    self.assertEqual(rows[1000].alert_status, 'critical')
 
   def test_a_kept_panda_diagnostic_does_not_end_or_hold_back_lane_keep(self):
     def script(tick):

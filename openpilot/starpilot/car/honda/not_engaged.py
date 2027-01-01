@@ -19,6 +19,7 @@ from openpilot.starpilot import trouble
 from openpilot.starpilot.car.honda.aol import manual_integra
 
 ALERT_TYPE = 'integraNotEngaged/warning'
+SAME_PRESS = 0.3  # s between cruise going off and its button, for both to be one press
 RED_TYPE = 'cruiseDisabled/userDisable'
 WAIT = 1.0  # s in which a button may still do what it should
 SHOWN = 6.0  # s
@@ -94,6 +95,8 @@ class NotEngaged:
     self._alert: Alert | None = None
     self._pressed_off: float | None = None  # when the cruise button was used while cruise was off
     self._held = False
+    self._off_at = -100.0  # when cruise went off, which the car tells some hundredths of a second before or after its button
+    self._red: Alert | None = None  # the alarm about that, until it is clear whether the driver did it
     self._main_was_off = False  # already before this moment: the press that turns cruise off is not one that asks for it
     self._presses = 0  # of it, without an answer
     self._past: deque[tuple[float, str]] = deque(maxlen=STEPS)
@@ -105,7 +108,8 @@ class NotEngaged:
       return None
     pressed = {str(event.type) for sample in (samples or (CS,)) for event in sample.buttonEvents}
     self._wish(CS, pressed, intent, now)
-    self._main_was_off &= not CS.cruiseState.available
+    if CS.cruiseState.available:
+      self._main_was_off, self._off_at = False, now
     if 'mainCruise' in pressed:
       self._pressed_main = now
       self._missing, self._told_lane, self._asked = None, False, None
@@ -139,7 +143,7 @@ class NotEngaged:
       for event in sample.buttonEvents:
         if str(event.type) != 'mainCruise':
           continue
-        if event.pressed and self._main_was_off:
+        if event.pressed and self._main_was_off and now - self._off_at > SAME_PRESS:
           self._held, self._pressed_off = True, now
         elif not event.pressed:
           self._held = False
@@ -155,8 +159,16 @@ class NotEngaged:
 
   def calm(self, alerts: list[Alert], CS, now: float) -> list[Alert]:
     """The driver's own press of the cruise button needs no alarm, and one would cover what comes after it for four seconds."""
-    if not self.enabled or CS.cruiseState.available or CS.accFaulted or now - self._pressed_main > WAIT:
+    red = next((alert for alert in alerts if alert.alert_type == RED_TYPE and alert.alert_status == log.SelfdriveState.AlertStatus.critical), None)
+    if not self.enabled or CS.cruiseState.available or CS.accFaulted:
+      self._red = None
       return alerts
+    if now - self._pressed_main > WAIT:
+      self._red = red or (self._red if now - self._off_at <= SAME_PRESS else None)
+      return alerts
+    if red is None and self._red is not None and now - self._off_at <= 2 * SAME_PRESS:
+      alerts = [*alerts, self._red]  # the button came after it: this takes its place
+    self._red = None
     return [self._off(alert) if alert.alert_type == RED_TYPE and alert.alert_status == log.SelfdriveState.AlertStatus.critical else alert
             for alert in alerts]
 

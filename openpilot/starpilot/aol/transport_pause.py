@@ -58,6 +58,9 @@ class TransportPauseFeedback(HondaTransportPause):
   """Card accepts pause provenance only after a healthy same-session baseline."""
   def __init__(self, cp):
     self.cp = cp_identity(cp)
+    from openpilot.starpilot.car.honda.arming import Arming
+    arming = Arming(cp)
+    self.arming = arming if arming.enabled else None
     self.session = ''
     self.sequence = 0
     self.subaru_paddle_denial = None
@@ -1089,7 +1092,16 @@ class TransportPauseFeedback(HondaTransportPause):
     return bool((granted or withdrawn) and native.observedMonoTime >= self.healthy_native_ns and
       self.healthy_inventory == (native.pandaSerial, tuple(slot.hardwareSerial for slot in native.pandaInventory)))
 
-  def observe(self, sm, cp, cs, now_ns, *, latched=True, cancel_source_ns=0, brake_source_ns=0,
+  def observe(self, sm, cp, cs, now_ns, *, latched=True, **context):
+    lost = self._observe(sm, cp, cs, now_ns, latched=latched, **context)
+    if self.arming is not None and self.arming.update(sm, cs, latched=latched, now_ns=now_ns) and lost:
+      # Nothing began yet that could have been lost: the answer to this press is still on its way.
+      self.failed = self.paused = self.awaiting = False
+      self.session, self.signature, self.pending_event = '', None, 0
+      return False
+    return lost
+
+  def _observe(self, sm, cp, cs, now_ns, *, latched=True, cancel_source_ns=0, brake_source_ns=0,
               gm_withdrawal_source_ns=0, intent_producer_session='', main_arm_ns=0, startup_calibration_pending=False, intent_paused=False):
     self.pe_stop_pending = False
     self.ordinary_warning_qualified = False
