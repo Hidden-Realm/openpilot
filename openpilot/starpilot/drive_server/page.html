@@ -22,6 +22,9 @@
   a.main { background: var(--blue); border-color: var(--blue); color: #fff; }
   a.main span { color: #dfe9ff; }
   .driving .row a:not(.main):not(.always), .driving li a { opacity: 0.4; pointer-events: none; }
+  .waits { display: none; }
+  .driving .waits { display: block; margin-top: 12px; }
+  button progress { margin-top: 6px; }
   .state { margin-top: 12px; padding: 10px 12px; border-radius: 10px; background: #111820; font-size: 14px; }
   progress { width: 100%; height: 8px; margin-top: 8px; accent-color: var(--blue); }
   summary { margin-top: 14px; color: var(--soft); font-size: 14px; cursor: pointer; }
@@ -46,7 +49,7 @@ const size = bytes => bytes >= 1e9 ? (bytes / 1e9).toFixed(1) + " GB" : bytes >=
 const make = (tag, props = {}, ...inside) => { const node = Object.assign(document.createElement(tag), props); node.append(...inside); return node; };
 const link = (text, note, href, main) => make("a", { className: "button" + (main ? " " + main : ""), href }, text, make("span", {}, note));
 const shown = new Map();
-let failed = 0;
+let failed = 0, wanted = "", timer = 0;
 
 function video(drive, all) {
   const state = drive.video, box = make("div", { className: "state" });
@@ -71,6 +74,26 @@ function video(drive, all) {
   return state.state === "failed" ? [box, row] : [row];
 }
 
+function smallLog(drive) {
+  const state = drive.small || { state: "none" };
+  if (state.state === "done") {
+    return link("Small log", "Ready, " + size(state.bytes) + ". Location, names and keys removed", "/small/" + drive.route, "always small");
+  }
+  const working = state.state === "working";
+  const note = working ? (state.of ? `${Math.round(100 * state.done / state.of)}% prepared. ` : "Preparing it. ") + "You can leave this page and come back" :
+    state.state === "failed" ? "Could not be made: " + (state.why || "unknown reason") + ". Tap to try again" :
+    "To ask for help: location, names and keys removed. At most 24 MB. Tap to prepare it";
+  const button = make("button", { disabled: working, className: "small" }, "Small log", make("span", {}, note));
+  if (working) button.append(make("progress", { max: state.of || 1, value: state.done || 0 }));
+  button.onclick = async () => {
+    button.disabled = true;
+    wanted = drive.route;  // downloaded by itself when it is ready
+    try { await fetch("/prepare/" + drive.route, { method: "POST", headers: { "X-Drive-Server": "1" } }); } catch { /* the page says so */ }
+    load();
+  };
+  return button;
+}
+
 function card(drive, all) {
   const when = drive.started ? new Date(drive.started * 1000).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "Drive";
   const b = drive.bytes, row = make("div", { className: "row" });
@@ -78,7 +101,7 @@ function card(drive, all) {
   if (b.road) row.append(link("Road video", "Full quality, " + size(b.road), "/road/" + drive.route));
   if (b.wide) row.append(link("Wide video", "Full quality, " + size(b.wide), "/wide/" + drive.route));
   if (b.cabin) row.append(link("Cabin video", "Full quality, " + size(b.cabin), "/cabin/" + drive.route));
-  row.append(link("Small log", "To ask for help: location, names and keys removed. At most 24 MB", "/small/" + drive.route, "always"), link("All logs", "About " + size(b.logs), "/logs/" + drive.route), link("Everything", "One file, about " + size(b.all), "/all/" + drive.route));
+  row.append(smallLog(drive), link("All logs", "About " + size(b.logs), "/logs/" + drive.route), link("Everything", "One file, about " + size(b.all), "/all/" + drive.route));
   const list = make("ul");
   for (const part of drive.parts) {
     const item = make("li", {}, make("div", { className: "soft" }, "Minute " + (part.number + 1)));
@@ -87,7 +110,8 @@ function card(drive, all) {
   }
   const lost = drive.missing ? `, ${drive.missing} already deleted to make room` : "";
   return make("article", {}, make("h2", {}, when), make("p", { className: "soft" }, `${drive.minutes} ${drive.minutes === 1 ? "minute" : "minutes"}${lost}. ${drive.route}`),
-              ...video(drive, all), row, make("details", {}, make("summary", {}, "Single files, minute by minute"), list));
+              ...video(drive, all), make("p", { className: "soft waits" }, "Gray until the car has stood still for 20 seconds: reading them would slow the recording."),
+              row, make("details", {}, make("summary", {}, "Single files, minute by minute"), list));
 }
 
 async function load() {
@@ -101,11 +125,13 @@ async function load() {
     if (++failed > 1) document.getElementById("status").textContent = "The comma does not answer. Check that this phone and the comma are still on the same Wi-Fi.";
     return;
   }
-  document.getElementById("status").textContent = all.parked ? all.why + ": everything can be downloaded." : "Not parked: videos and large downloads wait until the car is parked.";
+  document.getElementById("status").textContent = all.parked ? all.why + ": everything can be downloaded." :
+    all.open ? "Standing still: everything can be downloaded. New videos are made once the car is parked." :
+    "Driving: only small logs and finished videos can be downloaded. The others follow once the car stands still.";
   document.getElementById("where").textContent = all.addresses.length ? "On this Wi-Fi: " + all.addresses.join(" or ") : "";
   document.getElementById("jetlink").textContent = all.jetlink ? "Jetlink: " + all.jetlink : "";
   const root = document.getElementById("drives");
-  root.className = all.parked ? "" : "driving";
+  root.className = all.open ? "" : "driving";
   if (!all.drives.length) { root.textContent = "No drives are recorded yet."; return; }
   if (root.childNodes.length && !root.firstElementChild) root.textContent = "";
   let before = null;
@@ -117,11 +143,21 @@ async function load() {
     if (!old || old.key !== key) {
       node = card(drive, all);
       if (old) old.node.replaceWith(node);
-      shown.set(drive.route, { key, node });
+      shown.set(drive.route, { key, node, small: JSON.stringify(drive.small) });
+    } else if (old.small !== JSON.stringify(drive.small)) {
+      node.querySelector(".small").replaceWith(smallLog(drive));
+      old.small = JSON.stringify(drive.small);
     }
     if (before ? before.nextSibling !== node : root.firstChild !== node) root.insertBefore(node, before ? before.nextSibling : root.firstChild);
     before = node;
   }
+  const ready = all.drives.find(drive => drive.route === wanted && drive.small.state !== "working");
+  if (ready) {
+    wanted = "";
+    if (ready.small.state === "done") location.href = "/small/" + ready.route;
+  }
+  clearTimeout(timer);
+  if (all.drives.some(drive => drive.small.state === "working")) timer = setTimeout(load, 3000);
   for (const [route, old] of shown) if (!all.drives.some(drive => drive.route === route)) { old.node.remove(); shown.delete(route); }
 }
 load();

@@ -25,7 +25,7 @@ The page never answers on mobile data, the internet or the car's own network.
 | Button | What it is |
 | --- | --- |
 | Trouble report | At the top of the page: each time lane keep or cruise was refused or the comma's screen went dark, with what was known at that moment. Cleaned like the small log, and also in it |
-| Small log | The most telling logs in at most 24 MB, cleaned so that they can be posted in public. Works while driving too |
+| Small log | The most telling of the whole drive in at most 24 MB, cleaned so that it can be posted in public. Tap it once to prepare it, a few minutes for a drive of hours; the button says how far it is, and the download starts by itself. Works while driving too, only slower |
 | Side by side | Road camera on the left, 3D view on the right, one video |
 | Road, Wide, Cabin video | The full recording in original quality, all minutes joined |
 | All logs | Every rlog and qlog of the drive, the comma's system, Jetlink and Android Auto logs, and what the 3D view saw |
@@ -46,4 +46,7 @@ before posting it. Every other download shows where you drove and who was in the
 - Videos of the three newest drives are made without asking, others with a button. Work pauses at once when the car is no longer
   parked or something is downloaded, and finished minutes are kept. Videos, never recordings, are deleted when less than 15% of the
   disk is free.
-- Large downloads wait until the car is parked.
+- Large downloads wait until the car is parked or has stood still for 20 seconds.
+- The small log is made by a process of its own (`small.py`), minute by minute; what is finished is kept when the car drives off or
+  the comma restarts. Every minute of a long drive is in it at least once a second, and those in which something went wrong in more detail;
+  `about.json` in it says which. The newest drive's is prepared as soon as the car is parked.

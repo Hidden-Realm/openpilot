@@ -12,6 +12,7 @@ from openpilot.starpilot.drive_server import places
 from openpilot.starpilot.drive_server.compare import RESULT, STATUS
 
 VIDEOS = {"road": "fcamera.hevc", "wide": "ecamera.hevc", "cabin": "dcamera.hevc"}
+STILL_WRITTEN = 180.0  # s without a change after which a drive is over, though a power cut left its lock
 MARGIN = 900.0  # s before and after a drive whose system logs belong to it
 
 
@@ -57,7 +58,9 @@ def drives() -> list[Drive]:
     drive.segments[int(match["number"])] = Path(entry.path)
   for drive in found.values():
     try:
-      drive.recording = any(name.endswith(".lock") for name in os.listdir(drive.folders[-1]))
+      last = list(os.scandir(drive.folders[-1]))
+      drive.recording = any(entry.name.endswith(".lock") for entry in last) and \
+        time.time() - max(entry.stat().st_mtime for entry in last) < STILL_WRITTEN  # noqa: TID251
     except OSError:
       pass
   # The first part of a name counts drives; its order is the order of driving even when the clock was wrong.

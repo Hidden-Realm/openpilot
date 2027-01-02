@@ -21,6 +21,8 @@ TOKEN = "pk.eyJ1IjoiZXhhbXBsZSJ9.c2lnbmF0dXJl"
     (f"/data/x/{DONGLE}|0000001a--0123456789", DONGLE),
     (f"joined {WIFI} at -40 dBm", WIFI),
     ("SSID=Corner Cafe, ok", "Corner"),
+    (r'{"msg": "{\"ssid\": \"Corner Cafe\", \"n\": 1}"}', "Cafe"),
+    ("my-wifi_password_old: password=hunter22", "hunter"),
     ('ssid: "Corner Cafe"', "Corner"),
     (f"mail to {MAIL}", MAIL),
     (f"GET /v4?access_token={TOKEN}&x=1", "eyJ"),
@@ -112,6 +114,15 @@ def test_a_drives_log_keeps_the_driving_and_loses_the_driver():
   for private in (DONGLE, SERIAL, VIN, WIFI, MAIL, "Telco", "JPEG", "36.1147"):
     assert private.encode() not in result
   assert list(schema.Event.read_multiple_bytes(cleaned.log(drive_log()[:-7], OWN)))[-1].which() == "deviceState"  # cut short by losing power
+
+
+def test_kind_and_time_come_from_the_bytes_as_from_the_message():
+  for kind in ("carState", "modelV2", "initData", "aolAxisState", "gpsLocation"):
+    event = messaging.new_message(kind, logMonoTime=987654321)
+    builder = schema.Event.new_message(logMonoTime=987654321)  # laid out in several pieces
+    builder.init("logMessage", 40_000)
+    assert cleaned.kind_and_time(event.to_bytes()) == (kind, 987654321)
+    assert cleaned.kind_and_time(builder.to_bytes()) == ("logMessage", 987654321)
 
 
 def test_files_keep_their_format_and_what_cannot_be_cleaned_is_refused(tmp_path):

@@ -7,7 +7,7 @@ private until somebody has looked at it. Text is searched for what does not belo
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from functools import lru_cache
 import json
 from pathlib import Path
@@ -84,6 +84,16 @@ def _named(match: re.Match) -> str:
   return match[1] + (f'"{GONE}"' if match[1][0] in "\"'" else GONE)
 
 
+def _keyed(match: re.Match) -> str:
+  """The same where the match begins within the name: whether that is quoted stands before it."""
+  if match[2][0] == "\\":  # JSON within a text
+    return f'{match[1]}\\"{GONE}\\"'
+  words, at = match.string, match.start()
+  while at and (words[at - 1].isalnum() or words[at - 1] in "_-"):
+    at -= 1
+  return match[1] + (f'"{GONE}"' if at and words[at - 1] in "\"'" else GONE)
+
+
 NUMBER = r"-?\d{1,3}\.\d{3,}"
 RULES = (
   (re.compile(r"-----BEGIN [A-Z ]+-----.*?(?:-----END [A-Z ]+-----|\Z)", re.DOTALL), GONE),
@@ -92,11 +102,12 @@ RULES = (
   (re.compile(r"\bgh[a-z]_\w{16,}|\bgithub_pat_\w{16,}|\bAIza[\w\-]{20,}|\bAKIA[A-Z0-9]{12,}"), GONE),
   (re.compile(r"(?i)\b(bearer|basic|jwt)\s+[\w.\-+/=]{8,}"), GONE),
   (
+    # What may stand before the name is not looked for here: trying that from every letter took nine tenths of all the time.
     re.compile(
-      r"(?i)([\"']?[\w\-]*(?:token|password|passphrase|passwd|psk|secret|api_?key|access_?key|cookie|private_?key|dongle_?id|serial(?:no|_?number)?|" +
-      r"imei|iccid|meid|ssid|email|vin|address_?name)[\"']?\s*[:=]\s*)(\"[^\"\n]*\"|'[^'\n]*'|[^\s,;}\]&]+)"
+      r"(?i)((?:token|password|passphrase|passwd|psk|secret|api_?key|access_?key|cookie|private_?key|dongle_?id|serial(?:no|_?number)?|" +
+      r"imei|iccid|meid|ssid|email|vin|address_?name)\\*[\"']?\s*[:=]\s*)(\\+\"[^\"\n]*\"|\"[^\"\n]*\"|'[^'\n]*'|[^\s,;}\]&]+)"
     ),
-    _named,
+    _keyed,
   ),
   (re.compile(r"[\w.+\-]+@[\w\-]+(?:\.[\w\-]+)+"), GONE),  # e-mail
   (re.compile(r"\b[0-9A-Fa-f]{2}(?:[:\-][0-9A-Fa-f]{2}){5}\b"), GONE),  # radio addresses
@@ -210,23 +221,72 @@ def _changed(event, kind: str, own) -> bytes:
   return builder.to_bytes()
 
 
-def log(raw: bytes, own: Iterable[str] | None = None) -> bytes:
-  """A drive's log without what is private."""
+@lru_cache(maxsize=1)
+def _kinds() -> tuple[int, dict[int, str]]:
+  from openpilot.cereal import log as schema
+  node = schema.Event.schema.node
+  names = {int(field.discriminantValue): str(field.name) for field in node.struct.fields if field.discriminantValue != 0xffff}
+  return int(node.struct.discriminantOffset) * 2, names
+
+
+def kind_and_time(piece: bytes) -> tuple[str | None, int]:
+  """What ``which()`` and ``logMonoTime`` say, straight from the bytes: reading every message to find out takes ten times as long."""
+  place, names = _kinds()
+  count = struct.unpack_from("<I", piece, 0)[0] + 1
+  root = 4 * (count + 1 + (count + 1) % 2)
+  pointer, = struct.unpack_from("<Q", piece, root)
+  words = pointer >> 32 & 0xffff
+  offset = (pointer & 0xffffffff) >> 2
+  first = struct.unpack_from("<I", piece, 4)[0]  # words in the first segment
+  if pointer & 3 or offset >= 1 << 29 or words * 8 < place + 2 or 1 + offset + words > first:
+    from openpilot.cereal import log as schema
+    with schema.Event.from_bytes(piece, traversal_limit_in_words=2**62) as event:
+      return event.which(), event.logMonoTime
+  data = root + 8 * (1 + offset)
+  return names.get(struct.unpack_from("<H", piece, data + place)[0]), struct.unpack_from("<Q", piece, data)[0]
+
+
+def messages(raw: bytes, own: Iterable[str] | None = None) -> Iterator[tuple[str, int, bytes]]:
+  """(kind, time, message) of a drive's log without what is private."""
   from openpilot.cereal import log as schema
 
   own = own_values() if own is None else tuple(own)
-  found = []
   for piece in _pieces(raw):
     try:
-      with schema.Event.from_bytes(piece, traversal_limit_in_words=2**62) as event:
-        kind = event.which()
-        if kind in KEPT:
-          found.append(piece)
-        elif kind in CHANGED:
-          found.append(_changed(event, kind, own))
+      kind, at = kind_and_time(piece)
+      if kind in KEPT:
+        yield kind, at, piece
+      elif kind in CHANGED:
+        with schema.Event.from_bytes(piece, traversal_limit_in_words=2**62) as event:
+          piece = _changed(event, kind, own)
+        yield kind, at, piece
     except Exception:  # a kind of message this version does not know, or a damaged one
       continue
-  return b"".join(found)
+
+
+def log(raw: bytes, own: Iterable[str] | None = None) -> bytes:
+  """A drive's log without what is private."""
+  return b"".join(piece for _, _, piece in messages(raw, own))
+
+
+def unpacked(path: Path) -> bytes:
+  """A drive's log as it was written. ValueError when it is too large or damaged."""
+  if path.stat().st_size > LARGEST:
+    raise ValueError("Too large to clean")
+  raw = path.read_bytes()
+  if path.suffix == ".zst":
+    import zstandard
+
+    with zstandard.ZstdDecompressor().stream_reader(raw) as reader:
+      try:
+        return b"".join(iter(lambda: reader.read(1 << 20), b""))
+      except zstandard.ZstdError as error:
+        raise ValueError(str(error)) from error
+  if path.suffix == ".bz2":
+    import bz2
+
+    return bz2.decompress(raw)
+  return raw
 
 
 def _reports(raw: str) -> str:
@@ -246,29 +306,27 @@ def _reports(raw: str) -> str:
   return "\n".join(rows) + "\n"
 
 
+def words(name: str, raw: bytes, own: Iterable[str] | None = None) -> bytes:
+  """A text log, cleaned. ValueError when it is none."""
+  if b"\0" in raw[:4096]:
+    raise ValueError("Not a text")
+  found = raw.decode(errors="replace")
+  return text(_reports(found) if name.endswith(".jsonl") else found, own).encode()
+
+
 def file(path: Path, own: Iterable[str] | None = None) -> bytes:
   """One file of a drive, cleaned, in the same format. ValueError when it cannot be: it is left out then, never sent as it is."""
-  if path.stat().st_size > LARGEST:
-    raise ValueError("Too large to clean")
-  raw = path.read_bytes()
   if path.name.startswith(("qlog", "rlog")):
+    raw = log(unpacked(path), own)
     if path.suffix == ".zst":
       import zstandard
 
-      with zstandard.ZstdDecompressor().stream_reader(raw) as reader:
-        try:
-          raw = b"".join(iter(lambda: reader.read(1 << 20), b""))
-        except zstandard.ZstdError as error:
-          raise ValueError(str(error)) from error
-      return zstandard.ZstdCompressor(level=3).compress(log(raw, own))
+      return zstandard.ZstdCompressor(level=3).compress(raw)
     if path.suffix == ".bz2":
       import bz2
 
-      return bz2.compress(log(bz2.decompress(raw), own))
-    return log(raw, own)
-  if b"\0" in raw[:4096]:
-    raise ValueError("Not a text")
-  words = raw.decode(errors="replace")
-  if path.suffix == ".jsonl":
-    words = _reports(words)
-  return text(words, own).encode()
+      return bz2.compress(raw)
+    return raw
+  if path.stat().st_size > LARGEST:
+    raise ValueError("Too large to clean")
+  return words(path.name, path.read_bytes(), own)

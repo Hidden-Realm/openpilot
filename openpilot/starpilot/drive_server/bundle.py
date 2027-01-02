@@ -1,6 +1,4 @@
-"""The logs that belong to a drive but are not in its folders, held still while they are downloaded, and a small
-file with the most telling of all logs, for asking somebody for help. That one is cleaned (cleaned.py): it may be posted in public.
-"""
+"""The logs that belong to a drive but are not in its folders, held still while they are downloaded, and what the comma says of itself."""
 
 from __future__ import annotations
 
@@ -11,17 +9,13 @@ import shutil
 import subprocess
 import threading
 import time
-import zipfile
 
 from openpilot.starpilot import trouble
 from openpilot.starpilot.drive_server import cleaned, drives, places
 from openpilot.starpilot.drive_server.packed import Item
 
 HELD = 1800.0  # s the copies stay the same, so that a download can be continued
-QUICK_MOST = 24_000_000  # bytes, small enough to attach to a message
-MOST_OF_ONE = 60_000_000  # bytes read of a single text log
 STILL = 120.0  # s without a change after which a log is finished
-QUICK = "logs_small.zip"
 JETLINK_RECORDS = ("/dev/shm/jetlink/status.json", "/dev/shm/jetlink/modeld.json", "/dev/shm/jetlink/server.json", "/dev/shm/jetlink/starts.json",
                    "/dev/shm/jetlink-gadget", "/dev/shm/jetlink-net", "/dev/shm/jetlink-lender", "/dev/shm/jetlink-link")
 TOLD = ("GitCommit", "GitBranch", "JetlinkMode", "JetlinkSpec", "JetlinkModel", "JetlinkProgress", "JetlinkChargePhone", "AdbEnabled", "AlwaysOnLateral",
@@ -125,39 +119,3 @@ def trouble_report() -> str:
   except Exception as error:
     build = str(error)
   return cleaned.text(f"Made {time.strftime('%Y-%m-%d %H:%M:%S')}, version {build}\n\n" + ("\n\n".join(found) or "Nothing went wrong.") + "\n")
-
-
-def _wanted(drive: drives.Drive) -> list[tuple[str, Path]]:
-  """The most telling first."""
-  logs = drives.system_logs(drive)
-  order = ("jetlink/", "android_auto/", "crashes/", "3d_view/", "system/")
-  logs.sort(key=lambda log: next((place for place, start in enumerate(order) if log[0].startswith(start)), len(order)))
-  small = []
-  for folder in reversed(drive.folders):
-    small += [(f"{folder.name}/{name}", folder / name) for name in ("qlog.zst", "qlog.bz2", "qlog") if (folder / name).is_file()]
-  return logs + small
-
-
-def quick(drive: drives.Drive) -> Path:
-  """Everything but the videos and the full logs, squeezed; what does not fit any more is named in it."""
-  result = places.made(drive.route) / QUICK
-  with _making:
-    if 0 <= _age(result) < HELD and not drive.recording:
-      return result
-    result.parent.mkdir(parents=True, exist_ok=True)
-    part, left_out = result.with_suffix(".part"), []
-    with zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
-      for name, path in _wanted(drive):
-        try:
-          size = path.stat().st_size
-          packed = path.suffix in (".zst", ".bz2")
-          if archive.fp.tell() + (size if packed else size // 6) > QUICK_MOST or size > MOST_OF_ONE:
-            left_out.append(name)
-            continue
-          archive.writestr(f"{drive.route}/{name}", cleaned.file(path), zipfile.ZIP_STORED if packed else None)
-        except (OSError, ValueError, MemoryError):
-          left_out.append(name)
-      archive.writestr(f"{drive.route}/trouble_report.txt", trouble_report())
-      archive.writestr(f"{drive.route}/about.json", cleaned.text(json.dumps({**about(drive), "left_out": left_out}, indent=1, default=str)))
-    os.replace(part, result)
-  return result

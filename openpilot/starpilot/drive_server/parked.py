@@ -15,6 +15,7 @@ import time
 from openpilot.starpilot.drive_server.home_wifi import HomeWifi
 
 STILL = 0.3  # m/s
+STANDING_SECONDS = 20.0  # of standing still anywhere, after which downloads are allowed: no light is missed for them
 STILL_SECONDS = 5.0  # this long, so that a stop at a light with the brake pulled does not count at once
 CHECK_WIFI = 15.0  # s
 MOVING = 10.0  # m/s: a network that is still there now came along
@@ -42,9 +43,11 @@ class Parked:
     self._name, self._asked = "", -1e9
     self._off = False
     self.why = ""
+    self.standing = False  # parked, or standing still for a while: enough to read recordings, not to make videos
 
   def __call__(self) -> bool:
     self.why = self._reason()
+    self.standing = bool(self.why) or self._still_since is not None and self._clock() - self._still_since >= STANDING_SECONDS
     return bool(self.why)
 
   def _reason(self) -> str:

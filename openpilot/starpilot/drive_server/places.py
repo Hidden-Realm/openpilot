@@ -17,7 +17,8 @@ def recordings() -> Path:
 
 
 def home() -> Path:
-  """``live`` holds what the 3D view's camera reader reported during each drive, ``made`` the finished videos."""
+  """``live`` holds what the 3D view's camera reader reported during each drive, ``made`` the finished videos,
+  ``small`` the small logs."""
   return Path(os.environ.get("DRIVE_SERVER_DIR") or recordings().parent / "drive_server")
 
 
@@ -27,3 +28,8 @@ def live(route: str) -> Path:
 
 def made(route: str) -> Path:
   return home() / "made" / route
+
+
+def small(route: str) -> Path:
+  """The small log and what it is made from, apart from the videos: those go when the disk is full."""
+  return home() / "small" / route

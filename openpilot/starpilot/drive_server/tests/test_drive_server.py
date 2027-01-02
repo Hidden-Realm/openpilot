@@ -1,7 +1,9 @@
 """The drive server: when the car counts as parked, who may ask, what they get, and when videos are made."""
+from concurrent.futures.process import BrokenProcessPool
 import http.client
 import io
 import json
+import os
 import signal
 from types import SimpleNamespace
 import threading
@@ -11,7 +13,7 @@ import pytest
 import zstandard
 
 from openpilot.cereal import messaging
-from openpilot.starpilot.drive_server import bundle, compare, places, reach, server
+from openpilot.starpilot.drive_server import bundle, compare, drives, places, reach, server, small
 from openpilot.starpilot.drive_server.packed import Archive, Item, Same
 from openpilot.starpilot.pine import settings
 from openpilot.starpilot.drive_server.parked import STILL_SECONDS, Parked
@@ -110,6 +112,7 @@ def disk(tmp_path, monkeypatch):
 class FakeMaker:
   def __init__(self, is_parked=True):
     self.is_parked, self.why, self.working, self.asked = is_parked, "The car is off", None, []
+    self.may_download = is_parked
 
   def waiting(self):
     return self.asked
@@ -118,9 +121,28 @@ class FakeMaker:
     self.asked.append(route)
 
 
+class Done:
+  """A process that did its work when it was started."""
+  pid, returncode = 0, 0
+
+  def __init__(self, route, jobs):
+    self.jobs = jobs
+    small.make(drives.find(route), 1)
+
+  def poll(self):
+    return self.returncode
+
+
+def prepared(ask, route=NEW):
+  assert ask(f"/prepare/{route}", "POST", **{"X-Drive-Server": "1"})[0].status == 202
+  ask.server.preparer.step()
+  return ask(f"/small/{route}")
+
+
 @pytest.fixture
 def ask(disk):
-  running = server.Server(FakeMaker(), port=0, allowed=lambda here, host, port: host == f"127.0.0.1:{port}", bind="127.0.0.1")
+  running = server.Server(FakeMaker(), port=0, allowed=lambda here, host, port: host == f"127.0.0.1:{port}", bind="127.0.0.1",
+                          preparer=server.Preparer(lambda: True, start=Done, sleep=lambda _seconds: None))
   threading.Thread(target=running.serve_forever, daemon=True).start()
 
   def request(path, method="GET", **headers):
@@ -210,15 +232,28 @@ def test_only_private_addresses_of_wifi_count(monkeypatch):
 
 
 def test_large_downloads_wait_until_parked(ask):
-  ask.server.maker.is_parked = False
+  ask.server.maker.is_parked = ask.server.maker.may_download = False
   assert ask(f"/all/{NEW}")[0].status == 409 and ask("/drives")[0].status == 200
-  assert ask(f"/small/{NEW}")[0].status == 200
+  assert prepared(ask)[0].status == 200
+  ask.server.maker.may_download = True  # it stands still: they may be read, though no video is made
+  assert ask(f"/all/{NEW}")[0].status == 200
+
+
+def test_standing_still_for_a_while_is_enough_to_download():
+  clock, messages = [0.0], Messages()
+  parked = Parked(sm=messages, wifi=lambda: "", clock=lambda: clock[0], home=Home())
+  for seconds, standing in ((0, False), (10, False), (21, True)):
+    clock[0] = seconds
+    assert not parked() and parked.standing == standing
+  messages["carState"].vEgo = 3.0
+  assert not parked() and not parked.standing
 
 
 # Downloads that break off
 
 @pytest.mark.parametrize("path", (f"/logs/{NEW}", f"/all/{NEW}", f"/small/{NEW}"))
 def test_a_download_says_its_size_and_continues_where_it_broke_off(ask, path):
+  prepared(ask)
   answer, whole = ask(path)
   tag = answer.headers["ETag"]
   assert answer.status == 200 and int(answer.headers["Content-Length"]) == len(whole) and answer.headers["Accept-Ranges"] == "bytes" and tag
@@ -245,18 +280,142 @@ def test_logs_that_go_on_growing_do_not_change_a_download(ask, disk, monkeypatch
   assert zipfile.ZipFile(io.BytesIO(first[1])).read(f"{NEW}/system/comma.log") == b"one\n"
 
 
-def test_the_small_log_fits_a_message_and_says_what_is_missing(ask, disk, monkeypatch):
+def test_the_small_log_says_what_is_missing(ask, disk):
   folder = disk / "realdata" / f"{NEW}--1"
   (folder / "qlog.zst").write_bytes(b"x" * 3000)
-  monkeypatch.setattr(bundle, "QUICK_MOST", 2500)
-  small = zipfile.ZipFile(io.BytesIO(ask(f"/small/{NEW}")[1]))
-  names = small.namelist()
-  assert f"{NEW}/{NEW}--2/qlog.zst" in names and f"{NEW}/3d_view/camera_reports.jsonl" in names
-  assert not any("camera.hevc" in name or "rlog" in name for name in names)
-  about = json.loads(small.read(f"{NEW}/about.json"))
-  assert f"{NEW}--1/qlog.zst" in about["left_out"] and about["minutes"] == 3 and "jetlink" in about
+  log = zipfile.ZipFile(io.BytesIO(prepared(ask)[1]))
+  names = log.namelist()
+  assert f"{NEW}/{NEW}--2/qlog.zst" in names and f"{NEW}/3d_view/camera_reports.jsonl" in names and f"{NEW}/trouble_report.txt" in names
+  assert f"{NEW}/{NEW}--1/qlog.zst" not in names and not any("camera.hevc" in name or "rlog" in name for name in names)
+  about = json.loads(log.read(f"{NEW}/about.json"))
+  assert f"{NEW}--1/qlog.zst" in about["left_out"] and about["minutes"] == 3 and "jetlink" in about and about["detail"]["full"] == [0, 2]
   text = json.dumps(about).lower()
   assert "mapbox" not in text and "token" not in text and "password" not in text
+
+
+def test_a_phone_never_waits_for_a_small_log_without_an_answer(ask):
+  def state():
+    return next(drive["small"] for drive in json.loads(ask("/drives")[1])["drives"] if drive["route"] == NEW)
+  assert state() == {"state": "none"}
+  answer, page = ask(f"/small/{NEW}")  # the link itself, such as from a bookmark
+  assert answer.status == 202 and b'http-equiv="refresh"' in page and state() == {"state": "working"}
+  small.say(NEW, state="working", done=3, of=9)
+  assert state() == {"state": "working", "done": 3, "of": 9} and b"3 of 9" in ask(f"/small/{NEW}")[1]
+  ask.server.preparer.step()
+  answer, body = ask(f"/small/{NEW}")
+  assert answer.status == 200 and "small_log.zip" in answer.headers["Content-Disposition"] and state() == {"state": "done", "bytes": len(body)}
+
+
+def test_a_small_log_that_failed_says_why_and_can_be_tried_again(ask, monkeypatch):
+  class Killed(Done):
+    returncode = -9
+
+    def __init__(self, _route, jobs):
+      tried.append(jobs)
+  tried: list = []
+  preparer = ask.server.preparer
+  good, preparer._start = preparer._start, Killed
+  assert prepared(ask)[0].status == 202
+  assert tried == [server.TOGETHER, 1]  # once more with less memory
+  assert "memory" in preparer.state(drives.find(NEW))["why"]
+  preparer._start = good
+  assert prepared(ask)[0].status == 200
+
+
+def test_driving_off_and_parking_do_not_lose_what_a_small_log_has(disk):
+  parked, started = [True, True, False, False, True], []
+
+  class Long:
+    pid = 0
+
+    def __init__(self, _route, jobs):
+      started.append(jobs)
+      self.returncode, self.left = None, 3 if len(started) == 3 else 99
+
+    def poll(self):
+      self.left -= 1
+      self.returncode = 0 if self.left <= 0 else self.returncode
+      return self.returncode
+  preparer = server.Preparer(lambda: parked.pop(0) if len(parked) > 1 else parked[0], start=Long, sleep=lambda _seconds: None)
+  ended = []
+  preparer._end = lambda process: ended.append(process) if process.returncode is None else None
+  preparer.ask(NEW)
+  preparer.step()
+  assert started == [server.TOGETHER, 1, server.TOGETHER] and len(ended) == 2 and preparer.working is None
+
+
+def test_finished_minutes_are_not_cleaned_again(disk, monkeypatch):
+  drive, real, cleaned_now = drives.find(NEW), small.minute, []
+
+  def minute(work):
+    if len(cleaned_now) == 2:
+      raise RuntimeError("driven off")
+    cleaned_now.append(work)
+    real(work)
+  monkeypatch.setattr(small, "minute", minute)
+  with pytest.raises(RuntimeError):
+    small.make(drive)
+  monkeypatch.setattr(small, "minute", lambda work: (cleaned_now.append(work), real(work)))
+  assert not small.ready(drive)
+  small.make(drive)
+  assert len(cleaned_now) == 3 and small.ready(drive) and not (places.small(NEW) / small.MINUTES).exists()
+  (disk / "realdata" / f"{NEW}--3").mkdir()
+  (disk / "realdata" / f"{NEW}--3" / "qlog.zst").write_bytes((disk / "realdata" / f"{NEW}--2" / "qlog.zst").read_bytes())
+  os.utime(disk / "realdata" / f"{NEW}--3" / "qlog.zst", (2e9, 2e9))
+  assert not small.ready(drives.find(NEW))
+
+
+def test_several_at_a_time_make_the_same(disk):
+  one = zipfile.ZipFile(small.make(drives.find(NEW), 1))
+  first = {name: one.read(name) for name in one.namelist() if "about" not in name and "trouble" not in name}
+  several = zipfile.ZipFile(small.make(drives.find(NEW), 3))
+  assert first and first == {name: several.read(name) for name in first}
+
+
+def _ended(_work):
+  os.kill(os.getpid(), signal.SIGKILL)
+
+
+def test_one_that_is_ended_from_outside_is_not_waited_for():
+  with pytest.raises(BrokenProcessPool):
+    list(small._each(_ended, [1, 2, 3, 4], 2))
+
+
+def test_every_minute_of_a_long_drive_is_in_it_and_the_worst_in_full():
+  minutes = {number: {"full": 1000, "thin": 250, "bare": 50, "worth": 4.0 if number == 7 else 1.5 if number in (20, 30) else 0.0} for number in range(200)}
+  chosen, lost = small.choose(minutes, 14_000)
+  assert not lost and set(chosen) == set(minutes) and chosen[7] == "full" and chosen[20] == chosen[30] == "full"
+  assert sum(minutes[number][level] for number, level in chosen.items()) <= 14_000
+  assert set(small.choose(minutes, 1e9)[0].values()) == {"full"}
+  chosen, lost = small.choose(minutes, 5_000)
+  assert len(lost) == 100 and 7 in chosen and max(lost) < min(set(chosen) - {7, 20, 30})  # the newest stay
+
+
+def test_less_detail_keeps_every_event_and_thins_what_comes_all_the_time():
+  messages = [("carState", step * 10**8, b"c") for step in range(600)] + [("onroadEvents", step, b"e") for step in range(50)]
+  less = small._less(messages, small.BARE)
+  assert less.count(b"e") == 50 and 100 <= less.count(b"c") <= 150
+  assert small._less(messages, {}) == b"c" * 600 + b"e" * 50
+
+
+def test_of_many_system_logs_only_warnings_are_kept_and_of_long_reports_every_so_many(tmp_path, monkeypatch):
+  log = tmp_path / "swaglog.1"
+  log.write_text('{"msg": "a", "levelnum": 20}\n{"msg": "b", "levelnum": 40}\nplain\n')
+  assert small._lines(log, True) == log.read_bytes()
+  assert small._lines(log, False) == b'{"msg": "b", "levelnum": 40}\nplain\n'
+  reports = tmp_path / "camera_reports.jsonl"
+  reports.write_text("".join(f'{{"t":{number}}}\n' for number in range(1000, 2000)))
+  monkeypatch.setattr(small, "TEXT_MOST", 3000)
+  assert [json.loads(line)["t"] for line in small._lines(reports, False).splitlines()] == list(range(1000, 2000, 4))
+
+
+def test_a_lock_that_a_power_cut_left_does_not_keep_a_drive_recording(disk):
+  folder = disk / "realdata" / f"{NEW}--2"
+  (folder / "rlog.lock").touch()
+  assert drives.find(NEW).recording
+  for path in folder.iterdir():
+    os.utime(path, (1.7e9, 1.7e9))
+  assert not drives.find(NEW).recording
 
 
 def test_the_trouble_report_needs_no_parked_car_and_names_nobody(ask, monkeypatch, tmp_path):
@@ -457,10 +616,17 @@ def test_the_manager_runs_it_on_and_off_the_road():
   assert process.module == "openpilot.starpilot.drive_server.server" and process.should_run(True, None, None) and process.should_run(False, None, None)
 
 
-def test_the_newest_small_log_is_ready_before_it_is_asked_for(disk):
+def test_the_newest_small_log_is_prepared_before_it_is_asked_for(disk):
   maker = server.Maker(SimpleNamespace(why=""))
-  maker._make_ready()
-  made = places.made(NEW) / bundle.QUICK
-  first = made.stat().st_mtime_ns
-  maker._make_ready()  # once is enough
-  assert made.stat().st_mtime_ns == first and not (places.made(OLD) / bundle.QUICK).exists()
+  running = server.Server(maker, port=0, bind="127.0.0.1", preparer=server.Preparer(lambda: True, start=Done, sleep=lambda _seconds: None))
+  try:
+    maker._make_ready()
+    assert running.preparer._wanted == [NEW]
+    running.preparer.step()
+    assert small.ready(drives.find(NEW)) and not small.result(OLD).exists()
+    server.Maker._make_ready(SimpleNamespace(_told=None, prepare=maker.prepare))  # after a restart: it is still there
+    assert not running.preparer._wanted
+    running.preparer.working = NEW
+    assert maker.busy()  # videos wait for it
+  finally:
+    running.server_close()
