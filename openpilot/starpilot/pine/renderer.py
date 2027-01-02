@@ -362,7 +362,7 @@ class Renderer:
       api.restore(gl)
 
   def _look_from(self, scene: Scene) -> None:
-    camera = self._projection @ look_at(scene.eye, scene.look)
+    camera = (self._projection * np.array((scene.zoom, scene.zoom, 1.0, 1.0))[:, None]) @ look_at(scene.eye, scene.look)
     # The horizon, straight ahead of the viewer on the ground.
     level = np.subtract(scene.look, scene.eye)[:2] / max(math.dist(scene.look[:2], scene.eye[:2]), 1e-6) * 5000
     ahead = camera @ np.array((scene.eye[0] + level[0], scene.eye[1] + level[1], 0, 1.0))

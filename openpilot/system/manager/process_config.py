@@ -11,6 +11,7 @@ from openpilot.starpilot.models.recovery_process import ModeldProcess
 from openpilot.starpilot.system.jetlink.process import JetlinkProcess
 from openpilot.starpilot.sentry_mode.preferences import enabled as sentry_enabled
 from openpilot.starpilot.galaxy.camera_request import requested as camera_requested
+from openpilot.starpilot.pine.rear.choices import cable_wanted as rear_camera
 from openpilot.starpilot.spot_monitor.preferences import enabled as vasm_enabled
 from openpilot.starpilot.spot_monitor.inference import DEFAULT_MODEL_PATH
 
@@ -108,6 +109,13 @@ def spotify_enabled(started: bool, params: Params, CP: car.CarParams) -> bool:
   return COMMA_HARDWARE and platform.system() == "Linux" and enabled()
 
 
+rear_camera_wanted = rear_camera()
+
+
+def rear_camera_on(started: bool, params: Params, CP: car.CarParams) -> bool:
+  return rear_camera_wanted()
+
+
 def jetlink_enabled(started: bool, params: Params, CP: car.CarParams) -> bool:
   if not COMMA_HARDWARE or platform.system() != 'Linux':
     return False
@@ -194,6 +202,9 @@ procs = [
   ),
   # Drives to watch and download over the comma's own hotspot, and the videos with the 3D view beside the road.
   PythonProcess("drive_server", "openpilot.starpilot.drive_server.server", always_run,
+                enabled=COMMA_HARDWARE and not os.environ.get('OPENPILOT_PREFIX'), restart_on_exit=True),
+  # What a camera on the trunk sees, from a computer in the car.
+  PythonProcess("pine_rear", "openpilot.starpilot.pine.rear.receiver", rear_camera_on,
                 enabled=COMMA_HARDWARE and not os.environ.get('OPENPILOT_PREFIX'), restart_on_exit=True),
   PythonProcess("netwatchd", "openpilot.starpilot.system.netwatch", galaxy_local,
                 enabled=COMMA_HARDWARE and not os.environ.get('OPENPILOT_PREFIX'), restart_on_exit=True),

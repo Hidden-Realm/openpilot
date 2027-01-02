@@ -313,6 +313,15 @@ class JoiningModelState:
     # that wakes ~300 times a second and takes 6 to 11 % of a core inside modeld
     self._in_control = value
 
+  def clear_turn_desire(self) -> None:
+    # sunnypilot's modeld_v2, on the frame a turn ends: the turn out of the
+    # small model's desire history, whichever drives. Under the large model it
+    # stands still, and a hand-back resets it whole (reset_small). The large
+    # model's desire history is the host's (queues.PolicyQueues), which the
+    # link only resets whole (RESET_QUEUES): there a turn runs out as before.
+    # Stock modeld's ModelState has none
+    getattr(self._small, 'clear_turn_desire', lambda: None)()
+
   def __getattr__(self, name):
     # Only for names this class does not define, so a read that a comma or
     # sunnypilot sync adds is not an AttributeError on the frame thread (modeld
@@ -417,11 +426,12 @@ class JoiningModelState:
 
   def _demote(self, why: str) -> None:
     """Back to the small model, from a reset history. On the frame thread, so
-    nothing here waits: the join thread reads the port, reports and closes
-    the link, moments later. Counted as a lost link or a hand-back for lag,
-    and backed off."""
+    nothing here waits but for an early warp in hand, which has the GPU the
+    small model is about to use: the join thread reads the port, reports and
+    closes the link, moments later. Counted as a lost link or a hand-back for
+    lag, and backed off."""
     big, self._big = self._big, None
-    # nothing more of this model's goes ahead on the link, from this frame on
+    # nothing more of this model's goes ahead on the link, or uses the GPU, from this frame on
     getattr(big, 'stop_ahead', lambda wait: None)(wait=False)
     if why in LAGS:
       self._lags += 1
@@ -790,7 +800,7 @@ def join(parts, cam_w: int, cam_h: int, small) -> JoiningModelState:
     try:
       # the fork's own reset of its small model, else jetlink's from its shape
       ready['reset_small'] = getattr(op, 'small_reset', lambda small: None)(small) or prepare_reset(small)
-      # the fork's own warp, else openpilot's driving warp pickle
+      # the fork's own warp, else openpilot's driving warp
       warp = getattr(op, 'model_warp', lambda *args: None)(small, cam_w, cam_h, *geometry)
       if warp is None:
         warp = Warp(parts.warps.load(cam_w, cam_h, *geometry), face.frame_size(cam_w, cam_h))

@@ -60,6 +60,7 @@ class Camera:
   rotation: np.ndarray
   up: float  # m, height above the road
   round: bool = False  # a fisheye
+  clear: bool = False  # nothing of our own car is before it, as there is before the ones behind the windshield
 
   @classmethod
   def mounted(cls, width: int, height: int, focal: float, rpy, up: float, wide_from_device=(0.0, 0.0, 0.0), fisheye: bool = False) -> Camera:

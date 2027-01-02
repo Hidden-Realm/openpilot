@@ -96,6 +96,7 @@ class Scene:
   kept: list[Remembered] = field(default_factory=list)
   eye: tuple[float, float, float] = (-12.6, 0.0, 5.0)
   look: tuple[float, float, float] = (13.0, 0.0, 0.0)
+  zoom: float = 1.0  # a longer lens above 1, a shorter one below
 
   def __post_init__(self):
     self.strips = self.ground.reshape(ROWS, COLUMNS, 2, STRIP_VALUES)

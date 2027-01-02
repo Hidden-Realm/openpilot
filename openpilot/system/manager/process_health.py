@@ -5,7 +5,7 @@
 # A dead Jetlink owner sends the drive back to the small model.
 # Neither do music, maps to look at, and pages and links for a phone take part in driving: one of them being
 # restarted must not keep openpilot from engaging.
-ANCILLARY_PROCESSES = frozenset({'starportd', 'galaxy_hotspot', 'jetlinkd', 'netwatchd', 'drive_server', 'spotifyd', 'navtilesd',
+ANCILLARY_PROCESSES = frozenset({'starportd', 'galaxy_hotspot', 'jetlinkd', 'netwatchd', 'drive_server', 'pine_rear', 'spotifyd', 'navtilesd',
                                  'galaxy', 'galaxy_phone', 'companion_uplink', 'usage_stats'})
 
 

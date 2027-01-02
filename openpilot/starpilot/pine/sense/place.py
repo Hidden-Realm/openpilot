@@ -206,6 +206,8 @@ def _on_road(view: np.ndarray, road: float) -> np.ndarray:
 def _framed(boxes: np.ndarray, camera) -> np.ndarray:
   """Which sides (n, 4) may be hidden by our own car, however clearly the box ends there."""
   hidden = np.zeros(boxes.shape, bool)
+  if camera.clear:
+    return hidden
   for number, (left, _, right, bottom) in enumerate(boxes):
     one, other = (math.atan2(*camera.direction(u, camera.height / 2)[1::-1]) for u in (left, right))
     hidden[number, 0], hidden[number, 2] = one > PILLAR, other < -PILLAR

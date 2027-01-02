@@ -36,6 +36,12 @@ SIDEWAYS = 0.5  # m/s, how fast a vehicle may slip sideways
 SPARE = 0.1  # m that two outlines may touch, all around
 CLEAR = 62.0  # m
 BEHIND = -45.0  # m, what was passed this long ago is forgotten
+FAR_BEHIND = -120.0  # m, the same while a rear camera sees it
+REAR_LATE = 1.0  # s after which a rear camera's last word counts for nothing
+REAR_MISSES = 0.7  # s without a word about a moving vehicle where the rear camera would see it, after which it is gone
+REAR_EDGE = math.radians(7), 2.0  # inside the edge of its picture, and m behind it, from where it surely would
+SAME_BEHIND = 4.0, 1.2, 2.0  # m along the road, and more per second out of sight, and m to the side: the one that was there before
+ROUGH_BEHIND = 0.5, 0.02, 0.3  # m, and per meter away, how unsure a rear camera's distance is, and m to the side
 ALIKE = 0.26  # overlap of an expected and a found box that makes them one thing
 SMALL = ("person", "bicycle", "motorcycle")
 FORGET_SEEN, FORGET_UNSEEN = 0.45, 1.2  # s without a sighting where it should be visible, and for a moving one out of view
@@ -95,7 +101,9 @@ class Track:
   hits: int = 0
   born: float = 0.0
   seen: float = 0.0
+  own: float = -1e9  # when it was last seen by a camera of the comma
   beside: float = -1e9  # when it was last seen through a side window
+  rear: float = -1e9  # when a rear camera last saw it
   steadied: bool = False  # its speed was brought closer to ours, for want of a sight of it
   gone: float = 0.0  # s it should have been visible and was not
   missed: int = 0  # looks that should have shown it and did not
@@ -146,6 +154,9 @@ class Window:
 
 
 class Tracker:
+  curves = BESIDE  # where traffic is taken through the curves: from, to and how far aside, m
+  unseen = 0.25  # s out of sight, from when it is
+
   def __init__(self):
     self.tracks: list[Track] = []
     self.place = np.zeros(2)
@@ -156,6 +167,10 @@ class Tracker:
     self._next = 1
     self._monitored = False  # the car has a blind-spot monitor
     self._clear_for = [0.0, 0.0]  # s it has said that nothing is there, left and right
+    self._behind: dict[int, int] = {}  # which track each of the rear camera's numbers is
+    self._rear_sees: tuple[float, float, float] | None = None  # where that camera is, and how far to each side it sees
+    self._rear_at = -1e9
+    self.lane: tuple[float, float, float] | None = None  # where our lane leads, seen from the car: direction, bend (1/m), and when that was
 
   # Our own motion
 
@@ -168,8 +183,28 @@ class Tracker:
     self.place += np.array((math.cos(middle), math.sin(middle))) * speed * dt
     self.heading += turn * dt
     self.clock += dt
+    bend = self.lane[1] if self.lane is not None and self.clock - self.lane[2] < 1.0 else turn / speed if abs(speed) > 1 else 0.0
     for track in self.tracks:
+      if track.moving and abs(speed) > FAST and self.clock - track.seen > self.unseen:
+        self._with_the_road(track, bend, dt)
       self._predict(track, dt)
+
+  def _with_the_road(self, track: Track, bend: float, dt: float) -> None:
+    """Traffic beside us that no camera sees takes the curves that the road takes, and stays in its lane while we change ours, instead of
+    going straight on into us or off the road."""
+    x, y = self._to_car(track.state[:2])
+    along = math.cos(self.heading) * track.state[2] + math.sin(self.heading) * track.state[3]
+    first, last, aside = self.curves
+    if not (first < x < last and abs(y) < aside and abs(along) > FAST):
+      return
+    angle = bend * along * dt
+    if self.unseen > 0 and self.lane is not None and self.clock - self.lane[2] < 1.0:
+      off = turned(math.atan2(track.state[3], track.state[2]) - self.heading - self.lane[0] - bend * x - (math.pi if along < 0 else 0.0))
+      if abs(off) < 0.15:
+        angle -= off * min(dt / 0.5, 1.0)
+    c, s = math.cos(angle), math.sin(angle)
+    track.state[2:] = np.array(((c, -s), (s, c))) @ track.state[2:]
+    track.yaw = turned(track.yaw + angle)
 
   @staticmethod
   def _predict(track: Track, dt: float) -> None:
@@ -204,6 +239,84 @@ class Tracker:
         gain = track.cover[:, :2] @ np.linalg.inv(track.cover[:2, :2] + spread)
         track.state = track.state + gain @ (self._to_map(seen[0], y) - track.state[:2])
         track.cover = track.cover - gain @ track.cover[:2]
+
+  # The rear camera
+
+  def from_behind(self, cars: list, sees, old: float, turn: float) -> None:
+    """What the rear camera's computer follows (rear/protocol.py), as it was ``old`` seconds ago. Behind us it knows better than anything here;
+    who it was before it got into that camera's sight, and who it is once it has come past us, is known here."""
+    self._rear_sees, self._rear_at = (tuple(sees) if sees else None), self.clock
+    c, s = math.cos(-turn * old), math.sin(-turn * old)
+    told = {}
+    for number, kind, x, y, yaw, vx, vy, moving, scale in cars:
+      x, y = x + (vx - self.speed) * old, y + vy * old
+      told[number] = kind, x * c - y * s, x * s + y * c, yaw - turn * old, vx * c - vy * s, vx * s + vy * c, moving, scale
+    known = {track.id: track for track in self.tracks}
+    self._behind = {number: held for number, held in self._behind.items() if number in told and held in known}
+    for number, (kind, x, y, yaw, vx, vy, moving, scale) in sorted(told.items(), key=lambda one: abs(one[1][1])):
+      track = known.get(self._behind.get(number, 0))
+      if track is not None and abs(self._to_car(track.state[:2])[0] - x) > 12:
+        track = None
+      track = track or self._there_before(kind, x, y)
+      if track is None:
+        if x > 2.0:
+          continue  # ahead of us a rear camera sees nothing
+        point = self._to_map(x, y)
+        track = Track(self._next, np.concatenate((point, np.zeros(2))), np.eye(4), born=self.clock, yaw=self.heading + yaw)
+        self._next += 1
+        self.tracks.append(track)
+        self._tell(track, kind, x, y, yaw, vx, vy, moving, scale, at_once=True)
+      elif self.clock - track.own > 0.3 or x < -4.0:
+        self._tell(track, kind, x, y, yaw, vx, vy, moving, scale)
+      else:
+        track.rear = self.clock
+      self._behind[number] = track.id
+    self.tracks = [track for track in self.tracks if not self._over(track, *self._to_car(track.state[:2]))]
+    self._part()
+
+  def _there_before(self, kind: str, x: float, y: float) -> Track | None:
+    """The track of something that came into the rear camera's sight."""
+    best, least, taken = None, 1.0, set(self._behind.values())
+    for track in self.tracks:
+      if track.id in taken or "light" in track.kinds or (kind in VEHICLES) != bool(track.kinds.keys() & set(VEHICLES)):
+        continue
+      at_x, at_y = self._to_car(track.state[:2])
+      along, more, aside = SAME_BEHIND
+      apart = max(abs(at_x - x) / (along + more * min(self.clock - track.seen, 4.0)), abs(at_y - y) / aside)
+      if apart < least:
+        best, least = track, apart
+    return best
+
+  def _tell(self, track: Track, kind: str, x: float, y: float, yaw: float, vx: float, vy: float, moving: bool, scale: float,
+            at_once: bool = False) -> None:
+    c, s = math.cos(self.heading), math.sin(self.heading)
+    now = np.concatenate((self._to_map(x, y), (c * vx - s * vy, s * vx + c * vy)))
+    # It comes smoothed already: only a step to it from what was known here is eased.
+    far = math.hypot(*(now[:2] - track.state[:2])) > 6.0
+    track.state = now if at_once or far else track.state + (now - track.state) * np.array((0.7, 0.7, 0.6, 0.6))
+    along = ROUGH_BEHIND[0] + ROUGH_BEHIND[1] * math.hypot(x, y)
+    spread = np.diag((along ** 2, ROUGH_BEHIND[2] ** 2))
+    axes = np.array(((c, -s), (s, c)))
+    track.cover = np.zeros((4, 4))
+    track.cover[:2, :2], track.cover[2:, 2:] = axes @ spread @ axes.T, np.eye(2)
+    track.seen = track.rear = self.clock
+    track.gone, track.missed, track.doubt, track.steadied = 0.0, 0, 0, False
+    track.kinds = {name: votes * 0.95 for name, votes in track.kinds.items()}
+    track.kinds[kind] = track.kinds.get(kind, 0.0) + 0.3
+    track.hits, track.proof = max(track.hits, 6), max(track.proof, 2.0)
+    track.scale += (min(max(scale, 0.88), 1.12) - track.scale) * (1.0 if at_once else 0.1)
+    track.moving, track.clear = moving, True
+    track.yaw = turned(track.yaw + turned(self.heading + yaw - track.yaw) * (1.0 if at_once else 0.5))
+    ours = math.cos(yaw) > 0
+    track.way, track.turn = (self.heading, 1 if ours else -1), 0 if ours else 4
+
+  def _missed_behind(self, track: Track, x: float, y: float) -> bool:
+    """Whether the rear camera would show a moving vehicle where it should be by now, and does not."""
+    if self._rear_sees is None or self.clock - self._rear_at > REAR_LATE or self.clock - max(track.rear, track.own) < REAR_MISSES:
+      return False
+    at_x, at_y, half = self._rear_sees
+    back = at_x - x - SIZES[track.kind][0] / 2
+    return x > FAR_BEHIND / 2 and back > REAR_EDGE[1] and math.atan2(abs(y - at_y), back) < half - REAR_EDGE[0]
 
   def places(self) -> list[tuple[float, float]]:
     """Where vehicles are now, from the car."""
@@ -355,7 +468,10 @@ class Tracker:
   def _over(self, track: Track, x: float, y: float) -> bool:
     """Whether a track is to be forgotten."""
     hidden = self.clock - track.seen
-    if not BEHIND < x < 125 or abs(y) > 45 or track.hits < FOUND_TWICE and hidden > 0.6 + 0.4 * (track.missed == 0):
+    far = FAR_BEHIND if self.clock - track.rear < REAR_LATE else BEHIND
+    if not far < x < 125 or abs(y) > 45 or track.hits < FOUND_TWICE and hidden > 0.6 + 0.4 * (track.missed == 0):
+      return True
+    if track.moving and self._missed_behind(track, x, y):
       return True
     known = track.hits > 3
     if track.gone > (FORGET_SEEN if known else 0.45) and track.missed >= MISSES + (track.hits > 7) or \
@@ -467,7 +583,8 @@ class Tracker:
     self._describe(track, seen, found)
 
   def _describe(self, track: Track, seen: Sighting, found: bool = True) -> None:
-    track.seen, track.steadied = self.clock, False
+    track.seen = track.own = self.clock
+    track.steadied = False
     if not found:
       track.follows += 1
       track.proof += FOLLOWED
@@ -525,7 +642,7 @@ class Tracker:
     """Which way it points: what the pictures say, what is usual there, and where it drives."""
     if seen.looks is not None:
       track.turns = track.turns * HOLD + np.clip(seen.looks, -5.0, 0.0)
-    likely = track.turns + USUAL + RARELY_SLANTED * min(max(self.speed - 7.0, 0.0) / 2.0, 4.0) + (AGAINST if flow < 0 else WITH if flow > 0 else 0.0)
+    likely = track.turns + USUAL + RARELY_SLANTED * min(max(abs(self.speed) - 7.0, 0.0) / 2.0, 4.0) + (AGAINST if flow < 0 else WITH if flow > 0 else 0.0)
     if track.moving:
       # Nothing drives sideways, and hardly anything backward.
       heading = math.atan2(track.state[3], track.state[2]) - road
@@ -541,7 +658,7 @@ class Tracker:
       way = math.atan2(track.state[3], track.state[2])
       # Between two of the eight, such as in a turn, it points where it goes.
       sure = track.hits > 4 and math.sqrt(max(track.cover[2, 2], track.cover[3, 3])) < 0.3 * speed
-      if speed > 3.0 and sure and self.speed < SLOW and 0.35 < abs(turned(way - goal)) < 0.9:
+      if speed > 3.0 and sure and abs(self.speed) < SLOW and 0.35 < abs(turned(way - goal)) < 0.9:
         goal = way
     elif track.turn % 2:
       # Seen halfway between two directions: as far toward the likelier neighbor as that one is likely.
@@ -632,7 +749,8 @@ class Tracker:
         continue  # where something is by now that was not found for so long is wrong as often as right
       if track.doubt >= min(track.hits, 3) and x > CLOSE_BY:
         continue  # it can be followed, but the detector missed it as often as it found it
-      if x < BEHIND or (track.moving or "light" in track.kinds) and hidden > FORGET_UNSEEN + 0.3 and not self._alongside(track, x, y, hidden):
+      passes = track.moving or "light" in track.kinds
+      if x < BEHIND and self.clock - track.rear > REAR_LATE or passes and hidden > FORGET_UNSEEN + 0.3 and not self._alongside(track, x, y, hidden):
         continue  # also while the detector rests and nothing is cleared away
       if path is not None and not track.moving and "light" not in track.kinds and x > 2 and (through := path(x + 6.0)) is not None and abs(y - through) < 1.2:
         continue

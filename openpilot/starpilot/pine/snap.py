@@ -36,6 +36,34 @@ def unsure(x: float, y: float) -> float:
 
 
 @dataclass
+class Behind:
+  """The same road where the car has come from, as it was seen then."""
+  places: np.ndarray  # (lines, points) m ahead, so below zero, falling
+  sides: np.ndarray  # (lines, points) m to the left
+  known: np.ndarray  # (lines, points) how clearly each was seen, 0 to 1
+  rows: list[int]  # which of these are the road's ``lines``, in the same order
+  yellow: int | None
+
+  @property
+  def end(self) -> float:
+    return float(self.places[0, -1])
+
+  def at(self, row: int, x: float) -> float | None:
+    """How far to the left a line is there, or None where it was not seen."""
+    if row > 1 and np.interp(-x, -self.places[row], self.known[row]) < 0.3:
+      return None
+    return float(np.interp(-x, -self.places[row], self.sides[row]))
+
+  def heading(self, x: float) -> float:
+    """By the lines, which run as the road does; its sides may only get wider there."""
+    first, last = min(x + 5.0, 0.0), max(x - 5.0, self.end)
+    steps = [(one, other) for row in self.rows if (one := self.at(row, first)) is not None and (other := self.at(row, last)) is not None]
+    if not steps:
+      steps = [(self.at(row, first) or 0.0, self.at(row, last) or 0.0) for row in (0, 1)]
+    return math.atan2(sum(one - other for one, other in steps) / len(steps), max(first - last, 1.0))
+
+
+@dataclass
 class Road:
   """Our own road as it is seen now, in functions of the distance ahead."""
   lines: list[np.ndarray]  # every line that is clearly seen, at ``places``
@@ -47,6 +75,7 @@ class Road:
   places: np.ndarray
   end: float  # m ahead up to which any of this holds
   shared: tuple[np.ndarray, np.ndarray] | None = None  # both sides of a lane that both directions turn from
+  behind: Behind | None = None
 
 
 @dataclass
@@ -55,6 +84,7 @@ class Fit:
   yaw: float
   x: float
   lane: float | None = None  # the middle of the lane it is in, if it is in one
+  bend: float = 0.0  # 1 / m, how the road turns to the left there for whoever drives the way it points
 
 
 def _split(lines: list[float]) -> list[float]:
@@ -68,35 +98,37 @@ def _split(lines: list[float]) -> list[float]:
 
 def on_road(road: Road, x: float, y: float, yaw: float, moving: bool, half: float, was: float | None) -> Fit | None:
   """On our own road. ``was`` is the lane it was in before."""
-  if not -25.0 < x < road.end:
+  past = road.behind if road.behind is not None and x < -3.0 else None
+  if not (-25.0 if past is None else past.end) < x < road.end:
     return None
   ahead = max(x, 0.0)
 
   def at(line: np.ndarray) -> float:
     return float(np.interp(ahead, road.places, line))
-  left, right = at(road.left), at(road.right)
+  left, right = (at(road.left), at(road.right)) if past is None else (past.at(0, x), past.at(1, x))
   if not right - BESIDE < y < left + BESIDE:
     return None
-  heading = road.heading(ahead)
+  heading = road.heading(ahead) if past is None else past.heading(x)
+  bend = (road.heading(ahead + 6.0) - road.heading(ahead)) / 6.0 if past is None else (past.heading(x + 3.0) - past.heading(x - 3.0)) / 6.0
   off = turned(yaw - heading)
   theirs = abs(off) > math.pi / 2
   if abs(off if not theirs else turned(off + math.pi)) > ALONG:
     return None
-  way = turned(heading + math.pi) if theirs else heading
+  way, bend = (turned(heading + math.pi), -bend) if theirs else (heading, bend)
   error = unsure(x, y)
-  lines = sorted((at(line) for line in road.lines), reverse=True)
+  lines = sorted((at(line) for line in road.lines) if past is None else (side for row in past.rows if (side := past.at(row, x)) is not None), reverse=True)
   if not moving and (y > left - CURB or y < right + CURB):
     # Parked at the side: out of the lane it would reach into, and no farther.
     sign = 1.0 if y > (left + right) / 2 else -1.0
     inner = max((line * sign for line in lines if line * sign < y * sign + half), default=None)
     if inner is not None and 0 < (need := inner + half + CLEAR - y * sign) < error and inner + 2 * half < max(left * sign, right * sign) + 1.5:
       y += need * sign
-    return Fit(y, way, x)
-  yellow = None if road.yellow is None else at(road.yellow)
+    return Fit(y, way, x, None, bend)
+  yellow = None if road.yellow is None else at(road.yellow) if past is None else None if past.yellow is None else past.at(past.yellow, x)
   edges = [value for value, sure in ((left, road.sure[0]), (right, road.sure[1])) if sure]
   known = sorted({round(value, 2) for value in lines + [edge for edge in edges if all(abs(edge - line) > 2.3 for line in lines)]}, reverse=True)
   if not known:
-    return Fit(y, way, x)
+    return Fit(y, way, x, None, bend)
   # Beyond the last line there may be another lane.
   middles = [known[0] + LANE / 2, *_split(known), known[-1] - LANE / 2]
   if yellow is not None:
@@ -104,17 +136,17 @@ def on_road(road: Road, x: float, y: float, yaw: float, moving: bool, half: floa
     if theirs:
       middles += [yellow + LANE * (index + 0.5) for index in range(2) if all(abs(yellow + LANE * (index + 0.5) - middle) > 1.8 for middle in middles)]
       if y < yellow + half - error:
-        return Fit(y, way, x)  # truly on our side
-  if road.shared is not None:
+        return Fit(y, way, x, None, bend)  # truly on our side
+  if road.shared is not None and past is None:
     one, other = at(road.shared[0]), at(road.shared[1])
     middles = [middle for middle in middles if not other < middle < one] + [(one + other) / 2]
   if not middles:
-    return Fit(y, way, x)
+    return Fit(y, way, x, None, bend)
   middle = min(middles, key=lambda middle: abs(middle - y) - (HOLDS if was is not None and abs(middle - was) < 1.2 else 0.0))
   off = y - middle
   if abs(off) > LANE / 2 + error:
-    return Fit(y, way, x)
-  return Fit(middle + min(max(off * STRAYS[0], -STRAYS[1]), STRAYS[1]), way, x, middle)
+    return Fit(y, way, x, None, bend)
+  return Fit(middle + min(max(off * STRAYS[0], -STRAYS[1]), STRAYS[1]), way, x, middle, bend)
 
 
 @dataclass

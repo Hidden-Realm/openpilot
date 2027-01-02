@@ -13,7 +13,7 @@ from openpilot.starpilot.pine.mapped import LEFT, MIDDLE, OUR_ROAD, OPPOSITE, RI
 from openpilot.starpilot.pine.scene import (DISTANCE, DOUBLE, MAPPED, OURS, PAINT, ROAD, ROW_EDGES, ROW_LANES, ROW_STOPS, WALK,
                                                                   YELLOW, Scene)
 from openpilot.starpilot.pine.sense.roadmap import AGREES, CONFLICT, OFF, RoadMap, Roads, View, _clip
-from openpilot.starpilot.pine.sense.worker import Eyes
+from openpilot.starpilot.pine.sense.eyes import Eyes
 from openpilot.starpilot.pine.world import World
 from openpilot.starpilot.pine.tests.test_view import drive, model, named
 

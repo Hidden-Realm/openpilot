@@ -11,7 +11,7 @@ from openpilot.starpilot.pine.sense.detector import Found, Looked
 from openpilot.starpilot.pine.sense.flow import Carried, Flow, moved
 from openpilot.starpilot.pine.sense.tracks import Sighting, Tracker
 from openpilot.starpilot.pine.sense.view_from import Camera
-from openpilot.starpilot.pine.sense.worker import Eyes, Looking
+from openpilot.starpilot.pine.sense.eyes import Eyes, Looking
 
 WIDE, TALL = 1344, 760
 

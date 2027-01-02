@@ -64,6 +64,10 @@ class Tape:
         for held in (self.seen, self.paint):
           held[:-gone] = held[gone:].copy()
           held[-gone:] = 0
+      elif -TAPE < gone < 0:  # a camera that looks back: the road comes into its picture close by and goes away from it
+        for held in (self.seen, self.paint):
+          held[-gone:] = held[:gone].copy()
+          held[:-gone] = 0
       else:
         self.seen[:], self.paint[:] = 0, 0
       self.start = start
@@ -123,6 +127,8 @@ class Line:
 
 class PaintReader:
   """``update`` looks once. ``result`` lists what is known: model lines by number, further ones by side."""
+  judged = JUDGED
+  rarely_yellow = "right"  # the side of us where yellow paint is rare
 
   def __init__(self):
     self.lines: dict[int, Line] = {}  # the model's, 0-3 from left to right
@@ -144,10 +150,10 @@ class PaintReader:
     lanes away is a meter from where it would be on flat ground."""
     self._rise = np.zeros(len(AHEAD)) if rise is None else rise
     self._renumber(lines[:, 0])
-    driven, self._looked = self.travel - self._looked, self.travel
+    driven, self._looked = abs(self.travel - self._looked), self.travel
     for number in range(4):
       if sure[number] > 0.15:
-        self._read(self.lines.setdefault(number, Line(right=number >= 2)), picture, lines[number], blocked, dt)
+        self._read(self.lines.setdefault(number, Line(right=self._rarely(number >= 2))), picture, lines[number], blocked, dt)
     for side, sign, outer, inner, edge in (("left", 1.0, 0, 1, 0), ("right", -1.0, 3, 2, 1)):
       base = outer if sure[outer] > SURE else inner
       if sure[base] <= SURE:
@@ -167,11 +173,14 @@ class PaintReader:
     if shift:
       self.lines = {number + shift: line for number, line in self.lines.items() if 0 <= number + shift < 4}
       for number, line in self.lines.items():
-        line.right = number >= 2
+        line.right = self._rarely(number >= 2)
       self.further = {"left": [], "right": []}
       for profile in self._profile.values():
         profile[:] = 0
     self._held = np.array(now, np.float64)
+
+  def _rarely(self, right: bool) -> bool:
+    return right == (self.rarely_yellow == "right")
 
   def _rebase(self, side: str, base: int, moved: float) -> None:
     self._base[side] = base
@@ -211,7 +220,7 @@ class PaintReader:
     for place in found:
       line = next((line for line in held if abs(line.offset - place) < 0.9), None)
       if line is None:
-        line = Line(base=base, offset=place, right=sign < 0)
+        line = Line(base=base, offset=place, right=self._rarely(sign < 0))
         held.append(line)
       line.offset += (place - line.offset) * 0.3
       line.proven = min(line.proven + driven, 2.5 * CONFIRM)
@@ -223,7 +232,7 @@ class PaintReader:
 
   def result(self) -> list[tuple]:
     """(model line, meters left of it, style or None, dash spacing, where a dash's middle is) per line; styles are the bits above."""
-    known = [(number, 0.0, line.style, line.period, line.phase - self.travel) for number, line in self.lines.items() if self.travel - line.read < FADES]
+    known = [(number, 0.0, line.style, line.period, line.phase - self.travel) for number, line in self.lines.items() if abs(self.travel - line.read) < FADES]
     for side, sign in (("left", 1.0), ("right", -1.0)):
       known += [(line.base, sign * line.offset, line.style, line.period, line.phase - self.travel)
                 for line in self.further[side] if line.proven >= CONFIRM and line.style is not None]
@@ -275,7 +284,7 @@ class PaintReader:
     if not self._is_double(line):
       halves |= painted.any(axis=1)[:, None]
 
-    first = int(np.floor((self.travel - 50.0) / STEP))
+    first = int(np.floor((self.travel + self.judged[0] - 20.0) / STEP))
     line.tape.move_to(first)
     places = np.round((self.travel + AHEAD) / STEP).astype(int)
     line.tape.add(places, rows * np.interp(AHEAD, (6, 20, 46), (1.0, 1.0, 0.25)), halves.astype(np.float32))
@@ -334,7 +343,7 @@ class PaintReader:
   def _judge(self, line: Line) -> None:
     tape = line.tape
     here = (self.travel / STEP) - tape.start
-    a, b = max(int(here + JUDGED[0] / STEP), 0), min(int(here + JUDGED[1] / STEP), TAPE)
+    a, b = max(int(here + self.judged[0] / STEP), 0), min(int(here + self.judged[1] / STEP), TAPE)
     seen = tape.seen[a:b]
     sides = [pattern(tape.paint[a:b, side], seen) for side in (0, 1)]
     if not all(side[0] for side in sides):
@@ -350,7 +359,7 @@ class PaintReader:
       line.since = None
     elif line.since is None:
       line.since = self.travel
-    if line.since is not None and self.travel - line.since < LASTS:
+    if line.since is not None and abs(self.travel - line.since) < LASTS:
       return
     line.style, line.since = style, None
     for kind, period, shift in sides:

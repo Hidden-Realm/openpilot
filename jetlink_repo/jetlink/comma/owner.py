@@ -80,8 +80,14 @@ LENDER_BACKOFF = 30.0
 WORKER_BACKOFF = 300.0
 SHUTDOWN_RETRY = 2.0      # a shutdown run that exited with the request still there
 WORKER_GRACE = 10.0
+# StarPilot: failures to present a gadget with the rear camera's interface until it goes without
+REAR_TRIES = 2
 # after a fetch run that stopped or failed for a reason other than the network
 FETCH_BACKOFF = 30.0
+# a fetch run told to stop, before it is killed. Short: a stalled read holds it
+# for up to 20 s, a power-off may be waiting for the owner, and a kill costs no
+# more than the stop does, since whole pieces are on record as they finish
+FETCH_GRACE = 2.0
 # the fetch run's exit status (jetlink.openpilot.fetch EXIT_*), written out:
 # this module imports no jetlink.openpilot
 FETCH_FETCHED = 2
@@ -188,7 +194,8 @@ class Owner:
     self.fetch_state: str | None = None            # 'waiting' for the network, 'unfinished', or None
     self.next_fetch = 0.0
     self.fetched = False                           # a fetch run got the pick: a reason for a provisioning run
-    self.fetch_poke = False                        # a provisioning run ended with work left since the last fetch run
+    # why a fetch run should look again whatever the params say, since the last one
+    self.fetch_poke: str | None = None
     self.worker_cwd = cwd
     self.worker_env = dict(env or {})
     # mode(), offroad() and marks(): the link setting, whether the car is
@@ -222,6 +229,10 @@ class Owner:
     self.configured = False             # attached, as of the last step: for the edges
     self.dialed = False                 # a phone dialed in since the last run
     self.built_ios: bool | None = None  # what the gadget was built for; None until looked at
+    # StarPilot: whether it has the rear camera's interface, and that this comma could not build one that has
+    self.built_rear = False
+    self.rear_refused = False
+    self.rear_failures = 0
     self._peer: str | None = None       # the phone published as dialed in
     self.net_ready = False              # usb0 configured for this bind
     self.next_net_attempt = 0.0
@@ -329,6 +340,7 @@ class Owner:
       self.net_ready = False
       self.next_net_attempt = 0.0
       self.ep0_busy = False
+      self.rear_failures = 0
       return True
     except OSError as e:
       if e.errno == errno.EBUSY and os.path.basename(os.fsdecode(e.filename or '')) == 'ep0':
@@ -348,6 +360,10 @@ class Owner:
 
   def _open_failed(self) -> bool:
     gadget.log.exception("jetlink: could not present the gadget")
+    if self.built_rear:
+      # StarPilot: with the rear camera's interface the controller may not take it: then without (switch_mode)
+      self.rear_failures += 1
+      self.rear_refused = self.rear_refused or self.rear_failures >= REAR_TRIES
     self.next_attempt = time.monotonic() + RECONNECT_BACKOFF
     return False
 
@@ -368,15 +384,29 @@ class Owner:
     now = time.monotonic()
     if now < self.next_gadget_attempt and ios == self.failed_ios:
       return False
-    if not gadget.setup_gadget(ios):
+    rear = self.rear_wanted(ios)
+    built = gadget.setup_gadget(ios, rear=True) if rear else gadget.setup_gadget(ios)
+    if not built and rear and gadget.other_gadget() is None:
+      # StarPilot: the link itself never goes without for the rear camera
+      gadget.log.warning("jetlink: no gadget with the rear camera's interface, building it without")
+      self.rear_refused, rear = True, False
+      built = gadget.setup_gadget(ios)
+    if not built:
       self.failed_ios = ios
       held = gadget.other_gadget() is not None
       self.next_gadget_attempt = now + (GADGET_HELD_RETRY if held else GADGET_SETUP_BACKOFF)
       return False
     self.failed_ios = None
-    self.built_ios = ios
+    self.built_ios, self.built_rear = ios, rear
     self.publish()
     return True
+
+  def rear_wanted(self, ios: bool) -> bool:
+    """StarPilot: does the setting ask for the rear camera's interface? Only a computer's gadget has one."""
+    wanted = gadget.rear_wanted()
+    if not wanted:
+      self.rear_refused = False
+    return wanted and not ios and not self.rear_refused
 
   def ensure_net(self) -> None:
     """usb0 exists only once the UDC is bound, so the network comes up here,
@@ -477,6 +507,10 @@ class Owner:
         gadget.write_record(gadget.SERVER, self.server)
       except OSError as e:
         gadget.log.warning("jetlink: could not keep what the server said (%s)", e)
+    if not known:
+      # with nothing picked, a fetch run waits for a device to be there (fetch.FetchRun.wanted).
+      # After the record, which is where the run looks
+      self.fetch_poke = 'a device said hello'
 
   def far_end_sleeps(self) -> bool:
     """Does the far end suspend when the gadget goes, as its last hello said?"""
@@ -494,7 +528,7 @@ class Owner:
     # tried again once WORKER_BACKOFF has passed
     self.unfinished = self.worker.returncode != 0
     self.worker = None
-    self.fetch_poke |= self.unfinished
+    self.poke_fetch()
     self.shutting_down = False
     # the far end may still be waking; give it the hold before letting go
     self.idle_since = time.monotonic()
@@ -522,7 +556,10 @@ class Owner:
       return 'a jetson turned up'
     if self.fetched:
       return 'the comma downloaded the model'
-    if time.monotonic() >= self.next_worker and self.unfinished:
+    if time.monotonic() >= self.next_worker and self.unfinished and (self.attached or self.fetcher is None):
+      # not over a download with no host to hand it to: the run would stop it,
+      # and every 300 s of that a slow connection never finishes a piece. The
+      # download ending is a reason of its own (fetched)
       return 'the last run left something to do'
     return None
 
@@ -541,16 +578,16 @@ class Owner:
     if self.worker is None:
       return
     # a run that finished its round on the way out says so like any other
-    self.unfinished = self._terminate(self.worker) != 0
+    self.unfinished = self._terminate(self.worker, WORKER_GRACE) != 0
     self.worker = None
     self.shutting_down = False
-    self.fetch_poke |= self.unfinished
+    self.poke_fetch()
 
-  def _terminate(self, proc: subprocess.Popen) -> int | None:
-    """Stop a child, killed after WORKER_GRACE: its exit status, None if it
-    had to be killed. Beats meanwhile: a run inside a hello can take the grace."""
+  def _terminate(self, proc: subprocess.Popen, grace: float) -> int | None:
+    """Stop a child, killed after `grace`: its exit status, None if it had to
+    be killed. Beats meanwhile: a run inside a hello can take the grace."""
     proc.terminate()
-    deadline = time.monotonic() + WORKER_GRACE
+    deadline = time.monotonic() + grace
     while True:
       try:
         return proc.wait(POLL)
@@ -571,7 +608,13 @@ class Owner:
   # The comma's own download of the pick (jetlink.openpilot.fetch), which needs
   # no link: started whenever something that could change its answer did, and
   # left running through the drive. Only a provisioning run parked stops it,
-  # since that run has the model in hand.
+  # since that run has the model in hand. A pick or a build that makes the
+  # download pointless is the run's own to notice (fetch.FetchRun.block).
+
+  def poke_fetch(self) -> None:
+    """After a provisioning run: what it left undone may be the download."""
+    if self.unfinished:
+      self.fetch_poke = 'a provisioning run left the model undone'
 
   def fetch_running(self) -> bool:
     if self.fetcher is None:
@@ -586,6 +629,9 @@ class Owner:
       self.fetched = True
     elif code == FETCH_WAITING:
       self.fetch_state = 'waiting'
+      # it saw no route, and any route is news. The one it started on would
+      # hide a drop that is over by the time it exits
+      self.fetch_route = ''
     elif code != 0:
       self.fetch_state = 'unfinished'
       self.next_fetch = time.monotonic() + FETCH_BACKOFF
@@ -594,15 +640,15 @@ class Owner:
   def fetch_wanted(self, offroad: bool) -> str | None:
     """Why a fetch run should start now, or None: what the fetch run decides
     on (the pick, the built model) moved since the last one, the drive
-    started or ended, a provisioning run finished, or the network changed
-    under one that waited for it."""
+    started or ended, a provisioning run finished, a device said its first
+    hello, or the network changed under one that waited for it."""
     marks = self.settings.marks()
     if self.fetch_seen is None:
       return 'nothing has been checked since boot'
     if changed := _changed(self.fetch_seen, marks):
       return changed
     if self.fetch_poke:
-      return 'a provisioning run left the model undone'
+      return self.fetch_poke
     if self.fetch_state is not None and offroad != self.fetch_offroad:
       return 'the car is parked' if offroad else 'the drive started'
     if self.fetch_state is not None and network.route_mark() not in (self.fetch_route, None):
@@ -616,7 +662,7 @@ class Owner:
     self.fetch_seen = self.settings.marks()
     self.fetch_offroad = offroad
     self.fetch_route = network.route_mark()
-    self.fetch_poke = False
+    self.fetch_poke = None
     self.fetcher = self._spawn(self.fetch_argv, 'fetch run')
     if self.fetcher is None:
       self.fetch_state = 'unfinished'
@@ -625,7 +671,7 @@ class Owner:
   def stop_fetch(self) -> None:
     if self.fetcher is None:
       return
-    self._terminate(self.fetcher)
+    self._terminate(self.fetcher, FETCH_GRACE)
     self.fetcher = None
     # what it was doing is the next one's to find out
     self.fetch_state = 'unfinished'
@@ -996,19 +1042,25 @@ class Owner:
     What is built is learned once, onroad too: an iOS gadget taken for USB
     would lend a phone the endpoint files."""
     if self.built_ios is None:
-      self.built_ios = gadget.built_for_ios() if gadget.link_configured() else ios
+      there = gadget.link_configured()
+      self.built_ios = gadget.built_for_ios() if there else ios
+      self.built_rear = gadget.built_for_rear() if there else self.rear_wanted(ios)
       self.publish()
     # a failed build of the other mode left the gadget half built: build the
     # set mode again. A failure of the set mode itself is build()'s to retry
     half_built = self.failed_ios is not None and self.failed_ios != ios
-    if ios == self.built_ios and not half_built:
+    # StarPilot: the rear camera's interface comes and goes with its own setting, by the same rules as iOS
+    rear_moved = ios == self.built_ios and self.rear_wanted(ios) != self.built_rear
+    if ios == self.built_ios and not half_built and not rear_moved:
       return False
-    if ios != self.built_ios:
+    if rear_moved and not offroad and not self.rear_refused:
+      return False
+    if ios != self.built_ios or rear_moved:
       # the way out of iOS whose USB build failed is retried onroad too: held
       # for the drive, the comma would sit on iOS waiting for a phone
-      if not offroad and not (not ios and self.failed_ios is False):
+      if not offroad and not (not ios and self.failed_ios is False) and not rear_moved:
         return False
-      if ios:
+      if ios or rear_moved:
         if self.worker_running():
           if self.shutting_down:
             return False   # the run asking the jetson to power off finishes first
@@ -1022,7 +1074,7 @@ class Owner:
           # gadget from under it, so it waits for the borrower to let go, when
           # the kernel unbinds
           if not self.switch_waiting:
-            gadget.log.warning("jetlink: the setting is now iOS; the gadget is still bound for a borrower "
+            gadget.log.warning("jetlink: the setting has changed; the gadget is still bound for a borrower "
                                "from before this owner, rebuilding it once that lets go")
             self.switch_waiting = True
           return False

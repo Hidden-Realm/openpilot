@@ -41,7 +41,7 @@ from openpilot.starpilot.pine.scene import (ACTIVE, COLUMNS, DISTANCE, DOUBLE, E
                                                                   ROW_EDGES_BEHIND, ROW_LANES, ROW_LANES_BEHIND, ROW_MEDIAN, ROW_MEDIAN_BEHIND,
                                                                   ROW_PATH, ROW_ROAD, ROW_ROAD_BEHIND, ROW_STOPS, SOLID, STOP, TURN, YELLOW, Remembered, Scene,
                                                                   Thing, band, fresh, ribbon)
-from openpilot.starpilot.pine.snap import Road, on_road
+from openpilot.starpilot.pine.snap import Behind, Road, on_road
 from openpilot.starpilot.pine.seen import LENGTHS, MODELS, SHADOWS, WIDTHS, SeenThings
 from openpilot.starpilot.pine.walls import Walls
 
@@ -86,6 +86,9 @@ LINE_JUMP = 0.8  # m sideways between two looks at a line: it is a different lin
 HIGHWAY = 31.0  # m/s at which the view has fully pulled back
 MOVING = 1.5  # m/s
 BRAKING = -0.6  # m/s^2, a followed car slowing more than this shows brake lights
+BEHIND_FROM = -4.0  # m, farther back than this something is behind us
+BEHIND_RANGE = (13.0, 30.0), (24.0, 60.0)  # m behind us at which the view shows all of it, and begins to; and the same where we signal to
+BEFORE_EYE = 4.5, 7.5  # m from the eye: hidden, and seen clearly
 
 
 def ease(current: float, target: float, dt: float, seconds: float) -> float:
@@ -292,6 +295,8 @@ class World:
     self._waited, self._since, self._moved = 0, 0.0, (0.0, 0.0, 0.0)  # since then
     self._model = None  # the newest one, until then
     self._own_road: Road | None = None  # for snapping vehicles to it
+    self._yellow_row: int | None = None  # which line is the one between us and oncoming traffic
+    self._coming = 0.0  # how much of the view what comes up behind us needs, 0 to 1
     self._streets = None
     self.mapped = MapLayer()
     self.route = RouteLayer()
@@ -585,7 +590,8 @@ class World:
       return None
     marks, seen = self.markings, [row for row in range(4, 12) if shown[row] > 0.35]
     yellow = [row for row in seen if (marks.style[row - 4] or 0) & YELLOW and lines[row, NEAR_BY] > 0.5]
-    line, shared = lines[min(yellow, key=lambda row: lines[row, NEAR_BY])] if yellow else None, None
+    self._yellow_row = min(yellow, key=lambda row: lines[row, NEAR_BY]) if yellow else None
+    line, shared = lines[self._yellow_row] if yellow else None, None
     if marks.between is not None and marks.between_fade > 0.5 and marks.between[2] == TURN:
       shared = lines[4 + marks.between[0]], lines[4 + marks.between[1]]
       line = (shared[0] + shared[1]) / 2 if line is not None else None
@@ -682,8 +688,11 @@ class World:
       self._waited, self._since, self._moved = 0, 0.0, (0.0, 0.0, 0.0)
     else:
       self.memory.glide((float(self.trail.position[0]), float(self.trail.position[1]), self.trail.heading))
+    self._coming = ease(self._coming, self._behind_us(blinkers), dt, 0.9)
+    scene.eye, scene.look = self.orbit.update(dt, min(speed / HIGHWAY, 1.0), self._coming)
+    scene.zoom = self.orbit.zoom
     scene.things = self._things(blinkers)
-    scene.eye, scene.look = self.orbit.update(dt, min(speed / HIGHWAY, 1.0))
+    self._clear_view(scene)
     return scene
 
   def _glide(self, speed: float, dt: float) -> None:
@@ -820,6 +829,10 @@ class World:
     bend = float(np.clip(self.turn / max(self.speed, 2.0), -0.15, 0.15))
     past_x, past_y, alpha, kind, along = self.trail.behind(lines[:, 0], slopes, bend, now, kinds, clocks)
     along = along - whole[:, None]
+    if self._own_road is not None:
+      rows = [row for row in range(4, 12) if shown[row] > 0.35]
+      yellow = self._yellow_row if self._own_road.yellow is not None else None
+      self._own_road.behind = Behind(np.minimum(past_x, 0.0), past_y, alpha, rows, yellow)
     driven = past_x[0][alpha[0] > 0.3]
     self.mapped.end(float(-driven.min()) - 8.0 if len(driven) else 4.0)
     band(strips, ROW_ROAD_BEHIND, (past_x[0], past_y[0]), (past_x[1], past_y[1]), ROAD, np.minimum(alpha[0], alpha[1]), 0.0)
@@ -884,6 +897,26 @@ class World:
   def _heading(self, x: float) -> float:
     ahead, here = np.interp((x + 3.0, x - 3.0), DISTANCE, self._path)
     return math.atan2(float(ahead - here), 6.0)
+
+  def _behind_us(self, blinkers) -> float:
+    """How much there is to see behind us: a vehicle that drives there, the nearer the more, and with the blinker on farther back on that side."""
+    most = 0.0
+    for seen in self.seen.known.values():
+      if seen.present and seen.moving and seen.kind in LENGTHS and seen.x < BEHIND_FROM and abs(seen.y) < 7.0:
+        signaled = blinkers[0] and seen.y > 1.5 or blinkers[1] and seen.y < -1.5
+        nearest, farthest = BEHIND_RANGE[signaled]
+        most = max(most, min((farthest + seen.x) / (farthest - nearest), 1.0))
+    return most
+
+  @staticmethod
+  def _clear_view(scene: Scene) -> None:
+    """What is right before the eye hides everything else: it is only hinted at."""
+    x, y, z = scene.eye
+    for thing in scene.things:
+      if thing.model != "own" and thing.x < 0:
+        reach = math.sqrt((thing.x - x) ** 2 + (thing.y - y) ** 2 + (z - 0.8) ** 2)
+        if reach < BEFORE_EYE[1]:
+          thing.fade *= max((reach - BEFORE_EYE[0]) / (BEFORE_EYE[1] - BEFORE_EYE[0]), 0.0)
 
   def _things(self, blinkers) -> list[Thing]:
     lit = self.clock % BLINK_SECONDS < BLINK_SECONDS * 0.55

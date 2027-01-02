@@ -7,7 +7,7 @@ from __future__ import annotations
 from openpilot.common.swaglog import cloudlog
 
 WEIGHTS = {'navtilesd': 700, 'drive_server': 600, 'spotifyd': 600, 'usage_stats': 600, 'companion_uplink': 500, 'replay_owner': 500,
-           'map_snapshot_operations': 500, 'galaxy': 400, 'galaxy_phone': 400, 'updated': 400, 'uploader': 400, 'galaxy_hotspot': 300,
+           'map_snapshot_operations': 500, 'pine_rear': 400, 'galaxy': 400, 'galaxy_phone': 400, 'updated': 400, 'uploader': 400, 'galaxy_hotspot': 300,
            'starportd': 200}
 PINE = 800  # the reader of the 3D view: large, and its view goes on without it
 

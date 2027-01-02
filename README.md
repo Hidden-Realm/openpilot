@@ -48,6 +48,8 @@ car's menu, or press *Connect* in Galaxy.
   keep to their lanes, side streets and driveways. One that was recognized is followed until it is gone, also when only its side is still in the picture. They never overlap, slide sideways or spin on the spot.
 - **Sees who is beside you.** The cabin camera looks through the side windows, where no road camera does. A car or truck there is drawn in the next lane, and
   a lane change that would start by itself waits for it. It can miss one: look yourself, always. Nudging the wheel still starts the change.
+- **Sees who is behind you**, with a USB camera on the trunk and a Windows laptop, over Jetlink's cable: who comes up, who passes, and the paint behind you.
+  An experiment of the `pine-rear-camera` branch. [Set it up](tools/pine_rear/README.md)
 - **Sees walls.** Driving slowly it measures what stands around you from how the picture moves, and ends the road there: in a parking garage, a yard or a dead end.
 - **Reads paint.** Dashed, solid, double and yellow lines, turn lanes and medians, as they are on the road.
 - **Knows the road.** Matches GPS, cameras and map, and shows mapped roads only while they agree. A small sign says which: 🟢 both agree, 🟡 the map does not fit,

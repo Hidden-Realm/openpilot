@@ -83,7 +83,7 @@ class DesireHelper:
 
         blindspot_detected = ((carstate.leftBlindspot and self.lane_change_direction == LaneChangeDirection.left) or
                               (carstate.rightBlindspot and self.lane_change_direction == LaneChangeDirection.right))
-        # What the 3D view's reader sees through the side windows holds back a change that would begin by itself. The driver's own nudge still
+        # What is seen through the side windows or by a rear camera holds back a change that would begin by itself. The driver's own nudge still
         # starts one: they have looked, and a camera can take a reflection for a car.
         vehicle_seen = False
         if self.policy.auto_lane_change and not blindspot_detected:

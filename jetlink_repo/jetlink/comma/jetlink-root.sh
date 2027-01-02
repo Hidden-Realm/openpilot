@@ -8,6 +8,7 @@
 #
 #   sudo jetlink/comma/jetlink-root.sh gadget            # the gadget for a Jetson or a Mac
 #   sudo jetlink/comma/jetlink-root.sh gadget --ios      # the gadget for an iPhone
+#   sudo jetlink/comma/jetlink-root.sh gadget --rear     # StarPilot: a computer's gadget with the rear camera's interface beside the link
 #   sudo jetlink/comma/jetlink-root.sh net               # after a bind, iOS only: address, DHCP
 #   sudo jetlink/comma/jetlink-root.sh rps               # the cable's receive work onto core 6, read back
 #   sudo jetlink/comma/jetlink-root.sh check             # what is there now
@@ -35,6 +36,16 @@
 # dnsmasq this script starts on the gadget's netdev, and dials the comma at
 # 192.168.60.1:5599.
 #
+# StarPilot: --rear is a computer's gadget with a second vendor interface, for
+# the rear camera's program on a Windows PC, which cannot open the one that
+# Jetlink's server holds. It is the kernel's MTP function, a pair of bulk
+# endpoints behind /dev/mtp_usb, given WinUSB's compatible ID instead of MTP's:
+# a program that stops on either end never takes the gadget down, as the end
+# of a FunctionFS one would. It comes first, as interface 0, because this kernel
+# names only that one to Windows; Jetlink's hosts find theirs by its class or its
+# GUID. Not a network, as the iPhone has: this kernel's NCM leaves its
+# blocks unsigned until a host sends SetCrcMode, which Windows never does.
+#
 # It does not bind the UDC: a FunctionFS gadget cannot attach to a controller
 # until its descriptors are written, and the owner, which opens ep0, writes
 # them and binds. The NCM function rides on that bind, and its netdev exists
@@ -61,6 +72,12 @@ PID=0x0001
 NET_IF=usb0    # the function name suffix only; see net_ifname for the netdev
 # NCM batches packets, which a 460 KB frame benefits from
 NET_FN=ncm.$NET_IF
+# StarPilot: the rear camera's interface. Once made, the function stays until a
+# reboot, linked or not: removing it frees what an open /dev/mtp_usb still uses.
+REAR_FN=mtp.rear
+REAR_GUID='{B7C54A0E-61D2-4E0B-9F3A-2D9C6E1F8A47}'   # openpilot/starpilot/pine/rear/protocol.py has it too
+REAR_DEVICE=/dev/mtp_usb
+MTP_PARAMS=${JETLINK_MTP_PARAMS:-/sys/module/usb_f_mtp/parameters}
 COMMA_ADDR=192.168.60.1
 COMMA_PREFIX=24
 # The whole subnet and short leases: the comma's 4.9 kernel gives the host a new
@@ -152,7 +169,7 @@ PROC_SYS=${JETLINK_PROC_SYS:-/proc/sys}
 SYSCTL_PREV=${JETLINK_SYSCTL_PREV:-/dev/shm/jetlink-sysctl-prev}
 
 usage() {
-  echo "usage: $0 gadget [--ios] | net | rps | check | teardown | port hold|off|device|reset|source|sink | udc apply|restore|start|stop | vm apply|restore | draw off|on | boot SETTING" >&2
+  echo "usage: $0 gadget [--ios|--rear] | net | rps | check | teardown | port hold|off|device|reset|source|sink | udc apply|restore|start|stop | vm apply|restore | draw off|on | boot SETTING" >&2
   exit 2
 }
 
@@ -302,13 +319,48 @@ net_remove() {
   done
 }
 
+# -- the rear camera's interface -----------------------------------------------
+
+rear_linked() {
+  [[ -L "$GADGET/configs/c.1/$REAR_FN" ]]
+}
+
+rear_add() {
+  local desc="functions/$REAR_FN/os_desc/interface.MTP" guid link
+  if ! rear_linked; then
+    # Buffers of 16 KB, not a megabyte each, which an aged comma cannot find in one piece
+    for knob in mtp_rx_req_len mtp_tx_req_len; do
+      { echo 16384 > "$MTP_PARAMS/$knob"; } 2>/dev/null || true
+    done
+    mkdir -p "functions/$REAR_FN" || fail "kernel has no MTP function (CONFIG_USB_CONFIGFS_F_MTP) for the rear camera"
+    guid="$desc/DeviceInterfaceGUID"
+    echo WINUSB > "$desc/compatible_id" || fail "could not name the rear camera's interface to Windows"
+    mkdir -p "$guid" || fail "could not give the rear camera's interface its GUID"
+    # the type first: the kernel measures the data by it
+    echo 1 > "$guid/type"
+    printf '%s' "$REAR_GUID" > "$guid/data"
+    # it goes first, and the order is that of the links
+    link="configs/c.1/ffs.$FFS_NAME"
+    if [[ -L "$link" ]]; then rm -f "$link"; fi
+    ln -s "$GADGET/functions/$REAR_FN" "configs/c.1/$REAR_FN" || fail "could not link $REAR_FN into configs/c.1"
+  fi
+  chown "$OPENPILOT_USER" "$REAR_DEVICE" 2>/dev/null || true
+  chmod 0600 "$REAR_DEVICE" 2>/dev/null || true
+}
+
+# Unlinking it force-unbinds the UDC. The function itself stays (see REAR_FN).
+rear_remove() {
+  if rear_linked; then rm -f "$GADGET/configs/c.1/$REAR_FN" 2>/dev/null || true; fi
+}
+
 # -- subcommands ----------------------------------------------------------------
 
 cmd_gadget() {
-  local ios=0 udcs other owner bound serial uid gid
+  local ios=0 rear=0 udcs other owner bound serial uid gid
   case "${1:-}" in
     "") ;;
     --ios) ios=1 ;;
+    --rear) rear=1 ;;
     *) usage ;;
   esac
   [[ $EUID -eq 0 ]] || fail "jetlink-root.sh gadget must run as root"
@@ -362,8 +414,10 @@ cmd_gadget() {
     echo 0x02   > bDeviceSubClass
     echo 0x01   > bDeviceProtocol
   else
-    # the plain gadget: class per interface
-    echo 0x0100 > bcdDevice
+    # the plain gadget: class per interface. Not 0x0100, which it had without
+    # the os_desc below: Windows never asks a VID/PID/bcdDevice again
+    # StarPilot: the one with the rear camera's interface is another device to Windows
+    if [[ $rear -eq 1 ]]; then echo 0x0114 > bcdDevice; else echo 0x0102 > bcdDevice; fi
     echo 0x00   > bDeviceClass
     echo 0x00   > bDeviceSubClass
     echo 0x00   > bDeviceProtocol
@@ -373,6 +427,8 @@ cmd_gadget() {
   # string will do.
   serial=$({ tr -d '\0' < /proc/device-tree/serial-number; } 2>/dev/null || cat /etc/machine-id 2>/dev/null || echo 0001)
   [[ -n "$serial" ]] || serial=0001
+  # StarPilot: Windows keeps the driver it once chose for a device by this name, and with the rear camera's interface it is another
+  if [[ $rear -eq 1 ]]; then serial="$serial-rear"; fi
   mkdir -p strings/0x409
   echo "zoompilot"  > strings/0x409/manufacturer
   echo "jetlink"    > strings/0x409/product
@@ -384,6 +440,15 @@ cmd_gadget() {
   echo 0xC0 > configs/c.1/bmAttributes
   echo 8    > configs/c.1/MaxPower
 
+  # Windows' own WinUSB driver, for the interface whose descriptors ask for it
+  # (transport/ffs.py). An iPhone's gadget answers as it always did.
+  echo 0x4A    > os_desc/b_vendor_code
+  echo MSFT100 > os_desc/qw_sign
+  echo $((1 - ios)) > os_desc/use
+  [[ -L os_desc/c.1 ]] || ln -s "$GADGET/configs/c.1" os_desc/c.1 || fail "could not link configs/c.1 into os_desc"
+
+  if [[ $rear -eq 1 ]]; then rear_add; else rear_remove; fi
+
   # the mkdir instantiates the function and registers functionfs, so a kernel
   # genuinely without it fails here
   mkdir -p "functions/ffs.$FFS_NAME" ||
@@ -391,7 +456,7 @@ cmd_gadget() {
   # Link once: this is re-run on every deploy, and unlinking a function from a bound
   # config force-unbinds the UDC, so an unconditional ln -sf drops a live link.
   # Linked before the network function so it is interface 0: hosts that open the
-  # vendor interface by number depend on that.
+  # vendor interface by number depend on that. (StarPilot: with the rear camera's it is 1.)
   [[ -L "configs/c.1/ffs.$FFS_NAME" ]] ||
     ln -s "$GADGET/functions/ffs.$FFS_NAME" "configs/c.1/ffs.$FFS_NAME" ||
     fail "could not link ffs.$FFS_NAME into configs/c.1"
@@ -456,9 +521,11 @@ cmd_rps() {
 cmd_teardown() {
   local f linked=0
   net_remove
+  rear_remove
   if [[ -d "$GADGET" ]]; then
     echo "" > "$GADGET/UDC" 2>/dev/null || true
-    rm -f "$GADGET/configs/c.1/ffs.$FFS_NAME" 2>/dev/null || true
+    # configs/c.1 cannot go while os_desc links to it
+    rm -f "$GADGET/os_desc/c.1" "$GADGET/configs/c.1/ffs.$FFS_NAME" 2>/dev/null || true
     rmdir "$GADGET/configs/c.1/strings/0x409" 2>/dev/null || true
     # a config with a function still linked cannot go, and trying is a
     # configfs error worth not making

@@ -9,7 +9,7 @@ that StarPilot has switched to it. Set up parked, with both devices online.
 1. Install or update **StarPilot**, following the [StarPilot repository instructions](../../../README.md).
    Use a StarPilot release containing JetLink support. Finish installation and restart the comma.
 2. Open **Galaxy → Model Manager → Jetlink**. Choose **USB computer** for a
-   Jetson, Mac, Linux PC, or Android host; choose **iPhone / iPad** for an Apple phone or tablet.
+   Jetson, Mac, Windows or Linux PC, or Android host; choose **iPhone / iPad** for an Apple phone or tablet.
    **Off** is the default. These selections are separate from Small and Chestnut models.
 3. Use a USB 3 data cable. Power the comma and host separately. Every cable,
    hub, and port in the connection must support USB 3. Chestnut takes precedence
@@ -23,13 +23,13 @@ that StarPilot has switched to it. Set up parked, with both devices online.
 The host program is the upstream **Jetlink** application, developed by Zeph
 Leggett / ZoomPilot. Its download identifiers and commands keep their upstream
 names; installing the host does not require installing ZoomPilot on the comma.
-The bundled client uses Jetlink protocol 3 (package 0.11.2). A different host
+The bundled client uses Jetlink protocol 3 (package 0.12.1). A different host
 release still needs a successful compatible handshake and device validation.
 
 ### Jetson and Linux PC
 
-On a supported NVIDIA host, use the [Jetlink installer](https://github.com/zoompilot/jetlink/blob/v0.11.2/install.sh).
-Jetlink v0.11.2 supports JetPack 7.2.1 and 7.2.2 on the Orin Nano Super 8 GB.
+On a supported NVIDIA host, use the [Jetlink installer](https://github.com/zoompilot/jetlink/blob/v0.12.1/install.sh).
+Jetlink v0.12.1 supports JetPack 7.2.1 and 7.2.2 on the Orin Nano Super 8 GB.
 The installer selects the TensorRT 11 server on JetPack 7.2.2. If an earlier
 installer reported that no server was available, run the current installer
 on the Jetson. The Linux PC guide specifies an RTX 20-series or newer GPU
@@ -43,9 +43,18 @@ the OS packages, reboot, and Jetlink update. The first connection after the
 upgrade can take longer while Jetlink prepares the model again.
 
 Keep the host powered, cool, and awake. Connect its USB-A port to the comma's USB-C port.
-See the upstream [Jetson guide](https://github.com/zoompilot/jetlink/blob/v0.11.2/docs/jetson.md)
-and [Linux PC guide](https://github.com/zoompilot/jetlink/blob/v0.11.2/docs/linux-pc.md)
+See the upstream [Jetson guide](https://github.com/zoompilot/jetlink/blob/v0.12.1/docs/jetson.md)
+and [Linux PC guide](https://github.com/zoompilot/jetlink/blob/v0.12.1/docs/linux-pc.md)
 for host setup. Use the StarPilot setup above for the comma.
+
+### Windows PC
+
+Experimental. Use a Windows 11 PC with an NVIDIA, AMD or Intel graphics card and a USB 3 port. Get `Jetlink-0.12.1-Windows.exe` from
+[the upstream release](https://github.com/zoompilot/jetlink/releases/tag/v0.12.1), install it, and start it. Windows needs no driver for the comma.
+Choose **USB computer** in StarPilot. Plug the laptop in, and keep Windows from sleeping when its lid is closed.
+[Credited Windows host reference](https://github.com/zoompilot/jetlink/blob/v0.12.1/docs/windows-app.md).
+
+The same laptop can watch the road behind for PINE through a USB camera, over the same cable: [A rear camera for PINE](../../../tools/pine_rear/README.md).
 
 ### Mac
 

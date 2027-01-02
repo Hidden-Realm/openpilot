@@ -19,6 +19,8 @@ DRAG_TURN, DRAG_TILT = math.radians(270), math.radians(110)  # for a drag across
 CENTER_X, CENTER_Z = NOSE - 2.35, 0.5  # the middle of the own car
 LOOK_AHEAD = 9.7  # m the normal view looks past the car
 PACE_BACK, PACE_UP, PACE_AHEAD = 2.2, math.radians(1.7), 3.5  # added to the normal view at highway speed
+COMING_BACK, COMING_UP, COMING_AHEAD = 12.0, math.radians(9.5), -9.5  # and when something comes up behind us
+COMING_WIDE = 0.375  # by how much shorter a lens that is then seen, so that the road ahead stays in the picture too
 
 
 def around(angle: float) -> float:
@@ -33,6 +35,7 @@ class Orbit:
     self._finger: tuple[float, float] | None = None
     self.moved = False  # dragged away from the fixed views
     self.pace = 0.0
+    self.zoom = 1.0  # of the normal lens
 
   def next_view(self) -> None:
     """The button: the next fixed view, or straight back behind the car after a drag."""
@@ -67,8 +70,9 @@ class Orbit:
   def release(self) -> None:
     self._finger = None
 
-  def update(self, dt: float, pace: float) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
-    """(eye, look) after easing toward the goal; ``pace`` is 0 standing to 1 at highway speed."""
+  def update(self, dt: float, pace: float, coming: float = 0.0) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """(eye, look) after easing toward the goal; ``pace`` is 0 standing to 1 at highway speed, and ``coming`` how much of what is behind us
+    the normal view has to show too."""
     self.pace += (pace - self.pace) * (1 - math.exp(-dt / 1.2))
     amount = 1 - math.exp(-dt / (0.07 if self._finger is not None else 0.28))
     self.turn = around(self.turn + around(self._goal[0] - self.turn) * amount)
@@ -77,9 +81,10 @@ class Orbit:
     # Low views from behind look past the car at the road ahead; others look at the car itself.
     low = min(max((math.radians(45) - self.tilt) / math.radians(30), 0.0), 1.0)
     behind = low * max(0.0, math.cos(self.turn)) ** 2
-    fast = self.pace * behind
-    tilt, distance = self.tilt + PACE_UP * fast, self.distance + PACE_BACK * fast
-    ahead = 0.8 + (LOOK_AHEAD - 0.8 + PACE_AHEAD * self.pace) * behind if behind > 0 else 0.8
+    fast, coming = self.pace * behind, coming * behind * (0.0 if self.moved else 1.0)
+    self.zoom = 1.0 - COMING_WIDE * coming
+    tilt, distance = self.tilt + PACE_UP * fast + COMING_UP * coming, self.distance + PACE_BACK * fast + COMING_BACK * coming
+    ahead = 0.8 + (LOOK_AHEAD - 0.8 + PACE_AHEAD * self.pace) * behind + COMING_AHEAD * coming if behind > 0 else 0.8
     c, s = math.cos(self.turn), math.sin(self.turn)
     flat = distance * math.cos(tilt)
     eye = CENTER_X - flat * c, -flat * s, CENTER_Z + distance * math.sin(tilt)

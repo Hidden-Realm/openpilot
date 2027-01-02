@@ -4,8 +4,9 @@
 button is not drawn. ``shown`` remembers whether the last drive used the 3D view. ``cameras`` lets the
 view look for lane markings and traffic in the comma's own cameras. ``map`` adds the roads of the downloaded
 Mapbox data, and ``roads`` whether they are used now: the map sign on the car screen switches that. ``larger`` lets it use a larger
-detector while a Chestnut or Jetlink runs the driving model and the comma's own GPU has room. ``drives`` opens the page
-with recorded drives (drive_server) to everybody on the Wi-Fi the comma has joined; whose comma it is has to want that.
+detector while a Chestnut or Jetlink runs the driving model and the comma's own GPU has room. ``rear`` lets a computer in the car
+tell what a camera on the trunk sees (rear/). ``drives`` opens the page with recorded drives (drive_server) to everybody on the
+Wi-Fi the comma has joined; whose comma it is has to want that.
 """
 
 from __future__ import annotations
@@ -19,9 +20,10 @@ from openpilot.starpilot.system.starport.identity import DATA_DIR
 
 KEY = "starport:drive_view"
 # The device settings: key, saved choice.
-SWITCHES = {KEY: "enabled", KEY + "_cameras": "cameras", KEY + "_map": "map", KEY + "_larger": "larger", KEY + "_drives": "drives"}
+SWITCHES = {KEY: "enabled", KEY + "_cameras": "cameras", KEY + "_map": "map", KEY + "_larger": "larger", KEY + "_rear": "rear",
+            KEY + "_drives": "drives"}
 PATH = DATA_DIR / "drive_view.json"
-DEFAULT = {"enabled": True, "shown": False, "cameras": True, "larger": True, "map": True, "roads": True, "drives": False}
+DEFAULT = {"enabled": True, "shown": False, "cameras": True, "larger": True, "map": True, "roads": True, "rear": False, "drives": False}
 MAX_BYTES = 1024
 
 

@@ -3,7 +3,7 @@
 Red: only what the cameras see, there is no map to use. Yellow: the map does not fit what they see,
 so it is not used. Green: both agree and the roads are drawn from both. Beside it stands the reason, or, while
 the map is on the screen, whose data it is, as Mapbox and OpenStreetMap ask for. A line above that says what
-Jetlink does while it is switched on, and why, when its model is not the one driving.
+Jetlink does while it is switched on, and why, when its model is not the one driving, and one above that how the rear camera's computer does.
 
 A tap switches the map off: the sign turns gray and only what the cameras see is drawn, until the next tap.
 """
@@ -63,9 +63,15 @@ class MapBadge:
     return x, y
 
   def draw_jetlink(self, viewport, text: str, problem: bool, occupied=()) -> None:
+    self._note(viewport, f"Jetlink: {text}" if text else "", problem, occupied, 40)
+
+  def draw_rear(self, viewport, text: str, problem: bool, occupied=()) -> None:
+    self._note(viewport, f"Rear camera: {text}", problem, occupied, 74)
+
+  def _note(self, viewport, text: str, problem: bool, occupied, above: int) -> None:
     if text and self.fonts is not None:
       x, y = place(viewport, occupied)
-      self._write(f"Jetlink: {text}", x - 12, y + SIZE - 40, (255, 176, 92, 235) if problem else (214, 218, 228, 215))
+      self._write(text, x - 12, y + SIZE - above, (255, 176, 92, 235) if problem else (214, 218, 228, 215))
 
   def _write(self, text: str, right: float, bottom: float, color=(214, 218, 228, 215)) -> None:
     if text not in self._sizes:

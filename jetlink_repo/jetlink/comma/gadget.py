@@ -146,6 +146,7 @@ UDC_PATH = Path(UDC_SYSFS)
 # the network function jetlink-root.sh gadget --ios adds after ffs.jetlink. Its
 # netdev is not usb0, which the modem holds, but whatever the kernel names it
 NET_FUNCTION = 'ncm.usb0'
+REAR_FUNCTION = 'mtp.rear'  # StarPilot: and the one gadget --rear puts before ffs.jetlink
 # written by jetlink/comma/jetlink-root.sh gadget, which the owner runs when the
 # link is on and there is no gadget: "ok", or "error: <reason>"
 GADGET_STATUS = Path("/dev/shm/jetlink-gadget")
@@ -375,20 +376,31 @@ def wait_for_host(timeout: float, bounce=None, should_stop=None, report=None, mo
     time.sleep(HOST_POLL)
 
 
-def setup_gadget(ios: bool) -> bool:
+def setup_gadget(ios: bool, rear: bool = False) -> bool:
   """Create the gadget, for USB or iOS: there is none yet, or the setting
-  moved between the two. The script records "ok" or the reason itself, in
+  moved between the two. StarPilot: `rear` adds the rear camera's interface
+  to the USB one. The script records "ok" or the reason itself, in
   GADGET_STATUS, so a failure here reaches the offroad alert. Off AGNOS
   there is nothing to create it with, and this is a False."""
-  if not root.run('gadget', *(['--ios'] if ios else [])):
+  if not root.run('gadget', *(['--ios'] if ios else ['--rear'] if rear else [])):
     return False
-  log.warning("jetlink: gadget set up for %s", 'iOS' if ios else 'USB')
+  log.warning("jetlink: gadget set up for %s", 'iOS' if ios else 'USB and the rear camera' if rear else 'USB')
   return link_configured()
 
 
 def built_for_ios() -> bool:
   """Does the gadget carry the network function, as jetlink-root.sh gadget --ios builds it?"""
   return os.path.lexists(GADGET_PATH / 'configs' / 'c.1' / NET_FUNCTION)
+
+
+def built_for_rear() -> bool:
+  """StarPilot: does the gadget carry the rear camera's interface (jetlink-root.sh gadget --rear)?"""
+  return os.path.lexists(GADGET_PATH / 'configs' / 'c.1' / REAR_FUNCTION)
+
+
+def rear_wanted() -> bool:
+  """StarPilot: should it? Its adapter puts the rear camera's setting here."""
+  return False
 
 
 def net_up() -> bool:

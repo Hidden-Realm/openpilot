@@ -60,6 +60,7 @@ class PineView:
     self._load = load or self._load_renderer
     self._read_cameras = read_cameras or self._start_reader
     self._record = record or self._start_recorder
+    self._rear = None
     self._jetlink = jetlink  # its status, read off this thread; made when the view first opens
     self._watcher = settings.Watcher(path)
     self.shown = bool(self._watcher.choices["shown"])
@@ -357,6 +358,11 @@ class PineView:
       status = self._read_jetlink()
       if status is not None and status.state != "off":
         self.badge.draw_jetlink(self.viewport, status.text, status.problem, self._widgets(state.customization))
+      if self._watcher.choices["rear"]:
+        if self._rear is None:
+          from openpilot.starpilot.pine.rear.status import StatusFeed
+          self._rear = StatusFeed()
+        self.badge.draw_rear(self.viewport, *self._rear.read(time.monotonic()), self._widgets(state.customization))
 
   def _read_jetlink(self):
     if self._jetlink is None:

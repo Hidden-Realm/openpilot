@@ -630,7 +630,7 @@ def test_a_drag_or_a_cancel_is_not_a_tap():
 
 def test_saved_choices_survive_damage(tmp_path):
   path = tmp_path / "deeper" / "drive_view.json"
-  rest = {"cameras": True, "larger": True, "map": True, "roads": True, "drives": False}
+  rest = {"cameras": True, "larger": True, "map": True, "roads": True, "drives": False, "rear": False}
   assert settings.read(path) == {"enabled": True, "shown": False, **rest}
   assert settings.write(path, enabled=False) and settings.read(path) == {"enabled": False, "shown": False, **rest}
   assert settings.write(path, shown=True) and settings.read(path) == {"enabled": False, "shown": True, **rest}

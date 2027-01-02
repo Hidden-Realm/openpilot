@@ -10,7 +10,7 @@ from openpilot.selfdrive.controls.lib import desire_helper
 from openpilot.starpilot.lateral.lane_change_preferences import LaneChangePolicy
 from openpilot.starpilot.pine import beside
 from openpilot.starpilot.pine.sense.cabin import ABOVE, AROUND, SHAPE, Side, Windows, glimpse, window
-from openpilot.starpilot.pine.sense.worker import Eyes
+from openpilot.starpilot.pine.sense.eyes import Eyes
 from openpilot.starpilot.pine.tests.test_view import drive, named
 from openpilot.starpilot.pine.world import OWN_X, World
 

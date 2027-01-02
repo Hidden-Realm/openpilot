@@ -5,6 +5,7 @@ It only draws: nothing here steers or brakes. One thing it sees is read elsewher
 itself (beside.py).
 
     sense/       finds vehicles, people, lights and lane paint in the camera pictures, and matches the map to them
+    rear/        what a computer with a camera on the trunk tells the comma (tools/pine_rear is its program)
     memory, world, mapped, lines   keep one steady road out of all of that
     renderer, gl, scene            draw it
     view, button, badge, settings  put it on the car screen, and take it off again when driving needs the comma

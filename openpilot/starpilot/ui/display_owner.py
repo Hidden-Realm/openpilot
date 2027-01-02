@@ -11,6 +11,8 @@ from openpilot.starpilot.ui.display_preferences import (
 from openpilot.starpilot.ui.feature_settings_state import FeatureRow, FeatureSettingsRequest, FeatureSettingsState
 from openpilot.starpilot.ui.presentation import Profile
 from openpilot.starpilot.pine import settings as pine
+from openpilot.starpilot.pine.rear import choices as rear
+from openpilot.starpilot.pine.rear.protocol import spoken
 
 
 LABELS = {
@@ -27,6 +29,7 @@ LABELS = {
   pine.KEY + "_cameras": "PINE: Find Traffic & Lane Markings",
   pine.KEY + "_map": "PINE: Mapped Roads",
   pine.KEY + "_larger": "PINE: Larger Detector With Jetlink",
+  pine.KEY + "_rear": "PINE: Rear Camera On A Computer",
   pine.KEY + "_drives": "PINE: Drive Downloads On Wi-Fi",
 }
 PINE_REASONS = {
@@ -34,12 +37,19 @@ PINE_REASONS = {
   pine.KEY + "_cameras": "Reads the comma's cameras while PINE is open. It rests by itself when driving needs the comma.",
   pine.KEY + "_map": "Adds roads from Mapbox when they agree with the cameras. Needs a Mapbox key in Galaxy's navigation settings.",
   pine.KEY + "_larger": "Sees farther while a Jetlink or Chestnut runs the driving model. Uses the comma's own GPU.",
+  pine.KEY + "_rear": "Shows cars behind, seen by a camera on a Windows computer with PINE's program. Changes what Jetlink's cable is to the computer.",
   pine.KEY + "_drives": "Anyone on the same Wi-Fi can open galaxy.local:8090 and download drives. Off leaves the comma's hotspot and Jetlink's cable.",
 }
 AUTO_PREFIX = "display:auto:"
 INDEPENDENT = (SCREEN_OFF, SCREEN_OFF_MINUTES, GPU_LOADING, RETAIN_CAMERA_SATURATION)
 BRIGHTNESS_CHOICES = ("Auto",) + tuple(f"{number}%" for number in range(5, 101))
 TIMEOUT_CHOICES = tuple(f"{number} s" for number in range(5, 61, 5))
+
+
+def pine_rear_reason(path=None) -> str:
+  """While it is on: what a computer on Wi-Fi has to know."""
+  code = rear.code(path)
+  return "Needs no code on Jetlink's cable." + (f" A computer on Wi-Fi asks for this one: {spoken(code)}" if code else "")
 
 
 def _display(key: str, value: int | None, valid: bool, unsupported: bool) -> str:
@@ -120,14 +130,18 @@ class DisplayOwner:
     # Kept in its own small file, beside StarPort's other data: see pine/settings.py.
     choices = pine.read(self.pine_path)
     rows += tuple(FeatureRow(key, LABELS[key], "On" if choices[choice] else "Off", choices=("Off", "On"), available=parked, default_value="On",
-                             reason=PINE_REASONS[key]) for key, choice in pine.SWITCHES.items())
+                             reason=pine_rear_reason(self.pine_path) if choice == "rear" and choices[choice] else PINE_REASONS[key])
+                  for key, choice in pine.SWITCHES.items())
     return FeatureSettingsState(page="display", title="Display", subtitle="Saved brightness and interaction timing.",
                                 rows=tuple(rows), parked=parked)
 
   def apply(self, request: FeatureSettingsRequest) -> bool:
     if request.key in pine.SWITCHES:
-      return (request.value in ("Off", "On") and self.parked() and
-              pine.write(self.pine_path, **{pine.SWITCHES[request.key]: request.value == "On"}))
+      if request.value not in ("Off", "On") or not self.parked():
+        return False
+      if pine.SWITCHES[request.key] == rear.CHOICE and request.value == "Off":
+        rear.forget_code(self.pine_path)
+      return pine.write(self.pine_path, **{pine.SWITCHES[request.key]: request.value == "On"})
     key = request.key.removeprefix(AUTO_PREFIX)
     if key not in KEYS or not self.parked() or key == GPU_LOADING and not self.gpu_capable:
       return False

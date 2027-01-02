@@ -109,6 +109,14 @@ def _adapter_class():
       from openpilot.starpilot.models.jetlink_steady import SteadyJoiningModelState
       return SteadyJoiningModelState(*args, speed_control=self.speed_control, **kwargs)
 
+    @classmethod
+    def main(cls) -> None:
+      # the rear camera's computer (pine/rear) is reached over the same cable, by an interface beside the link's
+      from jetlink.comma import gadget
+      from openpilot.starpilot.pine.rear.choices import cable_wanted
+      gadget.rear_wanted = cable_wanted()
+      super().main()
+
     def speed_control(self) -> bool:
       """Does openpilot do the speed now, as far as in_control() last heard?"""
       sm = self._sm

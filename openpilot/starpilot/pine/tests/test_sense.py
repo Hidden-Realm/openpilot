@@ -22,7 +22,7 @@ from openpilot.starpilot.pine.sense.fit import BODIES, BRICK, SIZES, Outlines
 from openpilot.starpilot.pine.sense.place import Level, _on_road, lit, place
 from openpilot.starpilot.pine.sense.tracks import Sighting, Tracker, Window
 from openpilot.starpilot.pine.sense.view_from import Camera
-from openpilot.starpilot.pine.sense.worker import HOT, REST, RESTS, Throttle
+from openpilot.starpilot.pine.sense.throttle import HOT, REST, RESTS, Throttle
 from openpilot.starpilot.pine.world import SCREEN_LATE, World
 from openpilot.starpilot.pine.tests.test_view import Rig, drive, model, named
 

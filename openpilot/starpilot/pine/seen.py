@@ -27,6 +27,7 @@ SPARE = 0.12  # m that two drawn vehicles may touch, all around
 NEARBY = 400.0  # square meters: no two that are farther apart can touch
 SLIP, SPIN = (0.9, 2.2), 0.6  # m/s sideways at which a vehicle that drives is corrected, the more it is off, and radians/s
 ASIDE = 0.06  # m
+MOST_BEND = 0.5  # radians/s a vehicle turns with the road
 SETTLE = 0.28  # s over which a new report corrects a place
 # What stands does not slide. Its place is only corrected while we drive past, where that cannot be told from passing it.
 LOOSE = 0.4, 0.035  # m a place may be off without being corrected at all, and more per meter away
@@ -62,6 +63,7 @@ class Seen:
   lane: float | None = None  # the middle of the lane it is in, m to the left of us
   shift: float = 0.0  # m to the left of here that it was seen, before it was put in its lane
   wrong: float = 0.0  # s that it has been seen somewhere else
+  bend: float = 0.0  # 1 / m, how the road turns where it drives
 
   @property
   def box(self) -> Box:
@@ -76,6 +78,9 @@ class Seen:
     angle = -turn * dt
     c, s = math.cos(angle), math.sin(angle)
     self.x, self.y = x * c - y * s, x * s + y * c
+    if self.bend and self.moving:  # and it follows the road's bend, however far behind or ahead of us
+      angle += min(max(math.hypot(vx, vy) * self.bend, -MOST_BEND), MOST_BEND) * dt
+      c, s = math.cos(angle), math.sin(angle)
     self.vx, self.vy = self.vx * c - self.vy * s, self.vx * s + self.vy * c
     self.yaw += angle
     x, y, yaw = self.off
@@ -131,7 +136,7 @@ class SeenThings:
       held = self.known.get(thing["id"])
       if fit is not None and new.kind in LENGTHS and (place := fit(new.x, new.y, new.yaw, new.moving, WIDTHS[new.kind] / 2, held.lane if held else None)):
         new.shift = new.y - place.y
-        new.x, new.y, new.yaw, new.lane = place.x, place.y, place.yaw, place.lane
+        new.x, new.y, new.yaw, new.lane, new.bend = place.x, place.y, place.yaw, place.lane, place.bend
         pace = math.hypot(new.vx, new.vy)
         new.vx, new.vy = pace * math.cos(new.yaw), pace * math.sin(new.yaw)
       if held is None or abs(new.x - held.x) > 14 or abs(new.y - held.y) > 5:
@@ -144,6 +149,7 @@ class SeenThings:
         held.yaw = new.yaw
       held.kind, held.z, held.vx, held.vy = new.kind, new.z, new.vx, new.vy
       held.lamp, held.moving, held.present, held.lane, held.shift = new.lamp, new.moving, True, new.lane, new.shift
+      held.bend += (new.bend - held.bend) * 0.3
       held.scale += (new.scale - held.scale) * 0.2
 
   def advance(self, speed: float, turn: float, dt: float) -> None:

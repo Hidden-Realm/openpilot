@@ -146,8 +146,9 @@ class Jetlink:
     # StarPilot: nor is the gadget. A comma that boots with the ignition on
     # builds it and loads modeld at the same time, and one held up for a moment
     # (ADB on the port, a build that is tried again) kept the small model for
-    # the whole drive. The join asks for it again until it is there
-    if not gadget.link_configured():
+    # the whole drive. The join asks for it again until it is there.
+    # Over Wi-Fi there is no gadget to present: the join dials the phone
+    if self._parts.settings.mode() != 'wifi' and not gadget.link_configured():
       self._log.warning("jetlink: no usable gadget yet (%s), the join waits for it",
                         gadget.gadget_error() or 'not set up')
     # the warp is a build product and nothing compiles one at runtime, so one

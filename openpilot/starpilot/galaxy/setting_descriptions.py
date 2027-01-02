@@ -171,6 +171,8 @@ DESCRIPTIONS = {
   'starport:drive_view_map': "Adds cross streets, junctions and the other side of divided roads from Mapbox when they agree with the cameras. " +
                              "Needs a Mapbox key. Maps are kept on the comma.",
   'starport:drive_view_larger': "Uses a larger detector, on the comma's own GPU, while a Jetlink or Chestnut runs the driving model.",
+  'starport:drive_view_rear': "Draws the cars behind you, and holds back automatic lane changes for them. Needs a camera on a Windows computer in the car " +
+                              "that runs PINE's rear camera program, connected by Jetlink's cable or Wi-Fi.",
   'starport:drive_view_drives': "Lets anyone on the same Wi-Fi open galaxy.local:8090 to download drives and logs. Off leaves only the comma's hotspot and " +
                                 "Jetlink's cable.",
   'KeepScreenOnGpuLoading': 'Keeps the driving screen visible while an eGPU model loads. Manual Screen Off still works.',
