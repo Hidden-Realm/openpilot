@@ -291,7 +291,8 @@ class MapdShadowProcess(NativeProcess):
     if now < self._retry_at:
       return
     if not preflight():
-      cloudlog.warning('mapd shadow package or offline root unavailable')
+      if not self._failures:  # most comma have none, and it is looked for every minute
+        cloudlog.warning('mapd shadow package or offline root unavailable')
       self._delay_retry(now)
       return
     NativeProcess.start(self)

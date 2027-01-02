@@ -20,7 +20,7 @@ from openpilot.starpilot.system.starport import (car_profiles, device_health, he
 from openpilot.starpilot.system.starport import reconnect_notice
 from openpilot.starpilot.system.starport.adapter_syslog import AdapterSyslog
 from openpilot.starpilot.system.starport.auto_connect import AutoConnectPolicy
-from openpilot.starpilot.system.starport.bootstrap import MODERN_MAJOR, NAMES, BootstrapError, BootstrapTimeout, WirelessBootstrap
+from openpilot.starpilot.system.starport.bootstrap import MODERN_MAJOR, NAMES, BootstrapError, BootstrapTimeout, ShownElsewhere, WirelessBootstrap
 from openpilot.starpilot.system.starport.bugsink_report import PairingAttempt
 from openpilot.starpilot.system.starport.event_log import EventLog
 from openpilot.starpilot.system.starport.supervisor_link import (
@@ -47,6 +47,11 @@ STABLE_SESSION_SECONDS = 30.0
 WIFI_RECOVER_RETRY_S = 30.0
 DEDICATED_STRIKES = 2         # sessions where aa0 failed but wlan0 joined, before a car stays on wlan0
 PEER_STOP_RETRY_SECONDS = 10.0
+# While the car shows what its driver chose instead, it is asked only this often, and once. When CarPlay comes back after a gap
+# the car takes whoever asks first, and the driver would have to choose CarPlay again.
+ASIDE_SECONDS = 300.0
+ASIDE_TEXT = "Your car shows something else. Choose Android Auto on its screen to bring this back"
+INVITED_ATTEMPTS = 3  # after the car, or the driver, asked for us
 FRAME_MAX_AGE = 0.5          # never send a UI frame older than this
 SOFTWARE_FPS = 15            # libx264 cadence; the hardware encoder runs at 30
 UNAVAILABLE_AFTER = 1.0      # focused but no fresh UI frame for this long -> "unavailable" card; the Honda gives the screen back after 3 s without video
@@ -182,6 +187,9 @@ class Supervisor:
     self._paged_at = -COMMA_PAGE_WINDOW   # when this comma last asked BlueZ to connect to the car
     self._attempt_ended_at: float | None = None
     self._hfp_link = threading.Event()  # set when the chosen car opens the hands-free link
+    self._aside = False  # the driver chose something else on the car's screen: wait until the car, or the driver, asks for us
+    self._invited = True  # somebody did, or nobody was ever sent away
+    self._come_back = threading.Event()  # the driver pressed Connect
     self._hangups = 0                   # early hang-ups since the receiver last sent its Wi-Fi details
     self._attempt_frames = 0
     self._restart = threading.Event()
@@ -387,6 +395,8 @@ class Supervisor:
       if self._thread is not None and self._thread.is_alive():
         if self._stop.is_set():
           raise RuntimeError("Android Auto is still stopping; try again in a moment")
+        if trigger == "manual":
+          self._come_back.set()
         return
       if self.config["connection"] == "wireless" and not self.config["receiver_address"]:
         raise RuntimeError("Choose your car first")
@@ -448,7 +458,9 @@ class Supervisor:
     with self._lock:
       companion = self.config.get("companion_address", "").upper() == address
       cache, replies = dict(self.config["rfcomm_cache"]), dict(self.config.get("modern_reply_cache", {}))
+      screens = dict(self.config.get("shared_screen_cache", {}))
       cached = cache.pop(address, None) is not None
+      cached = screens.pop(address, None) is not None or cached
       cached = replies.pop(address, None) is not None or cached
       styles = dict(self.config.get("tls_style_cache", {}))
       cached = styles.pop(address, None) is not None or cached
@@ -460,7 +472,7 @@ class Supervisor:
         learned = True
       if not (chosen or companion or cached or learned):
         return False  # nothing of this device was kept
-      self.config.update(rfcomm_cache=cache, modern_reply_cache=replies, tls_style_cache=styles)
+      self.config.update(rfcomm_cache=cache, modern_reply_cache=replies, tls_style_cache=styles, shared_screen_cache=screens)
       self._modern_reply.pop(address, None)
       if chosen:
         if self._bluez is not None:
@@ -1397,6 +1409,38 @@ class Supervisor:
         return
       self._wait(min(0.1, remaining))
 
+  def _shares_screen(self) -> bool:
+    return bool(self.config.get("shared_screen_cache", {}).get(self.config["receiver_address"].upper()))
+
+  def _learn_shared_screen(self) -> None:
+    with self._lock:
+      if not self._shares_screen() and self.config["receiver_address"]:
+        self.config["shared_screen_cache"] = {**self.config.get("shared_screen_cache", {}), self.config["receiver_address"].upper(): True}
+        identity_store.save_config(self.config)
+
+  def _stand_aside(self) -> None:
+    """Keep out of the way of what the driver chose on the car's screen.
+
+    The car opens hands-free to us when the driver picks Android Auto there, and that ends it at once. So does Connect.
+    """
+    self._set(state="aside", detail=ASIDE_TEXT, error="", mode=None, handshake_step="", retry_in=0, attempt=0)
+    self._come_back.clear()
+    began = time.monotonic()
+    self._invited = False
+    while time.monotonic() - began < ASIDE_SECONDS:
+      if self._come_back.is_set():
+        self._invited = True
+        break
+      if time.monotonic() - began < PEER_STOP_RETRY_SECONDS:
+        self._hfp_link.clear()  # the car's own hands-free comes back right after it let go; nobody asked for us with that
+      elif self._hfp_link.is_set():
+        self._hfp_link.clear()
+        self._invited = True
+        break
+      self._wait(0.25)
+    self._come_back.clear()
+    self.log("stood_aside", waited_s=round(time.monotonic() - began, 1), invited=self._invited)
+
   def _await_car_first(self) -> None:
     """At ignition the car pages the comma for hands-free on its own. Paging it at the same moment crosses the two
     connections, and the kernel can drop the one that won while the controller keeps it (see StrayLinkError)."""
@@ -1448,12 +1492,13 @@ class Supervisor:
     self._flush_reset_note()   # a handshake reset made while nothing was running
     lease = self._lease() if wireless else NoLease()
     attempt = 0
+    self._aside, self._invited = False, True
     car_first = trigger == "onroad" and wireless
     try:
       while not self._stop.is_set():
         started = time.monotonic()
         self._run_started = started
-        peer_stopped = False
+        peer_stopped = chosen = False
         reach = reachability.OTHER  # set by a failed attempt; a clean end or a car-ended session keeps the standard wait
         self._attempt_frames = 0
         self._set(handshake_step="")
@@ -1470,6 +1515,13 @@ class Supervisor:
           self._set(error="", detail=str(error))
           self.log("session_ended", reason=str(error))
           peer_stopped = True
+          # Some head units say this about their own faults. Only where another phone is known to use the screen is it the driver's choice.
+          chosen = error.chosen and self._shares_screen()
+        except ShownElsewhere as error:
+          self._aside, self._invited = True, False
+          self.log("shown_elsewhere", reason=str(error))
+          if error.other_phone:
+            self._learn_shared_screen()
         except Exception as error:
           if self._stop.is_set():
             break  # I/O torn down by Stop; not a failure to report
@@ -1498,7 +1550,16 @@ class Supervisor:
             self.log("wifi_release_failed", error=str(error))
         if self._stop.is_set():
           break
-        attempt = 0 if time.monotonic() - started > STABLE_SESSION_SECONDS else attempt + 1
+        attempt = 0 if time.monotonic() - started > STABLE_SESSION_SECONDS and not self._aside else attempt + 1
+        if self._attempt_frames or peer_stopped:
+          self._aside = False  # it was shown again
+        if wireless and (chosen or self._aside and not (self._invited and attempt < INVITED_ATTEMPTS)):
+          self._aside, attempt = True, 0
+          try:
+            self._stand_aside()
+          except Cancelled:
+            break
+          continue
         if wireless and self._hangups >= HANGUP_PROMPT and self._unofficial_dongle():
           try:
             self._await_dongle_restart()
@@ -1643,7 +1704,7 @@ class Supervisor:
                                phone_identity=strategy.phone_identity,
                                phone_address=self._adapter_address() if strategy.phone_identity else "",
                                # a car that once took 70 s to be ready gets more than the standard wait for the Wi-Fi handshake
-                               patience=max(strategy.patience, self._ladder.ready_patience(address, 20.0)))
+                               patience=max(strategy.patience, self._ladder.ready_patience(address, 20.0)), once=self._aside and not self._invited)
       self._set(state="wifi_start")
       tuning = car_profiles.tuning(config)
       join_options = {"dhcp_patience": tuning["dhcp_patience_s"], "endpoint_ip": lambda: boot.endpoint_ip,

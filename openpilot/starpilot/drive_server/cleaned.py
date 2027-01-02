@@ -58,7 +58,7 @@ KEPT = frozenset(
     "aolAxisState",
   )
 )
-CHANGED = frozenset(("initData", "carParams", "deviceState", "logMessage", "errorLogMessage"))
+CHANGED = frozenset(("initData", "carParams", "deviceState", "logMessage", "errorLogMessage", "procLog"))
 # Settings that say how the comma is set up and nothing about its owner.
 SETTINGS = frozenset(
   (
@@ -199,6 +199,31 @@ def _pieces(raw: bytes):
     at += size
 
 
+PROGRAM = re.compile(r"[\w.\-/]{1,80}")
+
+
+def _programs(source, builder) -> None:
+  """What each program took of the processor and of the memory. How it was started can hold anything: of that only its own name stays.
+  What took next to nothing is left out."""
+  kept = [process for process in source.procs if process.memRss > 8e6 or process.cpuUser + process.cpuSystem > 5.0]
+  target = builder.init("procLog")
+  target.mem = source.mem
+  target.cpuTimes = source.cpuTimes
+  for new, old in zip(target.init("procs", len(kept)), kept, strict=True):
+    for field in PROGRAM_FACTS:
+      setattr(new, field, getattr(old, field))
+    words = [word for word in old.cmdline if "=" not in word]
+    named = next((word for word in words[:4] if word.startswith("openpilot.") and PROGRAM.fullmatch(word)), "")
+    if not named and words and Path(words[0]).name.startswith("python"):
+      named = next((Path(word).name for word in words[1:4] if word.endswith(".py")), "")
+    if named and PROGRAM.fullmatch(named):
+      new.cmdline = [named]
+
+
+PROGRAM_FACTS = ("pid", "ppid", "name", "state", "cpuUser", "cpuSystem", "numThreads", "startTime", "nice", "priority", "processor", "memRss", "memPss",
+                 "memPssAnon", "memPssShmem")
+
+
 def _changed(event, kind: str, own) -> bytes:
   builder = event.as_builder()
   if kind in ("logMessage", "errorLogMessage"):
@@ -207,6 +232,8 @@ def _changed(event, kind: str, own) -> bytes:
     builder.carParams.carVin = ""
   elif kind == "deviceState":
     builder.deviceState.init("networkInfo")
+  elif kind == "procLog":
+    _programs(event.procLog, builder)
   else:
     data = builder.initData
     data.dongleId = data.bootlogId = ""
@@ -308,6 +335,8 @@ def _reports(raw: str) -> str:
 
 def words(name: str, raw: bytes, own: Iterable[str] | None = None) -> bytes:
   """A text log, cleaned. ValueError when it is none."""
+  if name.startswith("system/"):
+    raw = raw.replace(b"\0", b"")  # what was not written yet when the power went away
   if b"\0" in raw[:4096]:
     raise ValueError("Not a text")
   found = raw.decode(errors="replace")

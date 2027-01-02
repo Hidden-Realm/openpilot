@@ -17,6 +17,7 @@ from openpilot.starpilot.aol.intent import AOL_TOGGLE
 from openpilot.starpilot.aol.panda_faults import blocking_fault_list
 from openpilot.starpilot import trouble
 from openpilot.starpilot.car.honda.aol import manual_integra
+from openpilot.starpilot.car.honda.hiccup import Hiccup
 
 ALERT_TYPE = 'integraNotEngaged/warning'
 SAME_PRESS = 0.3  # s between cruise going off and its button, for both to be one press
@@ -101,6 +102,7 @@ class NotEngaged:
     self._presses = 0  # of it, without an answer
     self._past: deque[tuple[float, str]] = deque(maxlen=STEPS)
     self._seen: tuple | None = None
+    self._hiccup = Hiccup()
     self.state: Callable[[], dict] = dict  # what else is worth keeping when something was refused
 
   def update(self, CP, CS, samples: Iterable, *, intent, lateral_active: bool, enabled: bool, events, args, now: float) -> Alert | None:
@@ -131,7 +133,11 @@ class NotEngaged:
     if seen != self._seen:
       names = ('main', 'cruise', 'steers', 'engaged', 'can', 'cruise fault', 'steering fault')
       before = self._seen or (None,) * len(seen)
-      self._past.append((now, ', '.join(f'{name} {"on" if new else "off"}' for name, old, new in zip(names, before, seen, strict=True) if old != new)))
+      changed = ', '.join(f'{name} {"on" if new else "off"}' for name, old, new in zip(names, before, seen, strict=True) if old != new)
+      # Turned by hand at walking speed the steering reports a fault many times a second. Only the first and the last one are kept.
+      if changed.startswith(names[-1]) and len(self._past) > 2 and all(what.startswith(names[-1]) for _, what in list(self._past)[-2:]):
+        self._past.pop()
+      self._past.append((now, changed))
       self._seen = seen
 
   def _main_button(self, CS, samples: Iterable, now: float) -> None:
@@ -157,8 +163,10 @@ class NotEngaged:
             'The car did not turn it on. Press it again' if self._presses == 1 else 'The car keeps it off. Restart the car once stopped'
       self._tell(CAR_TITLE, [why], now)
 
-  def calm(self, alerts: list[Alert], CS, now: float) -> list[Alert]:
+  def calm(self, alerts: list[Alert], CS, lateral_active: bool, now: float) -> list[Alert]:
     """The driver's own press of the cruise button needs no alarm, and one would cover what comes after it for four seconds."""
+    if self.enabled:
+      alerts = self._hiccup.calm(alerts, lateral_active, now)
     red = next((alert for alert in alerts if alert.alert_type == RED_TYPE and alert.alert_status == log.SelfdriveState.AlertStatus.critical), None)
     if not self.enabled or CS.cruiseState.available or CS.accFaulted:
       self._red = None

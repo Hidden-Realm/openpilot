@@ -418,6 +418,28 @@ def test_a_lock_that_a_power_cut_left_does_not_keep_a_drive_recording(disk):
   assert not drives.find(NEW).recording
 
 
+def test_a_wrong_clock_at_the_start_neither_dates_a_drive_nor_brings_the_logs_of_months(tmp_path, monkeypatch):
+  from openpilot.common.hardware.hw import Paths
+  from openpilot.starpilot.system.starport import identity
+  records, logs = tmp_path / "realdata", tmp_path / "swaglog"
+  monkeypatch.setattr(places, "recordings", lambda: records)
+  monkeypatch.setattr(Paths, "swaglog_root", staticmethod(lambda: str(logs)))
+  monkeypatch.setattr(identity, "LOG_DIR", tmp_path / "none")
+  logs.mkdir()
+  begin, wrong = 1_750_000_000.0, 1_740_000_000.0
+  for number in range(6):
+    folder = records / f"{NEW}--{number}"
+    folder.mkdir(parents=True)
+    (folder / "qlog.zst").write_bytes(b"x")
+    os.utime(folder / "qlog.zst", (wrong if number == 0 else begin + 60 * (number + 1),) * 2)
+  for number, at in enumerate((begin - 9e6, begin - 4e6, begin - 2000, wrong, wrong + 30, begin + 100, begin + 300, begin + 360 + 2000)):
+    (logs / f"swaglog.{number:010}").write_text("x")
+    os.utime(logs / f"swaglog.{number:010}", (at, at))
+  drive = drives.find(NEW)
+  assert drive.span() == (begin, begin + 360) and drives.describe(drive)["started"] == begin
+  assert [name for name, _ in drives.system_logs(drive) if name.startswith("system/")] == [f"system/swaglog.{number:010}" for number in (3, 4, 5, 6)]
+
+
 def test_the_trouble_report_needs_no_parked_car_and_names_nobody(ask, monkeypatch, tmp_path):
   from openpilot.starpilot import trouble
   monkeypatch.setattr(trouble, "starpilot_storage_root", lambda: tmp_path)

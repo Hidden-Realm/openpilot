@@ -29,6 +29,9 @@ no GitHub and no computer needed.
 
 Then open the road view on the car screen and press the **road button** beside the exit button. The second button and your finger turn the view.
 
+If your phone uses the same screen with CarPlay or Android Auto: once you choose the phone there, the comma stays away until you choose it again in the
+car's menu, or press *Connect* in Galaxy.
+
 ## See it
 
 | | |

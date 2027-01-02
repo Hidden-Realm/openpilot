@@ -56,6 +56,9 @@ STATUS_SUCCESS = 0
 STATUS_NETWORK_UNAVAILABLE = -1
 # WifiStartResponse status for a head unit that is busy, not unhappy with our handshake.
 STATUS_NOT_READY = -6
+STATUS_SHOWN_ELSEWHERE = -4  # "projection already started": another phone has the screen, for example with CarPlay
+# A car may still say that for a while about our own last session. This often in a row, some 50 s, it means it.
+SHOWN_ELSEWHERE = 10
 # Dropping the link this soon after our version reply means the reply was rejected.
 REPLY_REJECT_SECONDS = 2.0
 # Fallback for a v4+ head unit that goes silent after our usual reply: a phone-shaped WifiVersionResponse, where 1 is
@@ -97,6 +100,14 @@ class BootstrapError(RuntimeError):
 
 class BootstrapTimeout(BootstrapError):
   pass
+
+
+class ShownElsewhere(BootstrapTimeout):
+  """The car shows something else and said so; asking on would only get in its way."""
+
+  def __init__(self, stage: str, message: str, other_phone: bool):
+    super().__init__(stage, message)
+    self.other_phone = other_phone
 
 
 class BootstrapClosed(BootstrapError):
@@ -277,8 +288,10 @@ class WirelessBootstrap:
                version_status: int = STATUS_SUCCESS, stage_timeout: float = 20.0, start_request_delay: float = 5.0,
                initial_kick_delay: float = INITIAL_KICK_SECONDS, join_ping_interval: float = JOIN_PING_INTERVAL,
                experiment: str = "", modern_reply: bool = False, patience: int = REFUSAL_PATIENCE,
-               channel_override: int | None = None, phone_identity: bool = False, phone_address: str = ""):
+               channel_override: int | None = None, phone_identity: bool = False, phone_address: str = "",
+               once: bool = False):
     self.sock = sock
+    self.once = once                         # ask the car a single time: it shows what its driver chose instead of us
     self.experiment = experiment if valid_experiment(experiment) else ""
     self.lifetime_id = uuid.uuid4().hex
     self.modern_reply = modern_reply
@@ -310,8 +323,11 @@ class WirelessBootstrap:
     self.join_cancelled = threading.Event()
 
   def only_not_ready(self) -> bool:
-    """Every refusal so far said "not ready": the car was busy, which says nothing about the handshake."""
-    return bool(self.refusals) and all(status == STATUS_NOT_READY for status in self.refusals)
+    """Every refusal so far said "not ready" or "busy with another phone", which says nothing about the handshake."""
+    return bool(self.refusals) and all(status in (STATUS_NOT_READY, STATUS_SHOWN_ELSEWHERE) for status in self.refusals)
+
+  def shown_elsewhere(self) -> bool:
+    return self.once or self.refusals[-SHOWN_ELSEWHERE:] == [STATUS_SHOWN_ELSEWHERE] * SHOWN_ELSEWHERE
 
   def hung_up_on_reply(self, error: BaseException) -> bool:
     """A close immediately after the version reply, before Wi-Fi setup progressed."""
@@ -487,6 +503,8 @@ class WirelessBootstrap:
         else:
           self.log("bootstrap_start_refused", status=status, endpoint=parsed is not None, hex=payload.hex())
           self.refusals.append(status)
+          if self.shown_elsewhere():
+            raise ShownElsewhere(self.stage, "the car shows something else", status == STATUS_SHOWN_ELSEWHERE)
           deadline = min(latest_deadline, max(deadline, time.monotonic() + self.stage_timeout))  # a car that answers is not gone
           start_request_at = time.monotonic() + self.start_request_delay
       elif message_id == WIFI_SETUP_INFO:

@@ -27,6 +27,7 @@ from openpilot.common.realtime import Ratekeeper
 
 _DEFAULT_FPS = int(os.getenv("FPS", {'tizi': 20}.get(HARDWARE.get_device_type(), 60)))
 FPS_LOG_INTERVAL = 5  # Seconds between logging FPS drops
+FPS_LOG_OFTEN, FPS_LOG_LATER = 12, 60  # After so many in a row only once in so many seconds: a whole drive says the same
 AUTO_TIMING_DURATION = 6.0
 AUTO_TIMING_COOLDOWN = 60.0
 AUTO_TIMING_MAX_SAMPLES = 360
@@ -289,6 +290,7 @@ class GuiApplication:
     self._textures: dict[str, rl.Texture] = {}
     self._target_fps: int = _DEFAULT_FPS
     self._last_fps_log_time: float = time.monotonic()
+    self._fps_logs = 0
     self._frame = 0
     self._window_close_requested = False
     self.disabled_notice: tuple[object, float, str, bool] | None = None
@@ -1065,10 +1067,13 @@ class GuiApplication:
         self._auto_timing_end = 0.0
         self._auto_timing_samples.clear()
 
+    if not slow and current_time - self._last_fps_log_time > FPS_LOG_LATER:
+      self._fps_logs = 0
     # Log FPS drop below threshold at regular intervals
     if fps < self._target_fps * FPS_DROP_THRESHOLD:
       current_time = time.monotonic()
-      if current_time - self._last_fps_log_time >= FPS_LOG_INTERVAL:
+      if current_time - self._last_fps_log_time >= (FPS_LOG_INTERVAL if self._fps_logs < FPS_LOG_OFTEN else FPS_LOG_LATER):
+        self._fps_logs += 1
         detail = ""
         if self.frame_timing is not None:
           timing = self.frame_timing

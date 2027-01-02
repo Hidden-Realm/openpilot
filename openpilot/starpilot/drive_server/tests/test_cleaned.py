@@ -116,6 +116,30 @@ def test_a_drives_log_keeps_the_driving_and_loses_the_driver():
   assert list(schema.Event.read_multiple_bytes(cleaned.log(drive_log()[:-7], OWN)))[-1].which() == "deviceState"  # cut short by losing power
 
 
+def test_programs_keep_what_they_took_and_lose_how_they_were_started():
+  event = messaging.new_message("procLog")
+  event.procLog.mem.available = 9
+  rows = event.procLog.init("procs", 5)
+  for row, (name, memory, line) in zip(rows, (
+    ("openpilot.selfd", 9e7, ["openpilot.selfdrive.ui.ui"]), ("python3", 9e7, ["python3", "/data/openpilot/tool.py", f"--token={DONGLE}"]),
+    ("wpa_supplicant", 9e6, ["wpa_supplicant", "-i", WIFI]), ("sshd", 9e6, [f"sshd: {MAIL}"]), ("kworker/0:1", 0, []),
+  ), strict=True):
+    row.name, row.memRss, row.cmdline, row.exe, row.cpuUser = name, int(memory), line, f"/home/{MAIL}", 1.0
+  result = cleaned.log(event.to_bytes(), OWN)
+  kept, = schema.Event.read_multiple_bytes(result)
+  assert kept.procLog.mem.available == 9
+  assert [(program.name, list(program.cmdline), program.cpuUser) for program in kept.procLog.procs] == [
+    ("openpilot.selfd", ["openpilot.selfdrive.ui.ui"], 1.0), ("python3", ["tool.py"], 1.0), ("wpa_supplicant", [], 1.0), ("sshd", [], 1.0)]
+  for private in (DONGLE, WIFI, MAIL):
+    assert private.encode() not in result
+
+
+def test_a_log_that_a_power_cut_left_with_a_hole_is_still_read():
+  assert cleaned.words("system/swaglog.0000000001", b"\0" * 5000 + b"one\ntwo\n", OWN) == b"one\ntwo\n"
+  with pytest.raises(ValueError):
+    cleaned.words("other.log", b"\0" * 50 + b"one", OWN)
+
+
 def test_kind_and_time_come_from_the_bytes_as_from_the_message():
   for kind in ("carState", "modelV2", "initData", "aolAxisState", "gpsLocation"):
     event = messaging.new_message(kind, logMonoTime=987654321)

@@ -383,6 +383,7 @@ def shareable_config(config: dict) -> dict:
     if shared.get(key):
       shared[key] = "redacted"
   shared["rfcomm_cache"] = sorted((shared.get("rfcomm_cache") or {}).values())  # the channels, not whose they are
+  shared["shared_screen_cache"] = len(shared.get("shared_screen_cache") or {})
   return shared
 
 

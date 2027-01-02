@@ -14,6 +14,8 @@ from openpilot.starpilot.drive_server.compare import RESULT, STATUS
 VIDEOS = {"road": "fcamera.hevc", "wide": "ecamera.hevc", "cabin": "dcamera.hevc"}
 STILL_WRITTEN = 180.0  # s without a change after which a drive is over, though a power cut left its lock
 MARGIN = 900.0  # s before and after a drive whose system logs belong to it
+FIRST = 4  # files of the comma's own log with a wrong clock that may belong to a drive's begin
+WRONG_CLOCK = 86400.0  # s; that far off, a file was written before the comma knew the time
 
 
 @dataclass
@@ -38,6 +40,18 @@ class Drive:
       except OSError:
         continue
     return sorted(found)
+
+  def span(self) -> tuple[float, float] | None:
+    """When it began and ended. A comma starts with the clock of its last system update, until it is told the time: what it
+    writes in the first minute or two can seem months old. Each minute tells when the drive began, and most of them are right."""
+    ends: dict[Path, float] = {}
+    for path, _, changed in self.files():
+      ends[path.parent] = max(changed, ends.get(path.parent, 0.0))
+    begins = sorted(ends[folder] - 60.0 * (number + 1) for number, folder in self.segments.items() if folder in ends)
+    if not begins:
+      return None
+    begin = begins[len(begins) // 2]
+    return begin, max(begin + 60.0 * (max(self.segments) + 1), max(end for end in ends.values() if end - begin < WRONG_CLOCK))
 
   def videos(self, kind: str) -> list[Path]:
     return [folder / VIDEOS[kind] for folder in self.folders if (folder / VIDEOS[kind]).is_file()]
@@ -85,7 +99,7 @@ def video_state(route: str) -> dict:
 
 def describe(drive: Drive) -> dict:
   files = drive.files()
-  times = [changed for _, _, changed in files]
+  span = drive.span()
   sizes = {"logs": 0, "all": 0, **dict.fromkeys(VIDEOS, 0)}
   for path, size, _ in files:
     sizes["all"] += size
@@ -97,7 +111,7 @@ def describe(drive: Drive) -> dict:
   numbers = sorted(drive.segments)
   minutes = [{"number": number, "files": [{"name": path.name, "bytes": size} for path, size, _ in files if path.parent == drive.segments[number]]}
              for number in numbers]
-  return {"route": drive.route, "recording": drive.recording, "started": min(times) - 60.0 if times else None, "minutes": len(numbers),
+  return {"route": drive.route, "recording": drive.recording, "started": span[0] if span else None, "minutes": len(numbers),
           "missing": numbers[-1] + 1 - len(numbers) if numbers else 0, "bytes": sizes, "video": video_state(drive.route), "parts": minutes}
 
 
@@ -105,8 +119,8 @@ def system_logs(drive: Drive) -> list[tuple[str, Path]]:
   """(name in the archive, file) of the comma's own logs from around the drive, and the 3D view's reports."""
   from openpilot.common.hardware.hw import Paths
   from openpilot.starpilot.system.starport.identity import LOG_DIR
-  times = [changed for _, _, changed in drive.files()]
-  begin, end = (min(times) - 60.0 - MARGIN, max(times) + MARGIN) if times else (0.0, time.time())  # noqa: TID251
+  span = drive.span()
+  begin, end = (span[0] - MARGIN, span[1] + MARGIN) if span else (0.0, time.time())  # noqa: TID251
   found = []
   for name, folder, everything in (("system", Path(Paths.swaglog_root()), False), ("android_auto", Path(LOG_DIR), True),
                                    ("crashes", Path("/data/community/crashes"), False), ("crashes", Path("/data/crashes"), False)):
@@ -114,12 +128,19 @@ def system_logs(drive: Drive) -> list[tuple[str, Path]]:
       entries = sorted(os.scandir(folder), key=lambda entry: entry.name)
     except OSError:
       continue
+    early: list[tuple[str, Path]] = []  # the last ones with a wrong clock: when the drive's own begin, they are its first
     for entry in entries:
       try:
-        if entry.is_file(follow_symlinks=False) and (everything or begin <= entry.stat().st_mtime <= end):
-          found.append((f"{name}/{entry.name}", Path(entry.path)))
+        if not entry.is_file(follow_symlinks=False):
+          continue
+        named, changed = (f"{name}/{entry.name}", Path(entry.path)), entry.stat().st_mtime
       except OSError:
         continue
+      if everything or begin <= changed <= end:
+        found += [*early, named]
+        early = []
+      else:
+        early = [*early, named][-FIRST:] if changed < begin - WRONG_CLOCK else []
   for name in ("jetlink-owner.log", "jetlink-owner.log.1"):  # one log for all drives: always of interest
     path = Path("/data/log") / name
     if path.is_file():

@@ -50,7 +50,8 @@ def wireless_link(interface: str = "wlan0") -> dict:
 def sample(interface: str = "wlan0") -> dict:
   """Load, free memory, CPU clocks, hottest thermal zone and Wi-Fi link; absent readings are left out."""
   load = _read("/proc/loadavg")
-  temps = [value / 1000 for path in glob.glob("/sys/class/thermal/thermal_zone*/temp") if (value := _first_number(path)) is not None]
+  temps = [value / 1000 for path in glob.glob("/sys/class/thermal/thermal_zone*/temp") if (value := _first_number(path)) is not None
+           and value < 120_000]  # a sensor that is off says 125 degrees
   clocks = {f"cpu{core}_mhz": round(khz / 1000) for core in (0, 4)
             if (khz := _first_number(f"/sys/devices/system/cpu/cpu{core}/cpufreq/scaling_cur_freq")) is not None}
   values = {"load1": float(load.split()[0]) if load else None, "mem_available_mb": _meminfo_available_mb(),

@@ -160,6 +160,11 @@ class MdnsTest(unittest.TestCase):
     self.run_publish(avahi, [{'wlan0': '192.168.1.6'}])
     self.assertEqual(self.names(avahi), ['galaxy-2.local'])
 
+  def test_a_name_is_remembered_on_a_comma_that_kept_nothing_yet(self):
+    place = self.name_file.parent / 'new' / 'mdns_name'
+    mdns.save_name('galaxy-2.local', place)
+    self.assertEqual(mdns.load_name(place), 'galaxy-2.local')
+
   def test_remembered_name_taken_falls_back_to_first_free(self):
     mdns.save_name('galaxy-2.local', self.name_file)
     avahi = FakeAvahi(taken={'galaxy-2.local'})

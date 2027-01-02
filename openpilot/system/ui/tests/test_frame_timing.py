@@ -346,3 +346,14 @@ def test_following_unmeasured_frame_clears_prior_payload(frame, monkeypatch):
   with pytest.raises(StopIteration):
     next(loop)
   assert app.frame_timing is None
+
+
+def test_a_drive_of_slow_frames_does_not_fill_the_log(frame, monkeypatch):
+  app, _, _, warning = frame
+  now = [100.0]
+  monkeypatch.setattr(application.time, "monotonic", lambda: now[0])
+  for _ in range(3600):
+    now[0] += 1.0
+    app._monitor_fps()
+  told = [call for call in warning.call_args_list if "FPS dropped" in call.args[0]]
+  assert 60 <= len(told) <= 75

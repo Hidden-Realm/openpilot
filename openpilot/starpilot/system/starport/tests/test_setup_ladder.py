@@ -380,7 +380,9 @@ def test_bootstrap_tells_a_busy_car_from_one_that_hangs_up_on_the_reply():
   assert not boot.only_not_ready()                                # silent: still a real timeout
   boot.refusals = [bs.STATUS_NOT_READY] * 11
   assert boot.only_not_ready()
-  boot.refusals.append(-4)
+  boot.refusals.append(bs.STATUS_SHOWN_ELSEWHERE)                 # another phone has the screen
+  assert boot.only_not_ready()
+  boot.refusals.append(-1)
   assert not boot.only_not_ready()
   boot.stage = "wifi_start"
   boot.refusals, boot.version_major, boot.replied_at = [], 4, _time.monotonic()

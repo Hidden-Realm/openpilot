@@ -6,6 +6,7 @@ all. Here are only the rare events, each with the state that explains it: no pla
 from __future__ import annotations
 
 from contextlib import suppress
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,8 @@ from openpilot.starpilot.storage import starpilot_storage_root
 
 LARGEST = 200_000  # bytes, of which there are at most two files
 WAITING = 32
+TIME = "%Y-%m-%d %H:%M:%S"
+WRONG_CLOCK = 86400.0  # s
 
 _queue: queue.Queue[dict] = queue.Queue(WAITING)
 _writer: threading.Thread | None = None
@@ -46,8 +49,16 @@ def write(entry: dict) -> None:
     cloudlog.warning(f"trouble: not kept: {error}")
 
 
+@lru_cache(maxsize=1)
+def this_start() -> str:
+  """Random, and another one each time the comma starts."""
+  with suppress(OSError):
+    return Path("/proc/sys/kernel/random/boot_id").read_text()[:4]
+  return ""
+
+
 def entry(what: str, **facts) -> dict:
-  return {"when": time.strftime("%Y-%m-%d %H:%M:%S"), "up": round(time.monotonic()), "what": what, **facts}
+  return {"when": time.strftime(TIME), "up": round(time.monotonic()), "boot": this_start(), "what": what, **facts}
 
 
 def _run() -> None:
@@ -69,6 +80,32 @@ def note(what: str, **facts) -> None:
     _queue.put_nowait(entry(what, **facts))
 
 
+def _clock(entry: dict) -> float | None:
+  """When the comma was started, as this entry has it."""
+  try:
+    return time.mktime(time.strptime(entry["when"], TIME)) - float(entry["up"])
+  except (KeyError, TypeError, ValueError, OverflowError):
+    return None
+
+
+def _on_time(entries: list[dict]) -> None:
+  """The comma's clock is months slow until it is told the time. What else it noted since that start tells by how much."""
+  runs: list[list[dict]] = []
+  for entry in entries:
+    if not isinstance(entry.get("up"), int | float):
+      continue
+    if not runs or entry["up"] < runs[-1][-1]["up"] or entry.get("boot") != runs[-1][-1].get("boot"):
+      runs.append([])
+    runs[-1].append(entry)
+  for run in runs:
+    started = [begun for entry in run if (begun := _clock(entry)) is not None]
+    if (boot := run[0].get("boot")) and boot == this_start():
+      started.append(time.time() - time.monotonic())  # noqa: TID251
+    for entry in run:
+      if (begun := _clock(entry)) is not None and max(started) - begun > WRONG_CLOCK:
+        entry["when"] = time.strftime(TIME, time.localtime(max(started) + entry["up"]))
+
+
 def lines(count: int = 2000) -> list[dict]:
   found = []
   for where in (_older(), path()):
@@ -77,4 +114,5 @@ def lines(count: int = 2000) -> list[dict]:
         with suppress(ValueError):
           if isinstance(value := json.loads(line), dict):
             found.append(value)
+  _on_time(found)
   return found[-count:]

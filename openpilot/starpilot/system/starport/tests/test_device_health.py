@@ -18,3 +18,10 @@ def test_sample_leaves_out_what_the_device_does_not_have(monkeypatch):
   monkeypatch.setattr(device_health, "_read", lambda path: "0.75 0.5 0.4 1/200 99\n" if path == "/proc/loadavg" else None)
   monkeypatch.setattr(device_health.glob, "glob", lambda pattern: [])
   assert device_health.sample() == {"load1": 0.75}
+
+
+def test_a_sensor_that_is_off_is_not_the_hottest(monkeypatch):
+  found = {"a": "125000\n", "b": "68500\n"}
+  monkeypatch.setattr(device_health, "_read", found.get)
+  monkeypatch.setattr(device_health.glob, "glob", lambda pattern: list(found))
+  assert device_health.sample()["temp_max_c"] == 68.5

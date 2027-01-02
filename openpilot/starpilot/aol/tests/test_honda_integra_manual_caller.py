@@ -136,9 +136,10 @@ class TestManualIntegraCaller(unittest.TestCase):
         out.append(self.packers[bus].make_can_msg(name, parser.bus, wanted.get(name, {}) if bus == Bus.pt else camera.get(name, {})))
     return out
 
-  def drive(self, alpha=False, extra_fault=0, script=None, ticks=220, cluster=False, kept_fault=None, late=()):
+  def drive(self, alpha=False, extra_fault=0, script=None, ticks=220, cluster=False, kept_fault=None, late=(), trouble=None):
     """``kept_fault`` is a panda diagnostic, by name, and the tick from which the panda reports it for good; in the ticks
-    of ``late`` selfdrived does not get its turn."""
+    of ``late`` selfdrived does not get its turn. ``trouble`` is what selfdrived finds wrong by itself, by tick."""
+    trouble = trouble or {}
     safety = libsafety_py.libsafety
     rows = []
     with (OpenpilotPrefix(), patch('opendbc.car.honda.interface.disable_ecu', return_value=True),
@@ -153,6 +154,13 @@ class TestManualIntegraCaller(unittest.TestCase):
                        (CAR.ACURA_INTEGRA, structs.CarParams.FingerprintSource.fixed, structs.CarParams.TransmissionType.manual))
       self.assertEqual((cp.safetyConfigs[0].safetyParam, cp.alternativeExperience, cp.openpilotLongitudinalControl), (word, 32, alpha))
       sd, controls = SelfdriveD(CP=cp), Controls()
+      found = sd.update_events
+
+      def update_events(CS):
+        found(CS)
+        for name in trouble.get(tick, ()):
+          sd.events.add(name)
+      sd.update_events = update_events
       safety.init_tests()
       safety.set_alternative_experience(32)
       self.assertEqual(safety.set_safety_hooks(cp.safetyConfigs[0].safetyModel.raw, word), 0)
@@ -341,6 +349,23 @@ class TestManualIntegraCaller(unittest.TestCase):
           self.assertFalse(any(row.lat for row in rows[303:340]))
           self.assertTrue(all(row.lat and row.permission & 1 for row in rows[380:]), rows[380])
           self.assertFalse([row for row in rows[340:] if 'Lane Keep Is Off' in row.alert])
+
+  def test_a_press_waits_while_messages_come_late_but_not_through_a_fault(self):
+    names = log.OnroadEvent.EventName
+
+    def script(tick):
+      return {'main': int(tick < 100 or tick >= 340), 'kph': 110}
+    for name in (names.commIssue, names.commIssueAvgFreq, names.selfdrivedLagging):
+      for start, count in ((339, 2), (340, 1), (341, 8)):
+        with self.subTest(name=name, start=start, count=count):
+          bad = dict.fromkeys(range(start, start + count), (name,))
+          rows = self.drive(ticks=480, script=script, trouble=bad)
+          self.assertFalse(any(rows[t].lat for t in bad))
+          self.assertTrue(all(row.lat and row.permission for row in rows[380:]), [t for t in range(380, 480) if not rows[t].lat])
+    for name, count in ((names.commIssue, 80), (names.vehicleSensorsInvalid, 8)):
+      with self.subTest(name=name, count=count):
+        rows = self.drive(ticks=480, script=script, trouble=dict.fromkeys(range(340, 340 + count), (name,)))
+        self.assertFalse(any(row.lat for row in rows[340:]))
 
   def test_cruise_that_goes_off_just_before_its_button_was_the_drivers_press(self):
     for cruise in (False, True):

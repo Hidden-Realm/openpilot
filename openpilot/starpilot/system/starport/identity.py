@@ -195,6 +195,7 @@ DEFAULT_CONFIG = {
   "phone_class": True,         # while pairing/connecting, present as a phone: HFP gateway + smartphone Class of Device
   "auto_connect": True,        # start projection on its own when the chosen car is on (onroad, or it reaches the comma)
   "rfcomm_cache": {},          # car address -> Android Auto RFCOMM channel learned over SDP, to skip discovery next time
+  "shared_screen_cache": {},   # car address -> True when its screen was seen to belong to another phone, such as one with CarPlay
   "modern_reply_cache": {},    # car address -> True when its v4+ head unit only started after the phone-style version reply
   "touch_units_cache": {},     # touch geometry -> "pixels" or "touchscreen": the units the car's touches arrive in
   "tls_style_cache": {},       # car address (or "WIRED") -> how it accepted the comma's certificate (experimental fixes only)
@@ -261,6 +262,7 @@ def load_config(path: Path | None = None) -> dict:
                             if type(channel) is int and 1 <= channel <= 30}
   config["modern_reply_cache"] = {str(address).upper(): True for address, modern in config["modern_reply_cache"].items()
                                   if modern is True}
+  config["shared_screen_cache"] = {str(address).upper(): True for address, shared in config["shared_screen_cache"].items() if shared is True}
   config["touch_units_cache"] = {str(key)[:64]: units for key, units in config["touch_units_cache"].items()
                                  if units in ("pixels", "touchscreen")}
   config["tls_style_cache"] = {str(key).upper()[:64]: style for key, style in config["tls_style_cache"].items()

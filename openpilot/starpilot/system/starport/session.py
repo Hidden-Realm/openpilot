@@ -132,7 +132,9 @@ class AuthenticationRejected(ValueError):
 
 
 class PeerRequestedStop(EOFError):
-  pass
+  def __init__(self, message: str = "", reason: int | None = None):
+    super().__init__(message)
+    self.chosen = reason == 1  # user_selection: somebody picked something else on the car's screen
 
 
 class SharedRadioStall(TimeoutError):
@@ -1032,7 +1034,7 @@ class ProjectionSession(Session):
         reason = one(fields, 1)
         after = {"after_focus_s": round(time.monotonic() - self.focus_granted_at, 1)} if self.focus_granted_at is not None else {}
         self.event("peer_requested_shutdown", reason=reason, reason_label=SHUTDOWN_REASONS.get(reason, "unknown"), **after)
-        raise PeerRequestedStop(f"Head unit ended projection (reason {one(fields, 1)})")
+        raise PeerRequestedStop(f"Head unit ended projection (reason {reason})", reason)
       else:
         self.ignored("control_ignored", channel, kind, data)
     elif mode is not None and channel == mode.channel:

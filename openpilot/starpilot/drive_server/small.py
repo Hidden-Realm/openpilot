@@ -36,7 +36,7 @@ AROUND = 90.0  # s around trouble in which all of them is kept
 LEVELS = ("full", "thin", "bare")
 # Messages a minute, in less detail. What is not named here is kept as it is: it only comes when something happens.
 THIN = {"starpilotCarState": 60, "starpilotLateralState": 60, "narrowRoadEncodeIdx": 0, "wideRoadEncodeIdx": 0, "managerState": 12, "pandaStates": 120,
-        "narrowRoadCameraState": 60, "wideRoadCameraState": 60}
+        "narrowRoadCameraState": 60, "wideRoadCameraState": 60, "procLog": 1}
 BARE = {**THIN, "starpilotCarState": 12, "starpilotLateralState": 20, "pandaStates": 60, "controlsState": 60, "selfdriveState": 120, "carState": 120,
         "radarState": 60, "extrinsicsCalibration": 4, "carControl": 60, "carOutput": 60, "longitudinalPlan": 30, "driverAssistance": 30,
         "vehicleParameters": 20, "lateralTorqueParameters": 4, "lateralDelay": 4, "modelV2": 20, "drivingModelData": 60, "managerState": 4,

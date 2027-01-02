@@ -1344,7 +1344,7 @@ class SelfdriveD:
                                intent=self.aol_last_intent if self.aol_replay else None, lateral_active=self.aol_axis_decision.lateral_active,
                                enabled=self.enabled, events=self.events, now=self.sm.frame * DT_CTRL,
                                args=(self.CP, CS, self.sm, self.is_metric, soft_disable_time, pers))
-      alerts = not_engaged.calm(alerts, CS, self.sm.frame * DT_CTRL)
+      alerts = not_engaged.calm(alerts, CS, self.aol_axis_decision.lateral_active, self.sm.frame * DT_CTRL)
       if why is not None:
         alerts.append(why)
       else:

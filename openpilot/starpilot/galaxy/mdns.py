@@ -253,6 +253,7 @@ def load_name(path=NAME_FILE):
 
 def save_name(name, path=NAME_FILE):
   try:
+    path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix('.tmp')
     tmp.write_text(name + '\n')
     os.replace(tmp, path)
