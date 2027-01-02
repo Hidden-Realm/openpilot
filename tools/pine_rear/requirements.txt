@@ -1,0 +1,6 @@
+numpy==2.5.3
+opencv-python-headless==5.0.0.93
+onnxruntime-directml==1.24.4; sys_platform == "win32"
+onnxruntime; sys_platform != "win32"
+cv2-enumerate-cameras==1.4.0
+PySide6-Essentials==6.12.1
