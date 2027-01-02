@@ -385,7 +385,8 @@ class Window(QMainWindow):
     grid.setColumnStretch(0, 1)
     grid.setColumnMinimumWidth(1, 300)
     self.setCentralWidget(whole)
-    self.resize(1290, 760)
+    room = self.screen().availableGeometry()
+    self.resize(min(1290, room.width() - 40), min(760, room.height() - 60))
     self.tray = self._tray() if tray and QSystemTrayIcon.isSystemTrayAvailable() else None
     self._timer = QTimer(self)
     self._timer.timeout.connect(self.refresh)
